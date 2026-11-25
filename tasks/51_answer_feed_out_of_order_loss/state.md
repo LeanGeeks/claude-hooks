@@ -9,7 +9,7 @@ superseded single-file spec, kept for the record. Where it disagrees with brd/ar
 |---|------|--------|------------|-------|
 | 51-01 | [Relay: answer sequence and the `after_seq` feed](./51-01-relay-answer-sequence_sonnet.md) | done | — | `relay-server/` only. Schema v6. **Takes effect only when the relay is redeployed (51-08).** |
 | 51-02 | [Relay: no escalation into the same chat](./51-02-relay-no-self-escalation_sonnet.md) | done | — | `relay-server/` only. No schema change. |
-| 51-03 | [Listener: answer cursor, outcomes, `ALREADY`](./51-03-listener-answer-cursor_opus.md) | todo | 51-01 | Index-schema and invariant-2 work. |
+| 51-03 | [Listener: answer cursor, outcomes, `ALREADY`](./51-03-listener-answer-cursor_opus.md) | done | 51-01 | Index-schema and invariant-2 work. |
 | 51-04 | [Listener: reconcile pass and `--apply-relay`](./51-04-listener-reconcile-and-apply-relay_opus.md) | todo | 51-03 | |
 | 51-05 | [The full option text](./51-05-full-option-text_sonnet.md) | todo | 51-03 | Store + listener. |
 | 51-06 | [`on_applied` hook](./51-06-on-applied-hook_sonnet.md) | optional · blocked | 51-03, **P0-5** | Do not run without the operator's P0-5 answer. |
@@ -83,4 +83,19 @@ Epic 23's twelve (`tasks/23_async_questions/state.md`) and epic 46's eight bind 
 - **2026-11-25 — 51-02 done.** Same-chat escalation dropped at send (stored as no escalation, info log) and
   cleared without sending in reaper pass 4. Relay suite 366 passed (+3). `tests/test_cancel_cascade.py`'s two
   self-escalating fixtures now escalate to a second chat; the reviewer confirmed the assertions keep their
-  meaning. Review: no issues. Not deployed (51-08).
+  meaning. Review: no issues. Not deployed (51-08). Committed `0f67c62` (message amended from `6702c1f` to fix
+  the trailer; same tree).
+- **2026-11-25 — 51-03 ruling (manager, under P0-4/D5; operator may override).** A crash after the queue write
+  and before the first finalize now replays as `ALREADY`, with no Telegram finalize. Such a replay cannot be told
+  apart from a migration replay: both have no outcome and an existing answer block. The answer is applied;
+  only the ✅ edit is missed, and the relay's `render_dirty` sweep still clears `#unanswered`. Two crash-replay
+  tests now assert `finalized=False`. **For 51-04:** an answer that ends in the sidecar records no outcome
+  (there is no `sidecar` outcome), so reconcile would re-probe it hourly. 51-04 should exclude such entries.
+  The same trade-off also covers a `pending` retry whose earlier attempt failed *after* the store write: the
+  retry returns `ALREADY` and does not finalize (51-03 review).
+- **2026-11-25 — 51-03 done.** Both cursors sent; mode detected per page; both watermarks advance only in the
+  row's terminal write. `IndexEntry.outcome`/`closed_at`/`token_fp` and `Index.seq_watermarks` per architecture
+  §4. `ApplyResult.ALREADY`; `process_answer` gains the return value `"already"`. The MCP writes `token_fp` for
+  `ask` and `notify`. The fake relay client now keeps an answer log and has an `old_relay` switch. 8 existing
+  assertions were changed as required by D5/P0-4 (the reviewer checked each). One review fix: tests pin
+  invariant 4 (outcome and `token_fp` never overwritten). Hooks suite 3160 OK (skipped=2). Not installed.

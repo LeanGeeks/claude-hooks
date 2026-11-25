@@ -269,7 +269,7 @@ class TestPushInSync(GitSyncTestCase):
             lambda s: s.apply_answer("Q-002", "yes", "@hpl", 9, role="hpl"),
             summary="answer Q-002",
         )
-        self.assertIs(result, qs.ApplyResult.APPLIED)
+        self.assertIs(result, qs.ApplyResult.ALREADY)   # epic 51 D5
         self.assertFalse(report.changed)
         self.assertEqual(self.remote_tip(), tip)
         self.assertEqual(report.to_dict().get("changed"), False)
@@ -1841,7 +1841,9 @@ class _FeedClient:
         self.rows = list(rows)
         self.edits = []
 
-    def get_answers(self, after: int = 0, wait: int = 0):
+    def get_answers(self, after: int = 0, wait: int = 0, after_seq=None):
+        # An older relay: ``after_seq`` is accepted (the client's signature)
+        # and ignored, and the rows carry no ``answer_seq``.
         return sorted((r for r in self.rows if int(r["id"]) > after), key=lambda r: int(r["id"]))
 
     def edit_message(self, message_id: int, text=None):

@@ -115,25 +115,69 @@ class Crash(BaseException):
 
 
 class FakeRelayClient:
-    """Stands in for ``RelayClient`` — the feed and the finalizing PATCH."""
+    """Stands in for ``RelayClient`` — the feed and the finalizing PATCH.
+
+    ``rows`` is the **answer log, in answer order**: a row's position in it is
+    the order in which it became answered, so its ``answer_seq`` is its index
+    + 1 unless the row names one itself.  Append to it (or call :meth:`answer`)
+    between polls to answer in any order — an old question after a newer one
+    is exactly the epic 51 incident.
+
+    Two relay generations, chosen by ``old_relay``:
+
+    * **v6** (default): ``after_seq`` given → rows with ``answer_seq >
+      after_seq`` in answer order; absent → rows with ``id > after`` in id
+      order, as before.  Every returned row carries ``answer_seq``.
+    * **old** (``old_relay=True``): ``after_seq`` is accepted and ignored, rows
+      come by id, and they carry no ``answer_seq`` — the matrix row "new
+      listener, old relay".
+    """
 
     PAGE_CAP = 500
 
-    def __init__(self, token: str, rows=None):
+    def __init__(self, token: str, rows=None, *, old_relay: bool = False):
         self.token = token
         self.rows = list(rows or [])
+        self.old_relay = old_relay
+        #: ``(after, wait)`` per poll — the pre-epic-51 shape, kept for the
+        #: existing assertions.  ``polls`` has every argument.
         self.get_calls = []
+        self.polls = []
         self.edits = []
         self.get_error = None
         self.edit_error = None
 
-    def get_answers(self, after: int = 0, wait: int = 0):
+    def answer(self, row) -> None:
+        """Record *row* as answered **now**, after everything already logged."""
+        self.rows.append(row)
+
+    def _seq(self, position: int, row) -> int:
+        return int(row.get("answer_seq") or position + 1)
+
+    def get_answers(self, after: int = 0, wait: int = 0, after_seq=None):
         self.get_calls.append((after, wait))
+        self.polls.append({"after": after, "after_seq": after_seq, "wait": wait})
         if self.get_error is not None:
             raise self.get_error
-        rows = [r for r in self.rows if int(r["id"]) > after]
-        rows.sort(key=lambda r: int(r["id"]))
-        return rows[: self.PAGE_CAP]
+        logged = [
+            (self._seq(i, r), r) for i, r in enumerate(self.rows)
+        ]
+        if self.old_relay:
+            rows = [dict(r) for _seq, r in logged if int(r["id"]) > after]
+            for r in rows:
+                r.pop("answer_seq", None)
+            rows.sort(key=lambda r: int(r["id"]))
+            return rows[: self.PAGE_CAP]
+        if after_seq is not None:
+            picked = sorted(
+                ((seq, r) for seq, r in logged if seq > after_seq), key=lambda p: p[0]
+            )
+        else:
+            picked = sorted(
+                ((seq, r) for seq, r in logged if int(r["id"]) > after),
+                key=lambda p: int(p[1]["id"]),
+            )
+        return [dict(r, answer_seq=seq) for seq, r in picked[: self.PAGE_CAP]]
 
     def edit_message(self, message_id: int, text=None):
         if self.edit_error is not None:
@@ -156,6 +200,8 @@ class ListenerTestCase(unittest.TestCase):
     """A temp workspace, a temp index, a fake relay and a controllable clock."""
 
     ANCHOR = "repo"
+    #: Run against a pre-v6 relay (no ``answer_seq``, ``after_seq`` ignored).
+    OLD_RELAY = False
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="qlisten-ws-"))
@@ -199,7 +245,7 @@ class ListenerTestCase(unittest.TestCase):
 
     def client_for(self, token: str = "rly_primary_token") -> FakeRelayClient:
         if token not in self.clients:
-            self.clients[token] = FakeRelayClient(token)
+            self.clients[token] = FakeRelayClient(token, old_relay=self.OLD_RELAY)
         return self.clients[token]
 
     def make_listener(self, config=None) -> qll.Listener:
@@ -265,6 +311,19 @@ class ListenerTestCase(unittest.TestCase):
         fp = fingerprint or qll.token_fingerprint(self.config.tokens[0])
         return qll.feed_watermark(self.index(), fp)
 
+    def seq_watermark(self, fingerprint: str | None = None) -> int:
+        fp = fingerprint or qll.token_fingerprint(self.config.tokens[0])
+        return qll.feed_seq_watermark(self.index(), fp)
+
+    def delivered(self, message_id: int, token: str = "rly_primary_token") -> dict:
+        """Row *message_id* exactly as the fake relay delivers it — with its
+        ``answer_seq`` against a v6 relay, without one against an old relay."""
+        client = self.client_for(token)
+        calls = (list(client.get_calls), list(client.polls))
+        rows = client.get_answers(after=0, after_seq=0)
+        client.get_calls[:], client.polls[:] = calls
+        return next(r for r in rows if int(r["id"]) == message_id)
+
 
 # ── The happy path and invariant 2 ────────────────────────────────────────────
 
@@ -329,14 +388,16 @@ class TestWatermarkDiscipline(ListenerTestCase):
     def test_watermark_does_not_advance_on_a_bare_read(self):
         """A poll that returns a row we crash on must leave the watermark alone."""
         self.add_index_entry(4187, qid="Q-001")
+        self.client_for().rows.append(_answer_row(4187))
         listener = self.make_listener()
         feed = listener.feeds[0]
 
         with patch.object(qll, "resolve_target", side_effect=Crash("kill -9")):
             with self.assertRaises(Crash):
-                listener.process_answer(feed, _answer_row(4187))
+                listener.process_answer(feed, self.delivered(4187))
 
         self.assertEqual(self.watermark(), 0)
+        self.assertEqual(self.seq_watermark(), 0)
         self.assertEqual(self.index().pending, [])
 
     def test_watermark_advances_past_an_unappliable_answer(self):
@@ -372,7 +433,9 @@ class TestCrashInjection(ListenerTestCase):
         listener.run_cycle()
         return listener
 
-    def _assert_applied_exactly_once(self, message_id: int, qid: str = "Q-001"):
+    def _assert_applied_exactly_once(
+        self, message_id: int, qid: str = "Q-001", *, finalized: bool = True
+    ):
         text = self.queue_text()
         self.assertEqual(
             self.marker_count(message_id), 1,
@@ -381,11 +444,21 @@ class TestCrashInjection(ListenerTestCase):
         self.assertIn(f"{qid} — ", text)
         self.assertNotIn(f"{qid} — Should we ship on Friday?  [open]", text)
         self.assertEqual(self.watermark(), message_id)
-        self.assertEqual(self.index().pending, [])
-        self.assertTrue(
-            any(e[0] == message_id for e in self.client_for().edits),
-            "message never finalized after replay",
+        self.assertEqual(
+            self.seq_watermark(),
+            0 if self.OLD_RELAY else self.delivered(message_id)["answer_seq"],
         )
+        self.assertEqual(self.index().pending, [])
+        self.assertEqual(self.index().messages[str(message_id)].outcome, "applied")
+        finalizes = [e for e in self.client_for().edits if e[0] == message_id]
+        if finalized:
+            self.assertEqual(len(finalizes), 1, "message not finalized exactly once")
+        else:
+            # The file already cited the message when the replay ran: the store
+            # says ``already`` and the listener does not re-finalize (epic 51
+            # D5 — a re-finalize would overwrite what the human was shown).
+            # The relay's cleanup sweep still clears the ``#unanswered`` tag.
+            self.assertEqual(finalizes, [], "an ``already`` replay must not finalize")
 
     # step 1 — index lookup
     def test_crash_at_index_lookup_replays_cleanly(self):
@@ -395,10 +468,11 @@ class TestCrashInjection(ListenerTestCase):
 
         with patch.object(qll, "read_index", side_effect=Crash("kill -9")):
             with self.assertRaises(Crash):
-                listener.process_answer(listener.feeds[0], _answer_row(4187))
+                listener.process_answer(listener.feeds[0], self.delivered(4187))
 
         self.assertEqual(self.marker_count(4187), 0)
         self.assertEqual(self.watermark(), 0)
+        self.assertEqual(self.seq_watermark(), 0)
         self._replay()
         self._assert_applied_exactly_once(4187)
 
@@ -411,12 +485,15 @@ class TestCrashInjection(ListenerTestCase):
         listener = self.make_listener()
         self.client_for().edit_error = Crash("kill -9")
         with self.assertRaises(Crash):
-            listener.process_answer(listener.feeds[0], _answer_row(900, "Acknowledge"))
+            listener.process_answer(listener.feeds[0], self.delivered(900))
         self.assertEqual(self.watermark(), 0)
+        self.assertEqual(self.seq_watermark(), 0)
 
         self.client_for().edit_error = None
         self._replay()
         self.assertEqual(self.watermark(), 900)
+        self.assertEqual(self.seq_watermark(), 0 if self.OLD_RELAY else 1)
+        self.assertEqual(self.index().messages["900"].outcome, "acked")
         self.assertEqual(self.queue_text(), before, "an ack must touch no file")
         self.assertEqual([e[0] for e in self.client_for().edits], [900])
         self.assertEqual(self.index().pending, [])
@@ -429,10 +506,11 @@ class TestCrashInjection(ListenerTestCase):
 
         with patch.object(qll, "resolve_target", side_effect=Crash("kill -9")):
             with self.assertRaises(Crash):
-                listener.process_answer(listener.feeds[0], _answer_row(4187))
+                listener.process_answer(listener.feeds[0], self.delivered(4187))
 
         self.assertEqual(self.marker_count(4187), 0)
         self.assertEqual(self.watermark(), 0)
+        self.assertEqual(self.seq_watermark(), 0)
         self._replay()
         self._assert_applied_exactly_once(4187)
 
@@ -444,10 +522,11 @@ class TestCrashInjection(ListenerTestCase):
 
         with patch.object(qs.QuestionsStore, "apply_answer", side_effect=Crash("kill -9")):
             with self.assertRaises(Crash):
-                listener.process_answer(listener.feeds[0], _answer_row(4187))
+                listener.process_answer(listener.feeds[0], self.delivered(4187))
 
         self.assertEqual(self.marker_count(4187), 0)
         self.assertEqual(self.watermark(), 0)
+        self.assertEqual(self.seq_watermark(), 0)
         self._replay()
         self._assert_applied_exactly_once(4187)
 
@@ -465,13 +544,14 @@ class TestCrashInjection(ListenerTestCase):
 
         with patch.object(qs.QuestionsStore, "apply_answer", apply_then_die):
             with self.assertRaises(Crash):
-                listener.process_answer(listener.feeds[0], _answer_row(4187))
+                listener.process_answer(listener.feeds[0], self.delivered(4187))
 
         self.assertEqual(self.marker_count(4187), 1, "the write did land")
         self.assertEqual(self.watermark(), 0, "but the watermark must not have moved")
+        self.assertEqual(self.seq_watermark(), 0, "nor the answer cursor")
 
         self._replay()
-        self._assert_applied_exactly_once(4187)
+        self._assert_applied_exactly_once(4187, finalized=False)
 
     # step 5 — the finalizing PATCH
     def test_crash_between_apply_and_patch_replays_exactly_once(self):
@@ -482,15 +562,16 @@ class TestCrashInjection(ListenerTestCase):
         self.client_for().edit_error = Crash("kill -9")
 
         with self.assertRaises(Crash):
-            listener.process_answer(listener.feeds[0], _answer_row(4187))
+            listener.process_answer(listener.feeds[0], self.delivered(4187))
 
         self.assertEqual(self.marker_count(4187), 1)
         self.assertEqual(self.watermark(), 0)
+        self.assertEqual(self.seq_watermark(), 0)
         self.assertEqual(self.client_for().edits, [])
 
         self.client_for().edit_error = None
         self._replay()
-        self._assert_applied_exactly_once(4187)
+        self._assert_applied_exactly_once(4187, finalized=False)
 
     # step 6 — the watermark advance itself
     def test_crash_at_watermark_advance_replays_exactly_once(self):
@@ -500,10 +581,11 @@ class TestCrashInjection(ListenerTestCase):
 
         with patch.object(qll, "mutate_index", side_effect=Crash("kill -9")):
             with self.assertRaises(Crash):
-                listener.process_answer(listener.feeds[0], _answer_row(4187))
+                listener.process_answer(listener.feeds[0], self.delivered(4187))
 
         self.assertEqual(self.marker_count(4187), 1)
         self.assertEqual(self.watermark(), 0)
+        self.assertEqual(self.seq_watermark(), 0)
         self.assertEqual(len(self.client_for().edits), 1)
 
         self._replay()
@@ -678,10 +760,11 @@ class TestMissingIndexEntry(ListenerTestCase):
         applied = self.queue_text()
         self.assertEqual(self.watermark(), 4188)
 
-        # Restore an older index: routing records intact, watermark lost.
+        # Restore an older index: routing records intact, both cursors lost.
         def _reset(idx):
             idx.watermarks = {}
             idx.watermark = 0
+            idx.seq_watermarks = {}
 
         qll.mutate_index(_reset, path=self.index_path, lock_path=self.index_lock)
         self.assertEqual(self.watermark(), 0)
@@ -1362,7 +1445,7 @@ class TestLateAnswer(ListenerTestCase):
 
         fresh = self.make_listener()
         self.assertEqual(
-            fresh.process_answer(fresh.feeds[0], _answer_row(4187, "Option 2")), "applied"
+            fresh.process_answer(fresh.feeds[0], _answer_row(4187, "Option 2")), "already"
         )
         self.assertEqual(self.queue_text(), before)
 
@@ -1685,6 +1768,623 @@ class TestCli(unittest.TestCase):
 
         self.assertEqual(len(client.get_calls), 1)
         self.assertTrue(status_path.is_file())
+
+
+
+# ── Epic 51: the answer cursor, outcomes, rollout ─────────────────────────────
+
+
+class TestApplyPipelineOldRelay(TestApplyPipeline):
+    """The happy path again against a pre-v6 relay (matrix: new listener, old relay)."""
+
+    OLD_RELAY = True
+
+
+class TestWatermarkDisciplineOldRelay(TestWatermarkDiscipline):
+    OLD_RELAY = True
+
+
+class TestCrashInjectionOldRelay(TestCrashInjection):
+    OLD_RELAY = True
+
+
+class TestMissingIndexEntryOldRelay(TestMissingIndexEntry):
+    OLD_RELAY = True
+
+
+class TestAckNotificationsOldRelay(TestAckNotifications):
+    OLD_RELAY = True
+
+
+FOUR_QUESTIONS_MD = """\
+# Questions for the product lead
+
+## Q-001 — First  [open]
+
+Body.
+
+## Q-002 — Second  [open]
+
+Body.
+
+## Q-003 — Third  [open]
+
+Body.
+
+## Q-004 — Fourth  [open]
+
+Body.
+"""
+
+
+def _foreign_rows(first_id: int, count: int) -> list:
+    """Answered rows this index never knew: permission prompts and the like."""
+    return [_answer_row(first_id + i, "Approve", kind="permission") for i in range(count)]
+
+
+class TestAnswerCursor(ListenerTestCase):
+    """Architecture §3: both cursors, mode per page, both advanced, monotonic."""
+
+    def test_every_poll_sends_both_cursors(self):
+        self.add_index_entry(200, qid="Q-002")
+        listener = self.make_listener()
+        listener.run_cycle()
+        client = self.client_for()
+        self.assertEqual(client.polls[-1]["after"], 0)
+        self.assertEqual(client.polls[-1]["after_seq"], 0, "a missing seq watermark is 0, sent")
+
+        client.answer(_answer_row(200, "Hold"))
+        listener.run_cycle()
+        listener.run_cycle()
+        self.assertEqual(client.polls[-1]["after"], 200)
+        self.assertEqual(client.polls[-1]["after_seq"], 1)
+        self.assertEqual(listener.feeds[0].cursor, qll.CURSOR_SEQ)
+
+    def test_the_incident_an_older_question_answered_after_a_newer_one(self):
+        """Q-613: B (newer id) answered and polled, then A (older id) answered
+        and polled.  Today's id cursor is already past A and never returns it."""
+        self.add_index_entry(100, qid="Q-001")   # A
+        self.add_index_entry(200, qid="Q-002")   # B
+        client = self.client_for()
+        listener = self.make_listener()
+
+        client.answer(_answer_row(200, "Hold"))          # B first
+        listener.run_cycle()
+        self.assertEqual(self.marker_count(200), 1)
+
+        client.answer(_answer_row(100, "Ship it"))       # then A
+        listener.run_cycle()
+        listener.run_cycle()
+
+        self.assertEqual(self.marker_count(100), 1, "the older question's answer was lost")
+        self.assertEqual(self.marker_count(200), 1)
+        text = self.queue_text()
+        self.assertIn("## Q-001 — Should we ship on Friday?  [resolved]", text)
+        self.assertIn("## Q-002 — Second question  [resolved]", text)
+        index = self.index()
+        self.assertEqual(index.messages["100"].outcome, "applied")
+        self.assertEqual(index.messages["200"].outcome, "applied")
+        self.assertEqual(sorted(e[0] for e in client.edits), [100, 200])
+        self.assertEqual(self.watermark(), 200, "the id watermark is max(id), monotonic")
+        self.assertEqual(self.seq_watermark(), 2)
+        self.assertEqual(index.pending, [])
+
+    def test_a_row_without_answer_seq_leaves_the_seq_watermark_alone(self):
+        self.add_index_entry(100, qid="Q-001")
+        listener = self.make_listener()
+        listener.process_answer(listener.feeds[0], _answer_row(100))   # no answer_seq
+        self.assertEqual(self.watermark(), 100)
+        self.assertEqual(self.seq_watermark(), 0)
+
+    def test_the_seq_watermark_never_moves_backwards(self):
+        index = qll.Index()
+        qll.set_feed_seq_watermark(index, "fp", 50)
+        qll.set_feed_seq_watermark(index, "fp", 20)
+        self.assertEqual(qll.feed_seq_watermark(index, "fp"), 50)
+        self.assertEqual(qll.feed_seq_watermark(index, "other"), 0)
+
+    def test_each_feed_keeps_its_own_seq_watermark(self):
+        config = replace(self.config, tokens=("rly_primary_token", "rly_role_token"))
+        self.add_index_entry(10, qid="Q-001")
+        self.add_index_entry(20, qid="Q-002")
+        self.client_for("rly_primary_token").answer(_answer_row(10))
+        role = self.client_for("rly_role_token")
+        role.rows.extend(_foreign_rows(30, 2))
+        role.answer(_answer_row(20, "Hold"))
+        self.make_listener(config).run_cycle()
+
+        self.assertEqual(self.seq_watermark(qll.token_fingerprint("rly_primary_token")), 1)
+        self.assertEqual(self.seq_watermark(qll.token_fingerprint("rly_role_token")), 3)
+
+
+class TestOldRelay(ListenerTestCase):
+    """Matrix row "new listener, old relay": today's behaviour, exactly."""
+
+    OLD_RELAY = True
+
+    def test_polls_by_id_the_seq_watermark_stays_zero_and_no_page_repeats(self):
+        self.add_index_entry(100, qid="Q-001")
+        self.add_index_entry(700, qid="Q-002")
+        client = self.client_for()
+        client.rows.extend(_foreign_rows(101, 550))      # ids 101..650
+        client.answer(_answer_row(100, "Ship it"))
+        listener = self.make_listener()
+
+        seen: list[int] = []
+        real_process = qll.Listener.process_answer
+
+        def counting(self_listener, feed, row):
+            seen.append(int(row["id"]))
+            return real_process(self_listener, feed, row)
+
+        with patch.object(qll.Listener, "process_answer", counting):
+            for _ in range(3):
+                listener.run_cycle()
+            client.answer(_answer_row(700, "Hold"))
+            listener.run_cycle()
+            listener.run_cycle()
+
+        afters = [p["after"] for p in client.polls]
+        self.assertEqual(afters, [0, 599, 650, 650, 700], "the id cursor pages exactly as today")
+        self.assertTrue(all(p["after_seq"] == 0 for p in client.polls))
+        self.assertEqual(len(seen), len(set(seen)), "a row was processed twice")
+        self.assertEqual(len(seen), 552)
+        self.assertEqual(self.seq_watermark(), 0)
+        self.assertEqual(self.index().seq_watermarks, {})
+        self.assertEqual(self.watermark(), 700)
+        self.assertEqual(self.marker_count(100), 1)
+        self.assertEqual(self.marker_count(700), 1)
+        self.assertEqual(listener.feeds[0].cursor, qll.CURSOR_ID)
+
+    def test_the_incident_still_loses_the_answer_against_an_old_relay(self):
+        """Not fixed without the relay (51-01's deploy) — and not made worse."""
+        self.add_index_entry(100, qid="Q-001")
+        self.add_index_entry(200, qid="Q-002")
+        client = self.client_for()
+        listener = self.make_listener()
+        client.answer(_answer_row(200, "Hold"))
+        listener.run_cycle()
+        client.answer(_answer_row(100, "Ship it"))
+        listener.run_cycle()
+
+        self.assertEqual(self.marker_count(100), 0)
+        self.assertIsNone(self.index().messages["100"].outcome)
+        self.assertEqual(self.watermark(), 200)
+
+
+class TestMigrationReplay(ListenerTestCase):
+    """Architecture §5: an index from before epic 51 meets a v6 relay."""
+
+    PRIMARY_FP = qll.token_fingerprint("rly_primary_token")
+
+    def setUp(self):
+        super().setUp()
+        (self.ws / REL_PATH).write_text(FOUR_QUESTIONS_MD, encoding="utf-8")
+        config = qs.load_questions_config(str(self.ws), roles_path=self.ws / ".claude" / "roles.toml")
+        store = qs.store_for_root(config, self.ws)
+        # Resolved by today's listener: 101 and 103 applied, 102 a late answer.
+        self.assertIs(store.apply_answer("Q-001", "Yes", "@hpl", 101, role="hpl"), qs.ApplyResult.APPLIED)
+        self.assertTrue(store.withdraw("Q-002", "moot", role="hpl").ok)
+        self.assertIs(store.apply_answer("Q-002", "Late", "@hpl", 102, role="hpl"), qs.ApplyResult.LATE)
+        self.assertIs(store.apply_answer("Q-003", "No", "@hpl", 103, role="hpl"), qs.ApplyResult.APPLIED)
+        self.resolved_text = self.queue_text()
+
+        def entry(qid):
+            return {
+                "workspace_id": "test-ws", "anchor": "repo", "root": str(self.ws),
+                "rel_path": REL_PATH, "qid": qid, "role": "hpl",
+                "created_at": "2026-11-20T10:00:00Z",
+            }
+
+        # The index exactly as today's code writes it: no seq_watermarks, no
+        # outcome / closed_at / token_fp.  The id watermark is past everything.
+        self.index_path.write_text(json.dumps({
+            "watermark": 6000,
+            "messages": {"101": entry("Q-001"), "102": entry("Q-002"),
+                         "103": entry("Q-003"), "104": entry("Q-004")},
+            "pending": [],
+            "watermarks": {self.PRIMARY_FP: 6000},
+        }), encoding="utf-8")
+
+        # The relay's answer log: 600 foreign rows, ours interleaved; 604 rows.
+        client = self.client_for()
+        foreign = _foreign_rows(5000, 600)
+        client.rows.extend(foreign[:300])
+        client.rows.extend([_answer_row(101, "Yes"), _answer_row(102, "Late"),
+                            _answer_row(103, "No")])
+        client.rows.extend(foreign[300:450])
+        client.rows.append(_answer_row(104, "Fourth answer"))   # the lost one
+        client.rows.extend(foreign[450:])
+
+    def _replay_until_drained(self, listener) -> None:
+        for _ in range(4):
+            listener.run_cycle()
+
+    def test_the_replay_applies_the_open_entry_and_records_the_rest(self):
+        client = self.client_for()
+        listener = self.make_listener()
+        self._replay_until_drained(listener)
+
+        pages = [p["after_seq"] for p in client.polls]
+        self.assertEqual(pages[:3], [0, 500, 604], "two pages, then caught up")
+
+        # The open one is applied, and finalized.
+        self.assertEqual(self.marker_count(104), 1)
+        self.assertIn("## Q-004 — Fourth  [resolved]", self.queue_text())
+        index = self.index()
+        self.assertEqual(index.messages["104"].outcome, "applied")
+
+        # The resolved ones are recorded as applied with no finalize call, and
+        # no queue write: the late answer's Telegram text is left as it was.
+        for mid in ("101", "102", "103"):
+            self.assertEqual(index.messages[mid].outcome, "applied", mid)
+            self.assertTrue(index.messages[mid].closed_at)
+        self.assertEqual([e[0] for e in client.edits], [104])
+        for mid in (101, 102, 103):
+            self.assertEqual(self.marker_count(mid), 1)
+        self.assertIn("**Late answer** — recorded after this entry was marked [withdrawn]",
+                      self.queue_text())
+        self.assertIn("## Q-002 — Second  [withdrawn]", self.queue_text())
+
+        # The foreign rows are skipped: nothing recorded, nothing pending.
+        self.assertEqual(sorted(index.messages), ["101", "102", "103", "104"])
+        self.assertEqual(index.pending, [])
+        self.assertEqual(self.seq_watermark(), 604, "the last row's answer_seq")
+        self.assertEqual(self.watermark(), 6000, "the id watermark never moves backwards")
+
+        # The index was upgraded in place by ordinary operation.
+        raw = json.loads(self.index_path.read_text(encoding="utf-8"))
+        self.assertEqual(raw["seq_watermarks"], {self.PRIMARY_FP: 604})
+        self.assertEqual(raw["messages"]["104"]["token_fp"], self.PRIMARY_FP)
+        self.assertEqual(raw["messages"]["101"]["outcome"], "applied")
+
+    def test_a_second_replay_from_zero_writes_nothing_and_edits_nothing(self):
+        client = self.client_for()
+        self._replay_until_drained(self.make_listener())
+        text = self.queue_text()
+        edits = list(client.edits)
+
+        def _reset(idx):
+            idx.seq_watermarks = {}
+            idx.watermarks = {}
+            idx.watermark = 0
+
+        qll.mutate_index(_reset, path=self.index_path, lock_path=self.index_lock)
+        writes = []
+        applies = []
+        real_write = qs.QuestionsStore._write
+        real_apply = qs.QuestionsStore.apply_answer
+
+        def counting_write(self_store, *args, **kwargs):
+            writes.append(args)
+            return real_write(self_store, *args, **kwargs)
+
+        def counting_apply(self_store, *args, **kwargs):
+            applies.append(args)
+            return real_apply(self_store, *args, **kwargs)
+
+        with patch.object(qs.QuestionsStore, "_write", counting_write), \
+             patch.object(qs.QuestionsStore, "apply_answer", counting_apply):
+            self._replay_until_drained(self.make_listener())
+
+        self.assertEqual(client.polls[-4]["after_seq"], 0, "the replay really started at 0")
+        self.assertEqual(writes, [], "a replay of recorded outcomes wrote a queue file")
+        self.assertEqual(applies, [], "an entry with an outcome must not reach the store")
+        self.assertEqual(self.queue_text(), text)
+        self.assertEqual(client.edits, edits, "a replay must not edit a Telegram message")
+        self.assertEqual(self.seq_watermark(), 604)
+
+
+class TestOutcomes(ListenerTestCase):
+    """Architecture §4: who writes ``outcome`` / ``closed_at`` / ``token_fp``."""
+
+    FP = qll.token_fingerprint("rly_primary_token")
+
+    def test_an_applied_answer_records_outcome_closed_at_and_token_fp(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().answer(_answer_row(4187))
+        self.make_listener().run_cycle()
+        entry = self.index().messages["4187"]
+        self.assertEqual(entry.outcome, "applied")
+        self.assertEqual(entry.closed_at, "2023-11-14T22:13:20Z")
+        self.assertEqual(entry.token_fp, self.FP)
+
+    def test_a_late_answer_records_late(self):
+        config = qs.load_questions_config(str(self.ws), roles_path=self.ws / ".claude" / "roles.toml")
+        qs.store_for_root(config, self.ws).withdraw("Q-001", "moot", role="hpl")
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().answer(_answer_row(4187))
+        self.make_listener().run_cycle()
+        self.assertEqual(self.index().messages["4187"].outcome, "late")
+
+    def test_an_ack_records_acked(self):
+        self.add_index_entry(900, qid=None, rel_path="")
+        self.client_for().answer(_answer_row(900, "Acknowledge"))
+        self.make_listener().run_cycle()
+        entry = self.index().messages["900"]
+        self.assertEqual(entry.outcome, "acked")
+        self.assertEqual(entry.token_fp, self.FP)
+
+    def test_a_failure_records_no_outcome_but_learns_the_feed(self):
+        self.add_index_entry(4187, qid="Q-404")
+        self.client_for().answer(_answer_row(4187))
+        self.make_listener().run_cycle()
+        entry = self.index().messages["4187"]
+        self.assertIsNone(entry.outcome)
+        self.assertIsNone(entry.closed_at)
+        self.assertEqual(entry.token_fp, self.FP)
+        self.assertEqual([p.message_id for p in self.index().pending], [4187])
+
+    def test_a_row_with_no_index_entry_creates_none(self):
+        self.client_for().answer(_answer_row(7777))
+        self.make_listener().run_cycle()
+        self.assertEqual(self.index().messages, {})
+
+    def test_a_recorded_token_fp_is_never_overwritten(self):
+        config = replace(self.config, tokens=("rly_primary_token", "rly_role_token"))
+        entry = self.add_index_entry(4187, qid="Q-001")
+        qll.add_message_entry(
+            4187, replace(entry, token_fp="from-the-mcp"),
+            path=self.index_path, lock_path=self.index_lock,
+        )
+        self.client_for("rly_role_token").answer(_answer_row(4187))
+        self.make_listener(config).run_cycle()
+        self.assertEqual(self.index().messages["4187"].token_fp, "from-the-mcp")
+        self.assertEqual(self.index().messages["4187"].outcome, "applied")
+
+    def _closed_entry(self, *, token_fp="from-the-mcp"):
+        entry = self.add_index_entry(4187, qid="Q-001")
+        qll.add_message_entry(
+            4187,
+            replace(entry, outcome="cancelled", closed_at="2026-11-01T00:00:00Z", token_fp=token_fp),
+            path=self.index_path, lock_path=self.index_lock,
+        )
+
+    def _assert_still_closed(self):
+        entry = self.index().messages["4187"]
+        self.assertEqual(
+            (entry.outcome, entry.closed_at, entry.token_fp),
+            ("cancelled", "2026-11-01T00:00:00Z", "from-the-mcp"),
+        )
+
+    def test_mark_entry_never_overwrites_an_outcome_closed_at_or_token_fp(self):
+        """Invariant 4: the outcome, once written, is final (51-03 review)."""
+        self._closed_entry()
+        listener = self.make_listener()
+
+        def _mutate(idx):
+            qll.Listener._mark_entry(
+                idx, 4187, outcome="applied", closed_at="2030-01-01T00:00:00Z",
+                token_fp="another-feed",
+            )
+
+        qll.mutate_index(_mutate, path=self.index_path, lock_path=self.index_lock)
+        self._assert_still_closed()
+        self.assertIsNotNone(listener)
+
+    def test_every_write_path_leaves_a_recorded_outcome_final(self):
+        self._closed_entry()
+        listener = self.make_listener()
+        feed = listener.feeds[0]
+        self.now += 3600
+        listener._terminal(
+            feed, message_id=4187, error=None, answer="x", answered_at="", outcome="applied"
+        )
+        self._assert_still_closed()
+        listener._advance_only(feed, 4187, outcome="acked")
+        self._assert_still_closed()
+        listener._drop_pending(4187, outcome="late")
+        self._assert_still_closed()
+
+    def test_a_failed_terminal_write_does_not_replace_a_recorded_token_fp(self):
+        self._closed_entry()
+        listener = self.make_listener()
+        listener._terminal(
+            listener.feeds[0], message_id=4187, error="boom", answer="x", answered_at=""
+        )
+        self._assert_still_closed()
+
+    def test_step_1b_an_entry_with_an_outcome_is_skipped(self):
+        """Final means final: even an open queue entry is not touched."""
+        entry = self.add_index_entry(4187, qid="Q-001")
+        qll.add_message_entry(
+            4187, replace(entry, outcome="cancelled", closed_at="2026-11-01T00:00:00Z"),
+            path=self.index_path, lock_path=self.index_lock,
+        )
+        before = self.queue_text()
+        client = self.client_for()
+        client.answer(_answer_row(4187))
+        listener = self.make_listener()
+
+        with patch.object(qll, "resolve_target", side_effect=AssertionError("applied")):
+            listener.run_cycle()
+
+        self.assertEqual(self.queue_text(), before)
+        self.assertEqual(client.edits, [])
+        self.assertEqual(self.watermark(), 4187)
+        self.assertEqual(self.seq_watermark(), 1)
+        entry = self.index().messages["4187"]
+        self.assertEqual((entry.outcome, entry.closed_at), ("cancelled", "2026-11-01T00:00:00Z"))
+        self.assertEqual(
+            listener.process_answer(listener.feeds[0], self.delivered(4187)), "already"
+        )
+
+    def test_already_on_record_is_success_without_finalize(self):
+        config = qs.load_questions_config(str(self.ws), roles_path=self.ws / ".claude" / "roles.toml")
+        qs.store_for_root(config, self.ws).apply_answer("Q-001", "By hand", "@hpl", 4187, role="hpl")
+        before = self.queue_text()
+        self.add_index_entry(4187, qid="Q-001")
+        client = self.client_for()
+        client.answer(_answer_row(4187))
+        listener = self.make_listener()
+        listener.run_cycle()
+
+        self.assertEqual(self.queue_text(), before)
+        self.assertEqual(client.edits, [])
+        self.assertIsNone(listener.last_applied, "``already`` is not a fresh apply")
+        self.assertEqual(self.index().messages["4187"].outcome, "applied")
+        self.assertEqual(self.index().pending, [])
+
+    def test_a_successful_pending_retry_records_the_outcome(self):
+        self.add_index_entry(4187, qid="Q-777")
+        self.client_for().answer(_answer_row(4187, "Ship it"))
+        listener = self.make_listener()
+        listener.run_cycle()
+        self.assertIsNone(self.index().messages["4187"].outcome)
+
+        path = self.ws / REL_PATH
+        path.write_text(
+            path.read_text(encoding="utf-8") + "\n## Q-777 — Late arrival  [open]\n\nBody.\n",
+            encoding="utf-8",
+        )
+        self.now += 3600
+        self.assertEqual(listener.retry_pending(), 1)
+        index = self.index()
+        self.assertEqual(index.pending, [])
+        self.assertEqual(index.messages["4187"].outcome, "applied")
+
+    def test_a_pending_retry_that_finds_the_answer_on_record_does_not_finalize(self):
+        self.add_index_entry(4187, qid="Q-777")
+        client = self.client_for()
+        client.answer(_answer_row(4187, "Ship it"))
+        listener = self.make_listener()
+        listener.run_cycle()
+
+        path = self.ws / REL_PATH
+        path.write_text(
+            path.read_text(encoding="utf-8") + "\n## Q-777 — Late arrival  [open]\n\nBody.\n",
+            encoding="utf-8",
+        )
+        config = qs.load_questions_config(str(self.ws), roles_path=self.ws / ".claude" / "roles.toml")
+        qs.store_for_root(config, self.ws).apply_answer("Q-777", "Ship it", "@hpl", 4187, role="hpl")
+        self.now += 3600
+        self.assertEqual(listener.retry_pending(), 0, "an ``already`` is not counted as applied")
+        self.assertEqual(self.index().pending, [])
+        self.assertEqual(self.index().messages["4187"].outcome, "applied")
+        self.assertEqual(client.edits, [])
+
+    def test_a_sidecar_drop_records_no_outcome(self):
+        config = replace(self.config, max_attempts=2)
+        self.add_index_entry(4187, qid="Q-777")
+        self.client_for().answer(_answer_row(4187, "Ship it"))
+        listener = self.make_listener(config)
+        listener.run_cycle()
+        self.now += 7200
+        listener.retry_pending()
+        self.assertEqual(self.index().pending, [])
+        self.assertIsNone(self.index().messages["4187"].outcome)
+
+    def test_a_crash_between_apply_and_the_terminal_write_moves_neither_watermark(self):
+        """Epic 51 invariant 5: both cursors move only with the outcome."""
+        self.add_index_entry(4187, qid="Q-001")
+        client = self.client_for()
+        client.rows.extend(_foreign_rows(10, 3))
+        client.answer(_answer_row(4187))
+        listener = self.make_listener()
+
+        with patch.object(qll.Listener, "_terminal", side_effect=Crash("kill -9")):
+            with self.assertRaises(Crash):
+                listener.run_cycle()
+
+        self.assertEqual(self.marker_count(4187), 1, "the apply landed")
+        self.assertEqual(self.watermark(), 12, "the foreign rows before it were accounted for")
+        self.assertEqual(self.seq_watermark(), 3, "but the crashed row's seq was not")
+        self.assertIsNone(self.index().messages["4187"].outcome)
+
+        self.make_listener().run_cycle()
+        self.assertEqual(self.marker_count(4187), 1)
+        self.assertEqual(self.watermark(), 4187)
+        self.assertEqual(self.seq_watermark(), 4)
+        self.assertEqual(self.index().messages["4187"].outcome, "applied")
+
+    def test_absent_questions_section_routes_to_pending_as_before(self):
+        """Epic 23 invariant 9: a workspace with no ``[questions]`` behaves as today."""
+        (self.ws / ".claude" / "roles.toml").write_text(
+            'workspace_id = "test-ws"\ndefault = "hpl"\n\n[role.hpl]\ntitle = "PL"\n',
+            encoding="utf-8",
+        )
+        before = self.queue_text()
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().answer(_answer_row(4187))
+        self.make_listener().run_cycle()
+
+        self.assertEqual(self.queue_text(), before)
+        pending = self.index().pending
+        self.assertEqual([p.message_id for p in pending], [4187])
+        self.assertIn("no [questions] section", pending[0].last_error)
+        self.assertIsNone(self.index().messages["4187"].outcome)
+        self.assertEqual(self.client_for().edits, [])
+
+
+class TestIndexSchemaCompat(ListenerTestCase):
+    """An index written before epic 51 loads; one written after loads too."""
+
+    LEGACY = {
+        "watermark": 4192,
+        "messages": {
+            "4187": {
+                "workspace_id": "hyppie-flow", "anchor": "repo", "root": "/x",
+                "rel_path": "docs/questions/for-product-lead.md", "qid": "Q-042",
+                "role": "hpl", "created_at": "2026-08-26T14:02:11Z",
+            },
+        },
+        "pending": [],
+        "watermarks": {"9f2c1ab0c4d5e6f7": 4192},
+    }
+
+    def test_a_legacy_index_loads_with_no_outcomes_and_no_seq_watermarks(self):
+        index = qll.Index.from_dict(json.loads(json.dumps(self.LEGACY)))
+        entry = index.messages["4187"]
+        self.assertIsNone(entry.outcome)
+        self.assertIsNone(entry.closed_at)
+        self.assertIsNone(entry.token_fp)
+        self.assertEqual(index.seq_watermarks, {})
+        self.assertEqual(qll.feed_seq_watermark(index, "9f2c1ab0c4d5e6f7"), 0)
+
+    def test_unset_fields_are_omitted_so_an_entry_round_trips_unchanged(self):
+        raw = self.LEGACY["messages"]["4187"]
+        self.assertEqual(qll.IndexEntry.from_dict(raw).to_dict(), raw)
+
+    def test_set_fields_round_trip(self):
+        raw = dict(self.LEGACY["messages"]["4187"], outcome="late",
+                   closed_at="2026-11-25T12:00:00Z", token_fp="3423bf1ef68de96c")
+        self.assertEqual(qll.IndexEntry.from_dict(raw).to_dict(), raw)
+        index = qll.Index.from_dict(dict(self.LEGACY, seq_watermarks={"fp": "12", "bad": "x"}))
+        self.assertEqual(index.seq_watermarks, {"fp": 12}, "a malformed value is dropped")
+        self.assertEqual(qll.Index.from_dict(index.to_dict()).seq_watermarks, {"fp": 12})
+
+
+class TestStatusShowsTheAnswerCursor(ListenerTestCase):
+
+    def test_status_file_and_status_text_show_the_seq_watermark(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().rows.extend(_foreign_rows(10, 2))
+        self.client_for().answer(_answer_row(4187))
+        self.make_listener().run_cycle()
+
+        status = qll.read_status(self.status_path)
+        feed = status["feeds"][0]
+        self.assertEqual(feed["watermark"], 4187)
+        self.assertEqual(feed["seq_watermark"], 3)
+        self.assertEqual(feed["cursor"], "answer_seq")
+        rendered = qll.format_status(status, self.index(), running=True, config=self.config)
+        self.assertIn("watermark=4187 seq_watermark=3", rendered)
+        self.assertIn("cursor=answer_seq", rendered)
+
+    def test_an_old_status_file_falls_back_to_the_index(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().answer(_answer_row(4187))
+        self.make_listener().run_cycle()
+        status = qll.read_status(self.status_path)
+        for feed in status["feeds"]:
+            feed.pop("seq_watermark")
+            feed.pop("cursor")
+        rendered = qll.format_status(status, self.index(), running=False, config=self.config)
+        self.assertIn("seq_watermark=1", rendered)
+
+    def test_never_polled_feeds_show_the_index_cursors(self):
+        rendered = qll.format_status(None, self.index(), running=False, config=self.config)
+        self.assertIn("(never polled) watermark=0 seq_watermark=0", rendered)
 
 
 if __name__ == "__main__":

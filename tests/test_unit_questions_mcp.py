@@ -568,6 +568,93 @@ class TestIndexRoundTrip(QuestionsLibTestCase):
         self.assertIn("4002", idx.messages)
 
 
+class TestIndexTokenFingerprint(QuestionsLibTestCase):
+    """Epic 51 architecture §4: the entry records its feed — the fingerprint only."""
+
+    def _raw_index(self) -> str:
+        return self.index_path.read_text(encoding="utf-8")
+
+    def test_ask_records_the_token_fingerprint(self):
+        self._call_ask(title="Feed test", message_id=6001)
+        entry = qll.read_index(self.index_path).messages["6001"]
+        self.assertEqual(entry.token_fp, qll.token_fingerprint("rly_hpl_token"))
+        self.assertIsNone(entry.outcome)
+        self.assertNotIn("rly_hpl_token", self._raw_index(), "token material in the index")
+
+    def test_ask_to_another_role_records_that_roles_feed(self):
+        self._call_ask(title="Tech", role="htl", message_id=6002)
+        entry = qll.read_index(self.index_path).messages["6002"]
+        self.assertEqual(entry.token_fp, qll.token_fingerprint("rly_htl_token"))
+        self.assertNotIn("rly_htl_token", self._raw_index())
+
+    def test_notify_ack_records_the_token_fingerprint(self):
+        self._call_notify(text="Ack me", ack=True, message_id=6003)
+        entry = qll.read_index(self.index_path).messages["6003"]
+        self.assertIsNone(entry.qid)
+        self.assertEqual(entry.token_fp, qll.token_fingerprint("rly_hpl_token"))
+        self.assertNotIn("rly_hpl_token", self._raw_index())
+
+
+class TestAbsentQuestionsNothingChanges(QuestionsLibTestCase):
+    """Epic 23 invariant 9 under epic 51: no ``[questions]`` → the relay calls
+    are what they were; the fingerprint never reaches the relay."""
+
+    def setUp(self):
+        super().setUp()
+        self.ws = _WorkspaceFixture(ROLES_TOML_NO_QUESTIONS)
+        with lib._ws_lock:
+            lib._ws_cache.clear()
+
+    def _notify_capturing(self, ack: bool):
+        captured = []
+
+        def fake_send(*args, **kwargs):
+            captured.append((args, kwargs))
+            h = MagicMock()
+            h.message_id = 7001
+            h.telegram_message_id = 7001
+            return h
+
+        fake_client = MagicMock()
+        fake_client.send_message.side_effect = fake_send
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": self.ws.workspace_dir}), \
+             patch.object(roles_config, "load_bindings", return_value=_make_fake_bindings()), \
+             patch.object(lib, "_client", return_value=fake_client), \
+             patch.object(qll, "INDEX_PATH", self.index_path), \
+             patch.object(qll, "_LOCK_PATH", self.index_lock):
+            result = lib.notify(text="Hi", ack=ack)
+        return result, captured
+
+    def test_ask_sends_nothing_and_records_nothing(self):
+        result = self._call_ask()
+        self.assertIn("error", result)
+        self.assertFalse(self.index_path.exists())
+
+    def test_notify_relay_calls_are_unchanged(self):
+        for ack, kind in ((False, "notification"), (True, "question")):
+            with self.subTest(ack=ack):
+                with lib._ws_lock:
+                    lib._ws_cache.clear()
+                result, captured = self._notify_capturing(ack)
+                self.assertTrue(result["dispatched"])
+                self.assertEqual(len(captured), 1)
+                args, kwargs = captured[0]
+                self.assertEqual(args, ())
+                self.assertEqual(
+                    sorted(kwargs),
+                    ["idempotency_key", "keyboard", "kind", "reply_required", "text", "ttl_sec"],
+                )
+                self.assertEqual(kwargs["kind"], kind)
+                self.assertNotIn(qll.token_fingerprint("rly_hpl_token"), json.dumps(kwargs))
+
+    def test_notify_ack_index_entry_gains_only_the_fingerprint(self):
+        self._notify_capturing(True)
+        raw = json.loads(self.index_path.read_text(encoding="utf-8"))["messages"]["7001"]
+        self.assertEqual(
+            sorted(raw), ["anchor", "created_at", "rel_path", "role", "root", "token_fp", "workspace_id"]
+        )
+
+
 # ── Test: notify modes ────────────────────────────────────────────────────────
 
 

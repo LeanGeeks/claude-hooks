@@ -149,6 +149,11 @@ class ApplyResult(str, Enum):
     #: flipped, because the entry was no longer open (withdrawn, resolved by
     #: hand, superseded …).  A success: the decision is on record (epic 46 D5).
     LATE = "late"
+    #: An answer block citing this relay message id is already in the file, so
+    #: nothing was written (invariant 3).  A success, but not a fresh apply: the
+    #: caller must not re-finalize, which would overwrite what the first apply
+    #: showed the human — a late-answer note, for one (epic 51 D5).
+    ALREADY = "already"
 
 
 class WithdrawOutcome(str, Enum):
@@ -1665,8 +1670,9 @@ class QuestionsStore:
         action (brd §9).
 
         Idempotent on *message_id*: an answer block already citing it makes the
-        call a no-op success (invariant 3).  ``not_found`` and ``conflict`` are
-        normal outcomes routed to ``pending`` by the caller, never exceptions.
+        call a no-op that returns :attr:`ApplyResult.ALREADY` (invariant 3,
+        epic 51 D5).  ``not_found`` and ``conflict`` are normal outcomes routed
+        to ``pending`` by the caller, never exceptions.
 
         **An answer flips the status only from the open word** (epic 46 D5).
         If the entry is withdrawn, or carries any other status — resolved by
@@ -1680,10 +1686,9 @@ class QuestionsStore:
         with self.lock():
             located = self._locate(qid, rel_path=rel_path, role=role, message_id=message_id)
             if located.result is not ApplyResult.APPLIED:
+                # not_found, conflict, or ALREADY: located by an existing marker.
                 return located.result
-            if located.entry is None:
-                # Located by an existing marker: already applied.
-                return ApplyResult.APPLIED
+            assert located.entry is not None
             assert located.path is not None and located.lines is not None
 
             entry = located.entry
@@ -1918,7 +1923,9 @@ class QuestionsStore:
         """Find the single entry for *qid* (contract rule 5).
 
         Zero candidates → ``not_found``; two or more → ``conflict``, in the
-        target file or across the queue set.  The store never picks.
+        target file or across the queue set.  The store never picks.  With a
+        *message_id*, a file already holding its answer marker → ``already``
+        (and no entry): only :meth:`apply_answer` passes one.
         """
         key = parse_id(self.fmt, qid)
         if key is None:
@@ -1933,7 +1940,7 @@ class QuestionsStore:
                 # Already applied — idempotent success even if the file has
                 # since grown an ambiguity (invariant 3 outranks rule 5 here:
                 # the work is provably done, so there is nothing to guess).
-                return _Located(ApplyResult.APPLIED, path, lines, None)
+                return _Located(ApplyResult.ALREADY, path, lines, None)
             for entry in parse_entries(lines, self.fmt, path):
                 if entry.key == key:
                     matches.append((path, lines, entry))

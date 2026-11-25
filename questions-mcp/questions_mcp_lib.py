@@ -707,6 +707,9 @@ def ask(
             qid=qid,
             role=dest.role_id,
             created_at=_utc_now(),
+            # The feed this answer will arrive on — the fingerprint, never the
+            # token (epic 51 architecture §4).
+            token_fp=qll.token_fingerprint(dest.token),
         )
         _idx_exc: Exception | None = None
         for _attempt in range(3):
@@ -920,6 +923,7 @@ def notify(
                 qid=None,   # ack-notification — no queue file involved
                 role=dest.role_id,
                 created_at=_utc_now(),
+                token_fp=qll.token_fingerprint(dest.token),
             )
             try:
                 qll.add_message_entry(message_id, index_entry)

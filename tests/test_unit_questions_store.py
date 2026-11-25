@@ -501,7 +501,8 @@ class TestRule5AmbiguityRefuses(StoreTestCase):
         with path.open("a", encoding="utf-8") as fh:
             fh.write("\n## Q-291 — ANSWERED: duplicate  [resolved]\n")
         before = path.read_bytes()
-        self.assertIs(store.apply_answer("Q-291", "x", "@hpl", 65, role="hpl"), qs.ApplyResult.APPLIED)
+        # Epic 51 D5: the marker short-circuit is ``already``, still a success.
+        self.assertIs(store.apply_answer("Q-291", "x", "@hpl", 65, role="hpl"), qs.ApplyResult.ALREADY)
         self.assertEqual(path.read_bytes(), before)
 
 
@@ -635,7 +636,7 @@ class TestApplyAnswer(StoreTestCase):
         for _ in range(3):
             self.assertIs(
                 self.st.apply_answer("Q-042", "Use JWT.", "@hpl", 81, role="hpl"),
-                qs.ApplyResult.APPLIED,
+                qs.ApplyResult.ALREADY,   # epic 51 D5: on record, nothing written
             )
         self.assertEqual(self.path.read_bytes(), snapshot)
 
@@ -809,7 +810,7 @@ class TestAnswerEscaping(StoreTestCase):
         )
         self.assertIs(
             self.st.apply_answer("Q-001", "another", "@hpl", 999, role="hpl"),
-            qs.ApplyResult.APPLIED,
+            qs.ApplyResult.ALREADY,   # the real 999 marker, from Q-002's apply
         )
         text = self.path.read_text(encoding="utf-8")
         self.assertIn("the real 999", text)
@@ -1730,7 +1731,7 @@ class TestAnswerRacesWithdrawal(StoreTestCase):
         before = path.read_bytes()
         self.assertIs(
             store.apply_answer("Q-001", "Option 2", "@hpl", 4187, role="hpl"),
-            qs.ApplyResult.APPLIED,   # the marker short-circuit: provably done
+            qs.ApplyResult.ALREADY,   # the marker short-circuit: provably done
         )
         self.assertEqual(path.read_bytes(), before)
 
@@ -1753,6 +1754,55 @@ class TestAnswerRacesWithdrawal(StoreTestCase):
             qs.ApplyResult.APPLIED,
         )
         self.assertIn("## Q-002 — Second question  [resolved]", path.read_text(encoding="utf-8"))
+
+
+class TestApplyResultAlready(StoreTestCase):
+    """Epic 51 D5 — "already on record" is its own result, distinct from a fresh apply."""
+
+    def test_an_entry_already_citing_the_message_id_is_already(self):
+        path = self.write_queue("for-product-lead.md", TWO_OPEN)
+        store = self.store()
+        store.apply_answer("Q-001", "Ship it", "@hpl", 4187, role="hpl")
+        before = path.read_bytes()
+        self.assertIs(
+            store.apply_answer("Q-001", "Ship it", "@hpl", 4187, role="hpl"),
+            qs.ApplyResult.ALREADY,
+        )
+        self.assertEqual(path.read_bytes(), before, "``already`` writes nothing")
+
+    def test_a_fresh_open_entry_is_applied(self):
+        self.write_queue("for-product-lead.md", TWO_OPEN)
+        self.assertIs(
+            self.store().apply_answer("Q-002", "yes", "@hpl", 4200, role="hpl"),
+            qs.ApplyResult.APPLIED,
+        )
+
+    def test_a_withdrawn_entry_is_late(self):
+        self.write_queue("for-product-lead.md", TWO_OPEN)
+        store = self.store()
+        store.withdraw("Q-001", "moot", role="hpl")
+        self.assertIs(
+            store.apply_answer("Q-001", "Option 2", "@hpl", 4187, role="hpl"),
+            qs.ApplyResult.LATE,
+        )
+
+    def test_already_is_a_distinct_member(self):
+        self.assertIsNot(qs.ApplyResult.ALREADY, qs.ApplyResult.APPLIED)
+        self.assertEqual(qs.ApplyResult.ALREADY.value, "already")
+
+    def test_the_marker_found_without_an_entry_is_already_not_not_found(self):
+        """The entry was renamed after the apply; the marker still proves it done."""
+        path = self.write_queue("for-product-lead.md", TWO_OPEN)
+        store = self.store()
+        store.apply_answer("Q-001", "Ship it", "@hpl", 4187, role="hpl")
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("## Q-001 — First question", "## Q-901 — First question"),
+            encoding="utf-8",
+        )
+        self.assertIs(
+            store.apply_answer("Q-001", "Ship it", "@hpl", 4187, role="hpl"),
+            qs.ApplyResult.ALREADY,
+        )
 
 
 class TestClaims(StoreTestCase):
