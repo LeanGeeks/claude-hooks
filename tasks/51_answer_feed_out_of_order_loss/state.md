@@ -8,7 +8,7 @@ superseded single-file spec, kept for the record. Where it disagrees with brd/ar
 | # | Task | Status | Depends on | Notes |
 |---|------|--------|------------|-------|
 | 51-01 | [Relay: answer sequence and the `after_seq` feed](./51-01-relay-answer-sequence_sonnet.md) | done | — | `relay-server/` only. Schema v6. **Takes effect only when the relay is redeployed (51-08).** |
-| 51-02 | [Relay: no escalation into the same chat](./51-02-relay-no-self-escalation_sonnet.md) | ready | — | `relay-server/` only. No schema change. |
+| 51-02 | [Relay: no escalation into the same chat](./51-02-relay-no-self-escalation_sonnet.md) | done | — | `relay-server/` only. No schema change. |
 | 51-03 | [Listener: answer cursor, outcomes, `ALREADY`](./51-03-listener-answer-cursor_opus.md) | todo | 51-01 | Index-schema and invariant-2 work. |
 | 51-04 | [Listener: reconcile pass and `--apply-relay`](./51-04-listener-reconcile-and-apply-relay_opus.md) | todo | 51-03 | |
 | 51-05 | [The full option text](./51-05-full-option-text_sonnet.md) | todo | 51-03 | Store + listener. |
@@ -79,4 +79,8 @@ Epic 23's twelve (`tasks/23_async_questions/state.md`) and epic 46's eight bind 
 - **2026-11-25 — 51-01 done.** Schema v6 (`answer_seq`, trigger allocation, O(n) backfill), `after_seq` feed,
   `AnswerResponse.answered_at`/`answer_seq`, `RelayClient.get_answers(after_seq=None)`. Relay suite 363 passed
   (+18); hooks suite 3100 OK (client.py touched). One review fix: backfill tie-break test. Not deployed (51-08).
-  Reports: `agents_output/51-01_*`.
+  Reports: `agents_output/51-01_*`. Committed `8271da2` (with the epic folder and the stub).
+- **2026-11-25 — 51-02 done.** Same-chat escalation dropped at send (stored as no escalation, info log) and
+  cleared without sending in reaper pass 4. Relay suite 366 passed (+3). `tests/test_cancel_cascade.py`'s two
+  self-escalating fixtures now escalate to a second chat; the reviewer confirmed the assertions keep their
+  meaning. Review: no issues. Not deployed (51-08).

@@ -1275,3 +1275,108 @@ class TestParseDurationDaySupport:
         # nudge_count=15 (well past the 4-rung schedule) — repeating tail fires.
         result = _compute_next_nudge_due(now, schedule, True, 15, "UTC", None)
         assert result == now + timedelta(days=7)
+
+
+# ---------------------------------------------------------------------------
+# 51-02: no escalation into the same chat
+# ---------------------------------------------------------------------------
+
+
+async def _post_escalating(
+    tmp_path: Path, name: str, origin_chat: int, target_chat: int
+) -> tuple[sqlite3.Connection, FakeTelegramBackend, httpx.Response]:
+    db_path = str(tmp_path / name)
+    cfg = make_test_config(db_path)
+    db_conn = connect(db_path)
+    init_schema(db_conn)
+    _, token_a = _insert_installation(db_conn, chat_id=origin_chat, label="o")
+    _, token_b = _insert_installation(db_conn, chat_id=target_chat, label="t")
+    backend = FakeTelegramBackend()
+    app = create_app(backend=backend, config=cfg)
+    async with _run_lifespan(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            r = await client.post(
+                "/v1/messages",
+                headers={"Authorization": f"Bearer {token_a}"},
+                json={
+                    "kind": "question",
+                    "text": "urgent?",
+                    "ttl_sec": 600,
+                    "keyboard": [[{"label": "Yes", "value": "yes"}]],
+                    "escalate_after_sec": 1,
+                    "escalate_to_token": token_b,
+                },
+            )
+    return db_conn, backend, r
+
+
+@pytest.mark.asyncio
+async def test_send_same_chat_escalation_not_stored(tmp_path: Path) -> None:
+    conn, backend, r = await _post_escalating(tmp_path, "same.db", 300, 300)
+    assert r.status_code == 200, r.text
+    row = conn.execute(
+        "SELECT escalate_at, escalate_to_token_hash FROM messages WHERE id = ?",
+        (r.json()["message_id"],),
+    ).fetchone()
+    assert row["escalate_at"] is None
+    assert row["escalate_to_token_hash"] is None
+    # The reaper never sends a copy, even long after the deadline.
+    sent_before = len(backend.sent)
+    await reaper_tick(
+        conn, backend, WaiterRegistry(), now=_utcnow() + timedelta(seconds=30)
+    )
+    assert len(backend.sent) == sent_before
+    assert conn.execute(
+        "SELECT COUNT(*) FROM messages WHERE parent_message_id IS NOT NULL"
+    ).fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_send_different_chat_escalation_still_stored(tmp_path: Path) -> None:
+    conn, _backend, r = await _post_escalating(tmp_path, "diff.db", 301, 302)
+    assert r.status_code == 200, r.text
+    row = conn.execute(
+        "SELECT escalate_at, escalate_to_token_hash FROM messages WHERE id = ?",
+        (r.json()["message_id"],),
+    ).fetchone()
+    assert row["escalate_at"] is not None
+    assert row["escalate_to_token_hash"] is not None
+
+
+@pytest.mark.asyncio
+async def test_reaper_clears_legacy_same_chat_escalation(tmp_path: Path) -> None:
+    """A pre-deploy row (escalate_at due, same-chat target) is cleared silently."""
+    conn = _setup_db(tmp_path)
+    backend = FakeTelegramBackend()
+    inst_a, _ = _insert_installation(conn, chat_id=310, label="a")
+    _, token_b = _insert_installation(conn, chat_id=310, label="b")
+    now = _utcnow()
+    nudge_at = now + timedelta(minutes=5)
+    msg_id = _insert_message(
+        conn, inst_a, chat_id=310, tg_message_id=6100,
+        escalate_at=now - timedelta(seconds=1),
+        escalate_to_token_hash=hash_token(token_b),
+        next_nudge_at=nudge_at,
+    )
+
+    await reaper_tick(conn, backend, WaiterRegistry(), now=now)
+
+    assert backend.sent == []
+    row = _get_message(conn, msg_id)
+    assert row["escalate_at"] is None
+    assert row["next_nudge_at"] == _iso(nudge_at)  # ladder untouched
+    assert conn.execute(
+        "SELECT COUNT(*) FROM messages WHERE parent_message_id = ?", (msg_id,)
+    ).fetchone()[0] == 0
+
+    # Next tick: not selected again, still nothing sent.
+    due = conn.execute(
+        "SELECT id FROM messages WHERE state='open' AND escalate_at IS NOT NULL"
+        " AND escalate_at < ?",
+        (_iso(now + timedelta(seconds=31)),),
+    ).fetchall()
+    assert due == []
+    await reaper_tick(conn, backend, WaiterRegistry(), now=now + timedelta(seconds=31))
+    assert backend.sent == []

@@ -652,12 +652,13 @@ def create_app(
 
             escalate_to_token_hash: str | None = None
             escalate_at_str: str | None = None
+            same_chat_escalation = False
             if body.escalate_to_token and body.escalate_after_sec:
                 token_hash_esc = hash_token(body.escalate_to_token)
 
                 def _lookup_esc_inst(th: str = token_hash_esc):
                     return conn.execute(
-                        "SELECT id FROM installations"
+                        "SELECT id, telegram_chat_id FROM installations"
                         " WHERE token_hash = ? AND revoked_at IS NULL"
                         " AND telegram_chat_id IS NOT NULL",
                         (th,),
@@ -671,17 +672,28 @@ def create_app(
                         status_code=422,
                         detail="escalation_token_not_bound",
                     )
-                escalate_to_token_hash = token_hash_esc
-                # Compute escalate_at in active time for the originating chat.
-                esc_recipient = await run_in_thread(load_recipient, conn, int(chat_id))
-                esc_windows = recipient_windows(esc_recipient)
-                esc_dt = advance_active(
-                    now,
-                    timedelta(seconds=body.escalate_after_sec),
-                    esc_recipient.tz,
-                    esc_windows,
-                )
-                escalate_at_str = esc_dt.isoformat() if esc_dt is not None else None
+                if int(esc_inst["telegram_chat_id"]) == int(chat_id):
+                    # Escalating into the chat the question is already in
+                    # only adds a second keyboard; the nudge ladder already
+                    # reminds within the chat. Store no escalation (51-02).
+                    same_chat_escalation = True
+                else:
+                    escalate_to_token_hash = token_hash_esc
+                    # Compute escalate_at in active time for the originating
+                    # chat.
+                    esc_recipient = await run_in_thread(
+                        load_recipient, conn, int(chat_id)
+                    )
+                    esc_windows = recipient_windows(esc_recipient)
+                    esc_dt = advance_active(
+                        now,
+                        timedelta(seconds=body.escalate_after_sec),
+                        esc_recipient.tz,
+                        esc_windows,
+                    )
+                    escalate_at_str = (
+                        esc_dt.isoformat() if esc_dt is not None else None
+                    )
 
             # Per-message nudge schedule: validate syntax at send time so a
             # bad spec is rejected rather than silently defaulting.
@@ -731,6 +743,13 @@ def create_app(
                     return int(cur.lastrowid)
 
             message_id = await run_in_thread(_insert)
+            if same_chat_escalation:
+                logger.info(
+                    "send: escalation target is bound to the originating chat;"
+                    " escalation not stored (message=%s, chat=%s)",
+                    message_id,
+                    chat_id,
+                )
 
             keyboard_dump = (
                 [[btn.model_dump() for btn in row] for row in body.keyboard]
