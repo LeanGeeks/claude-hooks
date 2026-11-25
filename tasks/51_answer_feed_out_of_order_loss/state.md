@@ -10,9 +10,9 @@ superseded single-file spec, kept for the record. Where it disagrees with brd/ar
 | 51-01 | [Relay: answer sequence and the `after_seq` feed](./51-01-relay-answer-sequence_sonnet.md) | done | — | `relay-server/` only. Schema v6. **Takes effect only when the relay is redeployed (51-08).** |
 | 51-02 | [Relay: no escalation into the same chat](./51-02-relay-no-self-escalation_sonnet.md) | done | — | `relay-server/` only. No schema change. |
 | 51-03 | [Listener: answer cursor, outcomes, `ALREADY`](./51-03-listener-answer-cursor_opus.md) | done | 51-01 | Index-schema and invariant-2 work. |
-| 51-04 | [Listener: reconcile pass and `--apply-relay`](./51-04-listener-reconcile-and-apply-relay_opus.md) | todo | 51-03 | |
+| 51-04 | [Listener: reconcile pass and `--apply-relay`](./51-04-listener-reconcile-and-apply-relay_opus.md) | done | 51-03 | |
 | 51-05 | [The full option text](./51-05-full-option-text_sonnet.md) | todo | 51-03 | Store + listener. |
-| 51-06 | [`on_applied` hook](./51-06-on-applied-hook_sonnet.md) | optional · blocked | 51-03, **P0-5** | Do not run without the operator's P0-5 answer. |
+| 51-06 | [`on_applied` hook](./51-06-on-applied-hook_sonnet.md) | todo | 51-03, **P0-5** | Optional; the operator chose P0-5 (b) on 2026-11-25, so it runs. |
 | 51-07 | [Docs and installation](./51-07-docs-and-install_sonnet.md) | todo | 51-01…51-05 (and 51-06 if run) | |
 | 51-08 | [Deploy and live verification](./51-08-deploy-and-live-verification_human.md) | todo | 51-07 | **human** |
 
@@ -27,7 +27,9 @@ requires anyway.
 - **P0-3 — Index entry fields** `outcome`, `closed_at`, `token_fp` (D4, architecture §4), all optional, and
   `Index.seq_watermarks`. 51-03 owns the dataclasses; 51-04 and 51-05 use them and do not reshape them. Locked.
 - **P0-4 — `ApplyResult.ALREADY`** (D5). Owned by 51-03; 51-05 builds on it. Locked.
-- **P0-5 — `on_applied`: OPEN, operator decision.** Spec rev 2 put a command in `roles.toml`. That
+- **P0-5 — `on_applied`: DECIDED 2026-11-25 by the operator: (b)**, the machine-local hook. 51-06 runs as
+  specified in its "Scope, if P0-5 is (b)" section, which includes the written amendment of epic 23 invariant 8.
+  The original framing follows. Spec rev 2 put a command in `roles.toml`. That
   contradicts epic 23 invariant 8 ("No component spawns anything"), and `roles.toml` reaches the listener
   through git sync, so the command would be code from the remote. Options:
   - (a) drop it and leave the wake to hyppie-flow's own watchdog;
@@ -99,3 +101,18 @@ Epic 23's twelve (`tasks/23_async_questions/state.md`) and epic 46's eight bind 
   `ask` and `notify`. The fake relay client now keeps an answer log and has an `old_relay` switch. 8 existing
   assertions were changed as required by D5/P0-4 (the reviewer checked each). One review fix: tests pin
   invariant 4 (outcome and `token_fp` never overwritten). Hooks suite 3160 OK (skipped=2). Not installed.
+  Committed `352c9b6`.
+- **2026-11-25 — P0-5 decided by the operator: (b)**, the machine-local `[questions_listen] on_applied` hook.
+  51-06 moves from `optional · blocked` to `todo`.
+- **2026-11-25 — 51-04 ruling (manager).** `missing` stays final, as architecture §6 specifies. One edge case
+  follows: an old entry with no `token_fp`, whose token is removed from `config.toml` and later re-added, is
+  recorded `missing`, and its later feed answer is skipped by step 1b. `--apply-relay ID --force` recovers it;
+  51-07 documents this. 51-04 also added a public `RelayClient.get_answer(message_id)` (one `wait=0` call).
+  It is additive and live on this machine through the checkout `.pth`.
+- **2026-11-25 — 51-04 done.** Reconcile runs once after the first poll, then every `reconcile_interval`
+  (3600 s by default; `0` disables it). It moves no watermark. It skips entries whose sidecar already cites
+  the message id. A transport error marks the feed down for the rest of that pass. `claude-questions
+  --apply-relay ID [--force]` and the reconcile line in `--status` are in. Hooks suite 3200 OK (skipped=2),
+  relay suite 370. Review: no issues; 5 of 6 mutations caught, and the sixth is an equivalent mutant.
+  **For 51-07:** `--force` on an entry recorded `missing`, `cancelled` or `expired` can apply an answer while the
+  recorded outcome stays as it was (invariant 4). Document that alongside the recovery.

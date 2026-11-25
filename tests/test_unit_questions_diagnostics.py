@@ -1019,5 +1019,359 @@ class TestDocsExist(unittest.TestCase):
         self.assertTrue(doc.is_file(), "docs/questions.example.toml must exist")
 
 
+
+# ── Tests: --apply-relay (epic 51, 51-04) ─────────────────────────────────────
+
+_ROLES_TOML_APPLY = """\
+workspace_id = "apply-ws"
+default      = "hpl"
+
+[role.hpl]
+title = "Product lead"
+
+[questions]
+dir    = "docs/questions"
+anchor = "repo"
+
+[questions.queue]
+hpl = "for-product-lead.md"
+"""
+
+_QUEUE_APPLY = """\
+# Questions for the product lead
+
+## Q-613 — Ship on Friday?  [open]
+
+**Routed to:** @hpl
+
+Ship or hold.
+"""
+
+_APPLY_REL = "docs/questions/for-product-lead.md"
+
+
+class _RelayFake:
+    """The relay calls the listener makes, nothing else.  ``states[id]`` is the
+    per-id endpoint's reply (``open`` by default, or an exception); ``rows`` is
+    the feed, which by default returns nothing (the feed skipped the answer)."""
+
+    def __init__(self):
+        self.states = {}
+        self.rows = []
+        self.edits = []
+        self.answer_calls = []
+
+    def get_answer(self, message_id):
+        self.answer_calls.append(int(message_id))
+        state = self.states.get(int(message_id), {"state": "open"})
+        if isinstance(state, BaseException):
+            raise state
+        return dict(state)
+
+    def get_answers(self, after=0, wait=0, after_seq=None):
+        return [dict(r) for r in self.rows if int(r["answer_seq"]) > int(after_seq or 0)]
+
+    def edit_message(self, message_id, text=None):
+        self.edits.append((int(message_id), text))
+
+
+_ANSWERED = {
+    "state": "answered",
+    "answer": {"label": "Ship it", "value": "ship", "option_idx": 0, "via": "button"},
+    "answered_at": "2026-11-25T12:35:00Z",
+    "answer_seq": 1287,
+}
+
+
+class TestApplyRelay(unittest.TestCase):
+    """``claude-questions --apply-relay ID [--force]`` against a temp workspace,
+    a temp index, a temp relay config and a fake relay client.  Driven through
+    ``main(argv)``, so the argument wiring is under test too."""
+
+    TOKEN = "rly_cli_token"
+
+    def setUp(self):
+        self.ws = _make_workspace(_ROLES_TOML_APPLY, _QUEUE_APPLY)
+        self.addCleanup(shutil.rmtree, self.ws, ignore_errors=True)
+        self.state = Path(tempfile.mkdtemp(prefix="qs-apply-state-"))
+        self.addCleanup(shutil.rmtree, self.state, ignore_errors=True)
+        self.index_path = self.state / "async_questions.json"
+        self.index_lock = self.state / "async_questions.json.lock"
+        self.listen_lock = self.state / "questions-listen.lock"
+        self.config_path = self.state / "config.toml"
+        self.write_config()
+        self.client = _RelayFake()
+        for name, value in (
+            ("INDEX_PATH", self.index_path),
+            ("_LOCK_PATH", self.index_lock),
+            ("STATUS_PATH", self.state / "questions-listen.status.json"),
+            ("LISTEN_LOCK_PATH", self.listen_lock),
+            ("RELAY_CONFIG_PATH", self.config_path),
+            ("INSTALL_MANIFEST_PATH", self.state / "install-manifest.json"),
+            ("SYSTEMD_WANTS_PATH", self.state / "wants" / "claude-questions-listen.service"),
+            ("_default_client_factory", lambda url, token: self.client),
+        ):
+            patcher = patch.object(qll, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(self.ws)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_config(self, extra: str = "") -> None:
+        self.config_path.write_text(
+            f'installation_token = "{self.TOKEN}"\nserver_url = "http://relay.test"\n{extra}',
+            encoding="utf-8",
+        )
+
+    def add_entry(self, message_id: int, *, qid="Q-613", outcome=None, closed_at=None):
+        qll.add_message_entry(
+            message_id,
+            qll.IndexEntry(
+                workspace_id="apply-ws", anchor="repo", root=str(self.ws),
+                rel_path=_APPLY_REL, qid=qid, role="hpl",
+                created_at="2026-11-23T14:31:58Z", outcome=outcome, closed_at=closed_at,
+                token_fp=qll.token_fingerprint(self.TOKEN),
+            ),
+            path=self.index_path, lock_path=self.index_lock,
+        )
+
+    def _main(self, *argv: str):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                rc = cq.main(["--workspace-dir", str(self.ws), *argv])
+            except SystemExit as exc:           # argparse's parser.error
+                rc = exc.code
+        return rc, out.getvalue(), err.getvalue()
+
+    def queue(self) -> str:
+        return (self.ws / _APPLY_REL).read_text(encoding="utf-8")
+
+    def markers(self, message_id: int) -> int:
+        return sum(
+            1 for line in self.queue().split("\n")
+            if (m := qs.ANSWER_MARKER_RE.match(line)) and m.group(1) == str(message_id)
+        )
+
+    def index(self) -> qll.Index:
+        return qll.read_index(self.index_path)
+
+    # ── the requirements ──
+
+    def test_applies_an_open_entry_whose_answer_the_feed_skipped(self):
+        self.add_entry(9279)
+        self.client.states[9279] = dict(_ANSWERED)
+
+        rc, out, err = self._main("--apply-relay", "9279")
+
+        self.assertEqual(rc, 0, err)
+        self.assertIn("relay #9279 (Q-613): applied", out)
+        self.assertIn("outcome: applied", out)
+        self.assertIn(f"file:    {self.ws / _APPLY_REL}", out)
+        self.assertEqual(self.client.answer_calls, [9279], "one wait=0 call")
+        self.assertEqual(self.markers(9279), 1)
+        self.assertIn("2026-11-25T12:35:00Z", self.queue())
+        heading = next(l for l in self.queue().split("\n") if l.startswith("## Q-613"))
+        self.assertIn("[resolved", heading)
+        self.assertEqual(len(self.client.edits), 1, "finalized")
+        idx = self.index()
+        self.assertEqual(idx.messages["9279"].outcome, "applied")
+        self.assertEqual((idx.watermarks, idx.seq_watermarks), ({}, {}), "no watermark moved")
+
+    def test_an_entry_with_an_outcome_is_a_no_op_and_force_writes_nothing_twice(self):
+        self.add_entry(9279)
+        self.client.states[9279] = dict(_ANSWERED)
+        self.assertEqual(self._main("--apply-relay", "9279")[0], 0)
+        applied_text = self.queue()
+        closed_at = self.index().messages["9279"].closed_at
+        self.assertEqual(len(self.client.edits), 1)
+
+        rc, out, _err = self._main("--apply-relay", "9279")
+        self.assertEqual(rc, 0)
+        self.assertIn("relay #9279 (Q-613): unchanged", out)
+        self.assertIn(f"outcome: applied at {closed_at}", out)
+        self.assertEqual(self.client.answer_calls, [9279], "without --force the relay is not even asked")
+
+        rc, out, err = self._main("--apply-relay", "9279", "--force")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("relay #9279 (Q-613): already", out, "the outcome is printed truthfully")
+        self.assertIn(f"outcome: applied at {closed_at}", out, "a recorded outcome is final")
+        self.assertEqual(self.client.answer_calls, [9279, 9279], "--force asks the relay again")
+        self.assertEqual(self.queue(), applied_text, "idempotent: no second answer block")
+        self.assertEqual(self.markers(9279), 1)
+        self.assertEqual(len(self.client.edits), 1, "already on record: no second finalize")
+
+    def test_force_reapplies_when_the_answer_block_is_gone(self):
+        self.add_entry(9279, outcome="applied", closed_at="2026-11-25T15:46:00Z")
+        self.client.states[9279] = dict(_ANSWERED)
+        rc, out, _err = self._main("--apply-relay", "9279", "--force")
+        self.assertEqual(rc, 0)
+        self.assertIn(": applied", out)
+        self.assertEqual(self.markers(9279), 1)
+
+    def test_an_unknown_id_exits_non_zero(self):
+        rc, out, err = self._main("--apply-relay", "4040")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(rc, 2)
+        self.assertIn("not_found", out)
+        self.assertIn("no entry", err)
+        self.assertEqual(self.client.answer_calls, [], "nothing to ask the relay about")
+
+    def test_works_while_a_listener_holds_the_same_index(self):
+        """A resident listener on the same index: it holds the single-instance
+        lock, and its loop is inside an index write (the real ``flock``).
+        ``--apply-relay`` needs neither lock to start, waits for the index
+        lock to write its outcome, loses none of the listener's write, and the
+        listener's later delivery of the same row writes nothing twice."""
+        import threading
+
+        # The resident listener does not reconcile on its own here.
+        self.write_config("\n[questions_listen]\nreconcile_interval = 0\n")
+        self.add_entry(9279)
+        self.client.states[9279] = dict(_ANSWERED)
+
+        held = qll.acquire_single_instance(self.listen_lock)
+        self.assertIsNotNone(held)
+        self.addCleanup(held.close)
+        self.assertTrue(qll.listener_running(self.listen_lock))
+        listener = qll.Listener(qll.load_listen_config())
+        listener.run_cycle()                       # the feed skips the answer
+        self.assertIsNone(self.index().messages["9279"].outcome)
+
+        inside, release = threading.Event(), threading.Event()
+
+        def listener_write(idx):
+            inside.set()
+            release.wait(10)
+            idx.messages["5000"] = qll.IndexEntry(
+                workspace_id="apply-ws", anchor="repo", root=str(self.ws),
+                rel_path=_APPLY_REL, qid="Q-614", role="hpl", created_at="2026-11-25T16:00:00Z",
+            )
+
+        writer = threading.Thread(
+            target=qll.mutate_index, args=(listener_write,),
+            kwargs={"path": self.index_path, "lock_path": self.index_lock},
+        )
+        writer.start()
+        self.assertTrue(inside.wait(5))
+
+        box = {}
+        cli = threading.Thread(target=lambda: box.update(result=self._main("--apply-relay", "9279")))
+        cli.start()
+        cli.join(0.5)
+        try:
+            self.assertTrue(cli.is_alive(), "--apply-relay waits for the listener's index lock")
+            self.assertIsNone(qll.read_index(self.index_path).messages["9279"].outcome)
+        finally:
+            release.set()
+            writer.join(10)
+            cli.join(10)
+        self.assertFalse(cli.is_alive())
+
+        rc, out, err = box["result"]
+        self.assertEqual(rc, 0, err)
+        self.assertIn(": applied", out)
+        idx = self.index()
+        self.assertIn("5000", idx.messages, "the listener's own write was not lost")
+        self.assertEqual(idx.messages["9279"].outcome, "applied")
+        self.assertEqual(self.markers(9279), 1)
+        self.assertEqual(len(self.client.edits), 1)
+
+        # The feed delivers the same row later: no second write, no second edit.
+        self.client.rows.append({
+            "id": 9279, "kind": "question", "answer_text": "Ship it", "via": "button",
+            "option_idx": 0, "answered_at": "2026-11-25T12:35:00Z", "answer_seq": 1287,
+        })
+        listener.run_cycle()
+        self.assertEqual(self.markers(9279), 1)
+        self.assertEqual(len(self.client.edits), 1)
+        fp = qll.token_fingerprint(self.TOKEN)
+        self.assertEqual(qll.feed_seq_watermark(self.index(), fp), 1287, "the feed moved its cursor")
+
+    # ── the other answers the relay can give ──
+
+    def test_cancelled_is_recorded_and_printed(self):
+        self.add_entry(9279)
+        self.client.states[9279] = {"state": "cancelled"}
+        before = self.queue()
+        rc, out, _err = self._main("--apply-relay", "9279")
+        self.assertEqual(rc, 0)
+        self.assertIn("relay #9279 (Q-613): cancelled", out)
+        self.assertIn("outcome: cancelled", out)
+        self.assertNotIn("file:", out)
+        self.assertEqual(self.queue(), before)
+        self.assertEqual(self.client.edits, [])
+
+    def test_open_is_not_an_error_and_changes_nothing(self):
+        self.add_entry(9279)
+        rc, out, _err = self._main("--apply-relay", "9279")
+        self.assertEqual(rc, 0)
+        self.assertIn(": open", out)
+        self.assertIn("outcome: (none)", out)
+        self.assertIsNone(self.index().messages["9279"].outcome)
+
+    def test_an_unreachable_relay_or_a_failed_apply_exits_2(self):
+        self.add_entry(9279)
+        self.client.states[9279] = qll.RelayError("transport error: refused")
+        rc, out, err = self._main("--apply-relay", "9279")
+        self.assertEqual(rc, 2)
+        self.assertIn(": unreachable", out)
+        self.assertIn("refused", err)
+
+        self.add_entry(9280, qid="Q-999")          # no such entry in the queue file
+        self.client.states[9280] = dict(_ANSWERED)
+        rc, out, _err = self._main("--apply-relay", "9280")
+        self.assertEqual(rc, 2)
+        self.assertIn(": pending", out)
+        self.assertEqual([p.message_id for p in self.index().pending], [9280])
+
+    def test_json_output(self):
+        self.add_entry(9279)
+        self.client.states[9279] = dict(_ANSWERED)
+        rc, out, _err = self._main("--apply-relay", "9279", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["result"], "applied")
+        self.assertEqual(data["outcome"], "applied")
+        self.assertEqual(data["qid"], "Q-613")
+        self.assertEqual(data["file"], str(self.ws / _APPLY_REL))
+        self.assertNotIn(self.TOKEN, out)
+
+    def test_no_relay_configured_exits_1(self):
+        self.config_path.write_text('server_url = "http://relay.test"\n', encoding="utf-8")
+        self.add_entry(9279)
+        rc, _out, err = self._main("--apply-relay", "9279")
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot reach the relay", err)
+
+    def test_wiring_and_usage(self):
+        rc, _out, err = self._main("--force")
+        self.assertEqual(rc, 2)
+        self.assertIn("--force is only meaningful with --apply-relay", err)
+        rc, _out, err = self._main("--apply-relay", "1", "--sync")
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot be combined", err)
+        rc, _out, err = self._main("--apply-relay", "1", "--status")
+        self.assertEqual(rc, 2)
+        self.assertIn("cannot be combined", err)
+        self.assertIn("--apply-relay ID [--force]", cq.__doc__)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            with self.assertRaises(SystemExit):
+                cq.main(["--help"])
+        self.assertIn("--apply-relay ID", out.getvalue())
+        self.assertIn("--force", out.getvalue())
+
+    def test_status_shows_the_last_reconcile(self):
+        listener = qll.Listener(qll.load_listen_config())
+        listener.run_cycle()
+        rc, out, _err = self._main("--status")
+        self.assertEqual(rc, 0)
+        self.assertRegex(out, r"reconcile: +every 3600s; last \S+  probed=0 applied=0 recorded=0 missing=0")
+        rc, out, _err = self._main("--status", "--json")
+        self.assertEqual(json.loads(out)["reconcile"]["last"]["probed"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

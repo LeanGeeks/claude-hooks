@@ -131,6 +131,15 @@ class FakeRelayClient:
     * **old** (``old_relay=True``): ``after_seq`` is accepted and ignored, rows
       come by id, and they carry no ``answer_seq`` — the matrix row "new
       listener, old relay".
+
+    The per-id endpoint (``get_answer``, ``GET /v1/messages/{id}/answer?wait=0``,
+    the reconcile pass and ``--apply-relay``): ``states[id]`` overrides it — a
+    response dict, or an exception to raise.  Otherwise an id in ``foreign``
+    404s (another installation's message), an id in the answer log is
+    ``answered`` with its row's answer (plus ``answered_at``/``answer_seq``
+    against a v6 relay), and any other id is ``open``.  ``feed_blind`` makes
+    the feed return nothing at all while the per-id endpoint still answers —
+    any feed defect, past or future.
     """
 
     PAGE_CAP = 500
@@ -146,6 +155,10 @@ class FakeRelayClient:
         self.edits = []
         self.get_error = None
         self.edit_error = None
+        self.states = {}
+        self.foreign = set()
+        self.answer_calls = []
+        self.feed_blind = False
 
     def answer(self, row) -> None:
         """Record *row* as answered **now**, after everything already logged."""
@@ -159,6 +172,8 @@ class FakeRelayClient:
         self.polls.append({"after": after, "after_seq": after_seq, "wait": wait})
         if self.get_error is not None:
             raise self.get_error
+        if self.feed_blind:
+            return []
         logged = [
             (self._seq(i, r), r) for i, r in enumerate(self.rows)
         ]
@@ -179,10 +194,53 @@ class FakeRelayClient:
             )
         return [dict(r, answer_seq=seq) for seq, r in picked[: self.PAGE_CAP]]
 
+    def get_answer(self, message_id: int):
+        mid = int(message_id)
+        self.answer_calls.append(mid)
+        if mid in self.states:
+            state = self.states[mid]
+            if isinstance(state, BaseException):
+                raise state
+            return dict(state)
+        if self.get_error is not None:
+            raise self.get_error
+        if mid in self.foreign:
+            raise qll.RelayError("relay HTTP 404: message_not_found", status_code=404)
+        for position, row in enumerate(self.rows):
+            if int(row["id"]) != mid:
+                continue
+            key = "label" if row.get("via") == "button" else "text"
+            response = {
+                "state": "answered",
+                "answer": {
+                    key: row.get("answer_text"),
+                    "via": row.get("via"),
+                    "option_idx": row.get("option_idx"),
+                },
+            }
+            if not self.old_relay:
+                response["answered_at"] = row.get("answered_at")
+                response["answer_seq"] = self._seq(position, row)
+            return response
+        return {"state": "open"}
+
     def edit_message(self, message_id: int, text=None):
         if self.edit_error is not None:
             raise self.edit_error
         self.edits.append((int(message_id), text))
+
+
+def _answered(label: str = "Ship it", *, answered_at="2026-11-25T12:35:00Z", answer_seq=1287):
+    """A v6 ``AnswerResponse`` for a button tap, as ``get_answer`` returns it."""
+    response = {
+        "state": "answered",
+        "answer": {"label": label, "value": "v", "option_idx": 0, "via": "button"},
+    }
+    if answered_at is not None:
+        response["answered_at"] = answered_at
+    if answer_seq is not None:
+        response["answer_seq"] = answer_seq
+    return response
 
 
 def _answer_row(message_id: int, text: str = "Ship it", kind: str = "question"):
@@ -2385,6 +2443,478 @@ class TestStatusShowsTheAnswerCursor(ListenerTestCase):
     def test_never_polled_feeds_show_the_index_cursors(self):
         rendered = qll.format_status(None, self.index(), running=False, config=self.config)
         self.assertIn("(never polled) watermark=0 seq_watermark=0", rendered)
+
+
+
+# ── Epic 51 (51-04): the reconcile pass ───────────────────────────────────────
+
+
+PRIMARY = "rly_primary_token"
+ROLE = "rly_role_token"
+
+
+class ReconcileTestCase(ListenerTestCase):
+
+    def fp(self, token: str = PRIMARY) -> str:
+        return qll.token_fingerprint(token)
+
+    def two_feeds(self):
+        return replace(self.config, tokens=(PRIMARY, ROLE))
+
+    def entry(self, message_id: int) -> qll.IndexEntry:
+        return self.index().messages[str(message_id)]
+
+    def set_entry(self, message_id: int, **fields) -> None:
+        def _mutate(idx):
+            for name, value in fields.items():
+                setattr(idx.messages[str(message_id)], name, value)
+
+        qll.mutate_index(_mutate, path=self.index_path, lock_path=self.index_lock)
+
+    def assert_no_watermark_moved(self):
+        idx = self.index()
+        self.assertEqual(idx.watermarks, {}, "reconcile is not a feed")
+        self.assertEqual(idx.seq_watermarks, {}, "reconcile is not a feed")
+        self.assertEqual(idx.watermark, 0)
+
+
+class TestReconcile(ReconcileTestCase):
+
+    def test_the_net_works_without_the_cursor(self):
+        """A feed that never returns the row (any feed defect, past or future)
+        while the per-id endpoint says answered: one pass applies it."""
+        self.add_index_entry(9279, qid="Q-001")
+        client = self.client_for()
+        client.feed_blind = True
+        client.states[9279] = _answered("Ship it")
+
+        listener = self.make_listener()
+        listener.run_cycle()
+
+        self.assertEqual(len(client.polls), 1, "the feed was polled and gave nothing")
+        self.assertEqual(client.answer_calls, [9279], "one wait=0 call for the entry")
+        self.assertEqual(self.marker_count(9279), 1)
+        q001 = next(l for l in self.queue_text().split("\n") if l.startswith("## Q-001"))
+        self.assertIn("[resolved", q001)
+        self.assertIn("2026-11-25T12:35:00Z", self.queue_text(), "the relay's answered_at")
+        entry = self.entry(9279)
+        self.assertEqual(entry.outcome, "applied")
+        self.assertEqual(entry.token_fp, self.fp())
+        self.assertEqual(len(client.edits), 1, "finalized, as a feed apply is")
+        self.assertIn("Ship it", client.edits[0][1])
+        self.assert_no_watermark_moved()
+        self.assertEqual(
+            {k: v for k, v in listener.last_reconcile.items() if k != "at"},
+            {"probed": 1, "applied": 1, "recorded": 0, "missing": 0},
+        )
+
+        # The feed later delivering the same row is "already": nothing twice.
+        client.feed_blind = False
+        client.answer(_answer_row(9279))
+        self.now += 30
+        listener.run_cycle()
+        self.assertEqual(self.marker_count(9279), 1)
+        self.assertEqual(len(client.edits), 1)
+        self.assertEqual(self.watermark(), 9279, "the feed, not reconcile, moves the cursor")
+
+    def test_cancelled_and_expired_are_recorded_with_no_queue_write_and_no_edit(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.add_index_entry(4188, qid="Q-002")
+        client = self.client_for()
+        client.states[4187] = {"state": "cancelled"}
+        client.states[4188] = {"state": "expired"}
+        before = self.queue_text()
+
+        result = self.make_listener().reconcile()
+
+        self.assertEqual(self.entry(4187).outcome, "cancelled")
+        self.assertEqual(self.entry(4188).outcome, "expired")
+        self.assertEqual(self.entry(4187).closed_at, "2023-11-14T22:13:20Z")
+        self.assertEqual(self.queue_text(), before, "no queue write")
+        self.assertEqual(client.edits, [], "no Telegram edit: the relay rendered those")
+        self.assertEqual(self.index().pending, [])
+        self.assertEqual((result["probed"], result["recorded"]), (2, 2))
+        self.assert_no_watermark_moved()
+
+    def test_open_does_nothing(self):
+        self.add_index_entry(4187, qid="Q-001")
+        before = self.queue_text()
+        result = self.make_listener().reconcile()
+        self.assertIsNone(self.entry(4187).outcome)
+        self.assertEqual(self.queue_text(), before)
+        self.assertEqual(result["probed"], 1)
+        self.assert_no_watermark_moved()
+
+    def test_an_entry_with_an_outcome_or_a_pending_record_is_not_probed(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.set_entry(4187, outcome="applied", closed_at="2026-11-25T00:00:00Z")
+        self.add_index_entry(4188, qid="Q-002")
+        qll.mutate_index(
+            lambda idx: idx.pending.append(qll.PendingApply(message_id=4188, answer="x")),
+            path=self.index_path, lock_path=self.index_lock,
+        )
+        self.add_index_entry(4189, qid=None)          # an ack: the feed's business
+        self.add_index_entry(4190, qid="Q-002")        # the only candidate
+        client = self.client_for()
+
+        self.make_listener().reconcile()
+        self.assertEqual(client.answer_calls, [4190])
+
+    def test_an_answer_that_ended_in_the_sidecar_is_not_probed(self):
+        """A sidecar drop records no outcome (there is no ``sidecar`` outcome);
+        the sidecar file citing the message is what excludes it."""
+        config = replace(self.config, max_attempts=2, reconcile_interval=0)
+        self.add_index_entry(4187, qid="Q-777")
+        client = self.client_for()
+        client.answer(_answer_row(4187, "Ship it"))
+        listener = self.make_listener(config)
+        listener.run_cycle()
+        self.now += 7200
+        listener.retry_pending()
+        sidecar = self.ws / "docs" / "questions" / "answered" / "Q-777.md"
+        self.assertTrue(sidecar.is_file())
+        self.assertIsNone(self.entry(4187).outcome)
+        self.assertEqual(self.index().pending, [])
+
+        result = self.make_listener().reconcile()
+        self.assertEqual(client.answer_calls, [], "on record in the sidecar: not probed")
+        self.assertEqual(result["probed"], 0)
+
+        # The control: the same entry without its sidecar is probed.
+        sidecar.unlink()
+        self.make_listener().reconcile()
+        self.assertEqual(client.answer_calls, [4187])
+
+    def test_a_relay_error_on_one_entry_does_not_stop_the_pass(self):
+        for message_id, qid in ((4187, "Q-001"), (4188, "Q-002"), (4189, "Q-002")):
+            self.add_index_entry(message_id, qid=qid)
+        client = self.client_for()
+        client.states[4187] = _answered("One")
+        client.states[4188] = qll.RelayError("relay HTTP 500: boom", status_code=500)
+        client.states[4189] = _answered("Three")
+
+        result = self.make_listener().reconcile()
+
+        self.assertEqual(client.answer_calls, [4187, 4188, 4189])
+        self.assertEqual(self.entry(4187).outcome, "applied")
+        self.assertIsNone(self.entry(4188).outcome, "an error records nothing")
+        self.assertEqual(self.entry(4189).outcome, "applied")
+        self.assertEqual(self.index().pending, [], "an error is not a pending apply")
+        self.assertEqual(result, dict(result, probed=3, applied=2))
+
+    def test_an_unexpected_exception_on_one_entry_does_not_stop_the_pass(self):
+        for message_id in (4187, 4188):
+            self.add_index_entry(message_id, qid="Q-001" if message_id == 4187 else "Q-002")
+        client = self.client_for()
+        client.states[4187] = _answered("One")
+        client.states[4188] = _answered("Two")
+        real = qll.Listener.process_answer
+
+        def explode_once(self_listener, feed, row, **kwargs):
+            if int(row["id"]) == 4187:
+                raise RuntimeError("unforeseen")
+            return real(self_listener, feed, row, **kwargs)
+
+        with patch.object(qll.Listener, "process_answer", explode_once):
+            self.make_listener().reconcile()
+        self.assertIsNone(self.entry(4187).outcome)
+        self.assertEqual(self.entry(4188).outcome, "applied")
+
+    def test_an_unreachable_relay_is_asked_once_per_pass_and_again_next_pass(self):
+        """A transport error (no HTTP status) means the relay is down: the rest
+        of this pass skips that feed, so an outage costs one timeout, not one
+        per entry.  Nothing is recorded; the next pass asks again."""
+        for message_id in (4187, 4188):
+            self.add_index_entry(message_id, qid="Q-001" if message_id == 4187 else "Q-002")
+        client = self.client_for()
+        client.get_error = qll.RelayError("transport error: connection refused")
+
+        listener = self.make_listener()
+        result = listener.reconcile()
+        self.assertEqual(client.answer_calls, [4187], "the feed is skipped after a transport error")
+        self.assertEqual(result["probed"], 1)
+        self.assertIsNone(self.entry(4187).outcome)
+        self.assertIsNone(self.entry(4188).outcome)
+
+        client.get_error = None
+        client.states[4187] = _answered("One")
+        listener.reconcile()
+        self.assertEqual(client.answer_calls, [4187, 4187, 4188])
+        self.assertEqual(self.entry(4187).outcome, "applied")
+
+    def test_a_failing_pass_never_reaches_the_loop(self):
+        self.add_index_entry(4187, qid="Q-001")
+        listener = self.make_listener()
+        with patch.object(qll.Listener, "reconcile", side_effect=RuntimeError("boom")):
+            self.assertEqual(listener.run_cycle(), 1)
+        self.assertTrue(self.status_path.is_file(), "the cycle finished")
+
+    def test_an_apply_that_fails_goes_to_pending_as_a_feed_row_would(self):
+        self.add_index_entry(4187, qid="Q-404")
+        client = self.client_for()
+        client.states[4187] = _answered("Ship it")
+
+        result = self.make_listener().reconcile()
+
+        pending = self.index().pending
+        self.assertEqual([p.message_id for p in pending], [4187])
+        self.assertEqual(pending[0].token_fp, self.fp())
+        self.assertEqual(pending[0].answered_at, "2026-11-25T12:35:00Z")
+        self.assertIsNone(self.entry(4187).outcome)
+        self.assertEqual((result["applied"], result["recorded"]), (0, 0))
+        self.assert_no_watermark_moved()
+
+    def test_an_answer_already_in_the_queue_file_is_recorded_without_an_edit(self):
+        self.add_index_entry(4187, qid="Q-001")
+        client = self.client_for()
+        client.answer(_answer_row(4187))
+        listener = self.make_listener(replace(self.config, reconcile_interval=0))
+        listener.run_cycle()
+        client.edits.clear()
+        self.set_entry(4187, outcome=None, closed_at=None)   # a pre-D4 entry
+
+        result = self.make_listener().reconcile()
+        self.assertEqual(self.entry(4187).outcome, "applied")
+        self.assertEqual(self.marker_count(4187), 1)
+        self.assertEqual(client.edits, [], "already on record: no finalize (D5)")
+        self.assertEqual(result["recorded"], 1)
+
+
+class TestReconcileFeedProbing(ReconcileTestCase):
+
+    def test_an_entry_with_no_token_fp_tries_each_feed_and_records_the_one_that_knew(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.assertIsNone(self.entry(4187).token_fp)
+        primary, role = self.client_for(PRIMARY), self.client_for(ROLE)
+        primary.foreign.add(4187)
+        role.states[4187] = _answered("Ship it")
+
+        self.make_listener(self.two_feeds()).reconcile()
+
+        self.assertEqual(primary.answer_calls, [4187], "404 → the next feed")
+        self.assertEqual(role.answer_calls, [4187])
+        self.assertEqual(self.entry(4187).token_fp, self.fp(ROLE))
+        self.assertEqual(self.entry(4187).outcome, "applied")
+        self.assertEqual(primary.edits, [])
+        self.assertEqual(len(role.edits), 1, "finalized through the feed that owns it")
+        self.assert_no_watermark_moved()
+
+    def test_a_feed_learned_for_an_open_entry_is_recorded(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for(PRIMARY).foreign.add(4187)
+        self.make_listener(self.two_feeds()).reconcile()
+        self.assertEqual(self.entry(4187).token_fp, self.fp(ROLE))
+        self.assertIsNone(self.entry(4187).outcome)
+
+        # Next time only that feed is asked.
+        self.now += 3600
+        self.make_listener(self.two_feeds()).reconcile()
+        self.assertEqual(self.client_for(PRIMARY).answer_calls, [4187])
+        self.assertEqual(self.client_for(ROLE).answer_calls, [4187, 4187])
+
+    def test_a_recorded_token_fp_picks_the_feed_and_no_other_is_asked(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.set_entry(4187, token_fp=self.fp(ROLE))
+        self.client_for(ROLE).states[4187] = _answered("Ship it")
+        self.make_listener(self.two_feeds()).reconcile()
+        self.assertEqual(self.client_for(PRIMARY).answer_calls, [])
+        self.assertEqual(self.client_for(ROLE).answer_calls, [4187])
+        self.assertEqual(self.entry(4187).outcome, "applied")
+
+    def test_every_feed_404ing_records_missing_and_it_is_not_probed_again(self):
+        self.add_index_entry(4187, qid="Q-001")
+        primary, role = self.client_for(PRIMARY), self.client_for(ROLE)
+        primary.foreign.add(4187)
+        role.foreign.add(4187)
+        before = self.queue_text()
+
+        listener = self.make_listener(self.two_feeds())
+        result = listener.reconcile()
+        self.assertEqual(self.entry(4187).outcome, "missing")
+        self.assertIsNone(self.entry(4187).token_fp, "no feed knew it")
+        self.assertEqual(result["missing"], 1)
+        self.assertEqual(self.queue_text(), before)
+
+        self.now += 3600
+        listener.reconcile()
+        self.assertEqual(primary.answer_calls, [4187])
+        self.assertEqual(role.answer_calls, [4187])
+
+    def test_one_feed_404_and_another_erroring_is_not_missing(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for(PRIMARY).foreign.add(4187)
+        self.client_for(ROLE).states[4187] = qll.RelayError("relay HTTP 502", status_code=502)
+        self.make_listener(self.two_feeds()).reconcile()
+        self.assertIsNone(self.entry(4187).outcome, "not every feed said 404")
+
+    def test_an_entry_whose_installation_is_no_longer_configured_is_left_alone(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.set_entry(4187, token_fp="0000000000000000")
+        result = self.make_listener().reconcile()
+        self.assertEqual(self.client_for().answer_calls, [])
+        self.assertIsNone(self.entry(4187).outcome, "never missing: that feed was not asked")
+        self.assertEqual(result["probed"], 0)
+
+
+class TestReconcileSchedule(ReconcileTestCase):
+
+    def test_one_run_after_the_first_poll_then_once_per_interval(self):
+        self.add_index_entry(4187, qid="Q-001")       # answered on the feed
+        self.add_index_entry(4188, qid="Q-002")       # still open
+        client = self.client_for()
+        client.answer(_answer_row(4187))
+        listener = self.make_listener()
+
+        listener.run_cycle()
+        self.assertEqual(client.answer_calls, [4188], "after the poll: 4187 was the feed's")
+        for step in (10, 3000, 589):                  # up to now + 3599
+            self.now += step
+            listener.run_cycle()
+        self.assertEqual(client.answer_calls, [4188], "not more often than the interval")
+        self.now += 1                                 # now + 3600
+        listener.run_cycle()
+        self.assertEqual(client.answer_calls, [4188, 4188])
+        self.now += 3599
+        listener.run_cycle()
+        self.assertEqual(client.answer_calls, [4188, 4188])
+
+    def test_zero_disables_it(self):
+        self.add_index_entry(4188, qid="Q-002")
+        client = self.client_for()
+        listener = self.make_listener(replace(self.config, reconcile_interval=0))
+        for _ in range(3):
+            listener.run_cycle()
+            self.now += 7200
+        self.assertEqual(client.answer_calls, [])
+        self.assertFalse(listener.maybe_reconcile())
+        self.assertIsNone(listener.last_reconcile)
+
+    def test_the_interval_is_read_from_the_config(self):
+        tmp = Path(tempfile.mkdtemp(prefix="qlisten-rc-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        base = 'installation_token = "rly_a"\nserver_url = "http://relay.test"\n'
+
+        def load(section: str) -> qll.ListenConfig:
+            path = tmp / "config.toml"
+            path.write_text(base + section, encoding="utf-8")
+            return qll.load_listen_config(
+                path, manifest_path=tmp / "none.json", wants_path=tmp / "none.service"
+            )
+
+        self.assertEqual(load("").reconcile_interval, 3600)
+        self.assertEqual(load("[questions_listen]\nreconcile_interval = 0\n").reconcile_interval, 0)
+        self.assertEqual(load("[questions_listen]\nreconcile_interval = 900\n").reconcile_interval, 900)
+        self.assertEqual(
+            load("[questions_listen]\nreconcile_interval = 5\n").reconcile_interval,
+            qll.MIN_RECONCILE_INTERVAL_S,
+        )
+        for bad in ('"hourly"', "-1", "true"):
+            config = load(f"[questions_listen]\nreconcile_interval = {bad}\n")
+            self.assertEqual(config.reconcile_interval, 3600, bad)
+            self.assertTrue(any("reconcile_interval" in e for e in config.errors), bad)
+        self.assertEqual(load("").redacted()["reconcile_interval"], 3600)
+
+
+class TestAnswerRowBuilder(ReconcileTestCase):
+
+    def test_a_button_answer_becomes_a_feed_shaped_row(self):
+        row = self.make_listener().answer_row(9279, _answered("1. Ship"))
+        self.assertEqual(row, {
+            "id": 9279,
+            "answer_text": "1. Ship",
+            "via": "button",
+            "option_idx": 0,
+            "answered_at": "2026-11-25T12:35:00Z",
+            "answer_seq": 1287,
+        })
+
+    def test_answer_text_follows_the_relays_label_or_text_rule(self):
+        listener = self.make_listener()
+
+        def text(answer):
+            return listener.answer_row(1, {"state": "answered", "answer": answer})["answer_text"]
+
+        self.assertEqual(text({"label": "Yes", "text": "ignored"}), "Yes")
+        self.assertEqual(text({"text": "a free reply", "via": "text"}), "a free reply")
+        self.assertEqual(text({"label": "", "text": "fallback"}), "fallback")
+        self.assertEqual(text({}), "")
+        self.assertEqual(text(None), "")
+
+    def test_an_old_relay_without_answered_at_falls_back_to_now(self):
+        listener = self.make_listener()
+        row = listener.answer_row(
+            9279, {"state": "answered", "answer": {"text": "ok", "via": "text"}}
+        )
+        self.assertEqual(row["answered_at"], listener._now_iso())
+        self.assertNotIn("answer_seq", row)
+        self.assertIsNone(row["option_idx"])
+
+    def test_an_old_relay_answer_is_applied_by_reconcile(self):
+        self.add_index_entry(9279, qid="Q-001")
+        client = self.client_for()
+        client.states[9279] = {"state": "answered", "answer": {"label": "Ship it"}}
+        self.make_listener().reconcile()
+        self.assertEqual(self.entry(9279).outcome, "applied")
+        self.assertIn("2023-11-14T22:13:20Z", self.queue_text(), "now, in place of answered_at")
+
+
+class TestApplyRelayMethod(ReconcileTestCase):
+    """``Listener.apply_relay`` — what ``claude-questions --apply-relay`` runs.
+    The CLI's own tests are in ``test_unit_questions_diagnostics.py``."""
+
+    def test_applies_regardless_of_reconcile_selection_and_moves_no_watermark(self):
+        self.add_index_entry(9279, qid="Q-001")
+        self.client_for().states[9279] = _answered("Ship it")
+        result = self.make_listener().apply_relay(9279)
+        self.assertEqual(result["result"], "applied")
+        self.assertEqual(result["outcome"], "applied")
+        self.assertEqual(result["state"], "answered")
+        self.assertEqual(Path(result["file"]), self.ws / REL_PATH)
+        self.assert_no_watermark_moved()
+
+    def test_force_reprocesses_an_ack_and_never_replaces_its_outcome(self):
+        self.add_index_entry(4189, qid=None)
+        self.set_entry(4189, outcome="acked", closed_at="2026-11-25T00:00:00Z")
+        client = self.client_for()
+        client.states[4189] = _answered("Seen")
+        listener = self.make_listener()
+        self.assertEqual(listener.apply_relay(4189)["result"], "unchanged")
+        self.assertEqual(client.answer_calls, [])
+        result = listener.apply_relay(4189, force=True)
+        self.assertEqual(result["result"], "acked")
+        self.assertEqual(len(client.edits), 1, "--force re-finalizes an ack")
+        self.assertEqual(self.entry(4189).closed_at, "2026-11-25T00:00:00Z")
+
+
+class TestReconcileStatus(ReconcileTestCase):
+
+    def test_status_shows_the_last_reconcile_and_its_counts(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.add_index_entry(4188, qid="Q-002")
+        client = self.client_for()
+        client.states[4187] = _answered("Ship it")
+        client.states[4188] = {"state": "cancelled"}
+        self.make_listener().run_cycle()
+
+        status = qll.read_status(self.status_path)
+        self.assertEqual(status["reconcile"]["interval"], 3600)
+        self.assertEqual(
+            status["reconcile"]["last"],
+            {"at": "2023-11-14T22:13:20Z", "probed": 2, "applied": 1, "recorded": 1, "missing": 0},
+        )
+        rendered = qll.format_status(status, self.index(), running=True, config=self.config)
+        self.assertIn(
+            "reconcile:      every 3600s; last 2023-11-14T22:13:20Z"
+            "  probed=2 applied=1 recorded=1 missing=0",
+            rendered,
+        )
+
+    def test_status_before_the_first_pass_and_when_off(self):
+        rendered = qll.format_status(None, self.index(), running=False, config=self.config)
+        self.assertIn("reconcile:      every 3600s; last (none yet)", rendered)
+        off = replace(self.config, reconcile_interval=0)
+        rendered = qll.format_status(None, self.index(), running=False, config=off)
+        self.assertIn("reconcile:      off", rendered)
 
 
 if __name__ == "__main__":

@@ -361,6 +361,30 @@ class RelayClient:
         self._raise_for_error(resp)
         return resp.json()
 
+    def get_answer(self, message_id: int) -> dict[str, Any]:
+        """One look at a message's answer, without waiting.
+
+        ``GET /v1/messages/{id}/answer?wait=0``, a single call (not
+        ``wait_for_answer``'s loop). Returns the server's ``AnswerResponse``
+        as a dict: ``{state, answer, answered_at, answer_seq}``, the last two
+        only for ``answered`` on a v6 relay (an older relay omits them). A
+        message still open (HTTP 204) returns ``{"state": "open"}``.
+
+        Raises ``RelayError``; ``status_code == 404`` means the message does
+        not exist for this installation (it may belong to another one).
+        """
+        resp = self._request(
+            "GET",
+            f"/v1/messages/{message_id}/answer",
+            params={"wait": 0},
+            timeout=httpx.Timeout(10.0, connect=5.0),
+        )
+        if resp.status_code == 204:
+            return {"state": "open"}
+        self._raise_for_error(resp)
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+
     def wait_for_answer(
         self,
         message_id: int,

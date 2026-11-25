@@ -7,14 +7,16 @@ Usage:
     claude-questions --withdraw ID --reason TEXT
     claude-questions --claim [N] [--note TEXT]
     claude-questions --sync
+    claude-questions --apply-relay ID [--force]
 
 Offline by default: reads the workspace ``[questions]`` config, the listener
 index at ``~/.claude/async_questions.json``, and the listener status file.
 Never prints token material.
 
-The three operations below the line are the only ones that write.  Each is the
-same function the ``questions`` MCP server calls (``questions_ops``), so a
-human at a shell and a session get identical behaviour.
+The operations below are the only ones that write.  ``--withdraw``,
+``--claim`` and ``--sync`` are the same functions the ``questions`` MCP server
+calls (``questions_ops``), so a human at a shell and a session get identical
+behaviour; ``--apply-relay`` is the listener's own apply pipeline.
 
 --withdraw ID --reason TEXT
     Withdraw an open question that has become moot.  The entry is marked
@@ -34,6 +36,17 @@ human at a shell and a session get identical behaviour.
     Commit and push whatever the queue files owe (``[questions] sync`` must be
     on).  Use it after a hand edit, or after a result reported ``pending``.
     Exit 2 when something is still owed afterwards.
+
+--apply-relay ID [--force]
+    Ask the relay about message ID (the relay #N of a question) once, and
+    apply its answer to the queue file the way the listener would — for an
+    answer the listener never applied.  A cancelled or expired message is
+    recorded as such.  An index entry that already has an outcome is left
+    alone and its outcome printed; ``--force`` processes it again (a no-op
+    for an answer already in the file).  Prints the result, the recorded
+    outcome and the queue file.  Safe while the listener runs; moves no
+    watermark.  Exit 2 when ID has no index entry, the relay could not be
+    asked, no installation knows ID, or the apply went to pending.
 
 --check
     Probe each distinct installation token against the relay (network required).
@@ -63,7 +76,7 @@ Exit codes:
     1  config or catalog errors
     2  (--check) any token unbound or invalid
     2  (--check-contract) non-conforming entries found
-    2  (--withdraw / --claim / --sync) refused, or not fully carried out
+    2  (--withdraw / --claim / --sync / --apply-relay) refused, or not fully carried out
 """
 
 from __future__ import annotations
@@ -932,6 +945,64 @@ def cmd_sync(workspace_dir: str, *, json_out: bool = False) -> int:
     return 2 if (result.get("sync") or {}).get("pending") else 0
 
 
+#: ``--apply-relay`` results that mean "done, nothing owed" (exit 0).
+_APPLY_RELAY_OK = frozenset({
+    "applied", "already", "acked", "cancelled", "expired", "open", "unchanged",
+})
+
+_APPLY_RELAY_SAYS = {
+    "applied": "applied — the answer is now in the queue file",
+    "already": "already on record — the queue file holds this answer; nothing written",
+    "acked": "acknowledged — a notification, finalized; no file written",
+    "pending": "NOT applied — moved to pending; the listener retries it",
+    "skipped": "NOT applied — the index entry disappeared meanwhile",
+    "cancelled": "cancelled on the relay — recorded; no queue write",
+    "expired": "expired on the relay — recorded; no queue write",
+    "open": "still open on the relay — nobody has answered it; nothing done",
+    "unknown": "the relay reports a state this build does not know; nothing done",
+    "missing": "no configured installation knows this message — recorded as missing",
+    "unreachable": "the relay could not be asked; nothing done",
+    "unchanged": "already has an outcome; nothing done (--force processes it again)",
+    "not_found": "no index entry for this message id",
+}
+
+
+def cmd_apply_relay(message_id: int, *, force: bool, json_out: bool = False) -> int:
+    """``--apply-relay ID [--force]`` (epic 51 architecture §7)."""
+    listen_config = qll.load_listen_config()
+    if not listen_config.runnable:
+        reason = "; ".join(listen_config.errors) or "no relay configured"
+        if json_out:
+            print(json.dumps({"message_id": message_id, "result": "unreachable", "error": reason}))
+        else:
+            print(f"error: cannot reach the relay: {reason}", file=sys.stderr)
+        return 1
+
+    result = qll.Listener(listen_config).apply_relay(message_id, force=force)
+    if json_out:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        label = f"relay #{message_id}"
+        if result.get("qid"):
+            label += f" ({result['qid']})"
+        elif result.get("found"):
+            label += " (notification)"
+        verdict = result.get("result") or "?"
+        print(f"{label}: {verdict} — {_APPLY_RELAY_SAYS.get(verdict, verdict)}")
+        if result.get("state"):
+            print(f"  relay:   {result['state']}" + (f"  (feed {result['feed']})" if result.get("feed") else ""))
+        if result.get("found"):
+            recorded = result.get("outcome") or "(none)"
+            if result.get("closed_at"):
+                recorded += f" at {result['closed_at']}"
+            print(f"  outcome: {recorded}")
+        if result.get("file"):
+            print(f"  file:    {result['file']}")
+        if result.get("error"):
+            print(f"  error:   {result['error']}", file=sys.stderr)
+    return 0 if result.get("result") in _APPLY_RELAY_OK else 2
+
+
 # ── main ──────────────────────────────────────────────────────────────────────
 
 
@@ -940,13 +1011,15 @@ def main(argv: list[str] | None = None) -> int:
         prog="claude-questions",
         description=(
             "Inspect and diagnose async question queues for a workspace; "
-            "withdraw a question, claim an id, sync the queue files."
+            "withdraw a question, claim an id, sync the queue files, "
+            "apply an answer the listener missed."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "exit 0: clean (including no [questions] configured)\n"
             "exit 1: config errors\n"
-            "exit 2: (--check) relay token issues; (--check-contract) non-conforming entries"
+            "exit 2: (--check) relay token issues; (--check-contract) non-conforming entries;\n"
+            "        (--withdraw / --claim / --sync / --apply-relay) refused or not carried out"
         ),
     )
     parser.add_argument(
@@ -1011,6 +1084,17 @@ def main(argv: list[str] | None = None) -> int:
         help="commit and push what the queue files owe ([questions] sync must be on)",
     )
     parser.add_argument(
+        "--apply-relay",
+        type=int,
+        metavar="ID",
+        help="ask the relay about message ID once and apply its answer as the listener would",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="with --apply-relay: process an entry that already has an outcome",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="json_out",
@@ -1052,6 +1136,7 @@ def main(argv: list[str] | None = None) -> int:
             ("--withdraw", args.withdraw is not None),
             ("--claim", args.claim is not None),
             ("--sync", args.sync),
+            ("--apply-relay", args.apply_relay is not None),
         ) if given
     ]
     if len(operations) > 1:
@@ -1062,6 +1147,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--reason is only meaningful with --withdraw")
     if args.note and args.claim is None:
         parser.error("--note is only meaningful with --claim")
+    if args.force and args.apply_relay is None:
+        parser.error("--force is only meaningful with --apply-relay")
 
     if args.withdraw is not None:
         if not (args.reason or "").strip():
@@ -1071,6 +1158,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_claim(workspace_dir, args.claim, args.note, json_out=args.json_out)
     if args.sync:
         return cmd_sync(workspace_dir, json_out=args.json_out)
+    if args.apply_relay is not None:
+        return cmd_apply_relay(args.apply_relay, force=args.force, json_out=args.json_out)
 
     # Load workspace config and listener config.
     config = qs.load_questions_config(workspace_dir)
@@ -1102,6 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
                 "running": running,
                 "config": cfg_view,
                 "watermark": index.watermark,
+                "reconcile": (status_data or {}).get("reconcile"),
                 "pending": len(index.pending),
                 "pending_list": [
                     {
