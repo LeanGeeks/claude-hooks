@@ -128,6 +128,13 @@ which is the recovery path for a lost index — bounded by a server-side page ca
 
 An index `messages_answer_feed (telegram_chat_id, state, id)` covers the scan.
 
+> **Note, 2026-11-26 (epic 51).** The `after=<message_id>` cursor described here
+> can lose an answer: a message answered after a higher-id one was already
+> returned is never returned again. Rows now also carry `answer_seq` and the
+> feed accepts `after_seq`, the cursor the listener uses against a v6 relay.
+> This section is left as written; the current contract is in the top-level
+> `architecture.md` ("The answer feed") and `docs/async-questions.md`.
+
 ---
 
 ## 3. The queue-file engine — `.claude/hooks/questions_store.py`

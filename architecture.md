@@ -230,7 +230,52 @@ race each other: whichever resolves first wins, and the loser is cancelled.
 | `DELETE /v1/messages/{id}` | delete |
 | `POST /v1/messages/{id}/cancel` | strip keyboard + mark cancelled |
 | `GET /v1/messages/{id}/answer?wait=N` | **long-poll** for the answer (parks on a waiter up to `N`s; 204 = keep polling) |
+| `GET /v1/answers?after=&after_seq=&wait=N` | the installation's **answer feed** (epic 51; below): answered rows, 204 on timeout |
 | `POST /telegram/webhook/{secret}` | Telegram → relay update delivery |
+
+### The answer feed (epics 23, 51)
+
+`GET /v1/answers` returns this installation's `answered` rows, at most 500 per
+call, long-polling up to `wait` seconds (204 on timeout). Each row is `{id, kind,
+answer_text, via, option_idx, answered_at, answer_seq}`. This section is the
+canonical description of the wire contract; the operator-facing behaviour is in
+`docs/async-questions.md`.
+
+- **`answer_seq`** (schema v6, `messages.answer_seq`, unique where not null) is
+  a number the database allocates, by trigger, in the transaction that flips a
+  row to `answered`: `MAX(answer_seq) + 1`. Every answered row has exactly one;
+  no Python call site allocates. Rows already answered when v6 is migrated are
+  numbered in `(answered_at, id)` order. Every feed row carries it, in both
+  modes below.
+- **`after_seq`** (optional query parameter): rows with `answer_seq > after_seq`,
+  ordered by `answer_seq`. When it is present it wins and `after` is ignored.
+  **Why:** `after=<id>` pages by message id, so a message answered after a
+  higher-id one was already returned is never returned again; the id cursor
+  lost it. The cursor must be the answer order, which is what `answer_seq` is.
+- **`after`** (without `after_seq`): exactly the old query, rows with `id >
+  after` ordered by id, plus the extra `answer_seq` key. Old listeners are
+  unaffected.
+- **`GET /v1/messages/{id}/answer`** (`AnswerResponse`) gains optional
+  `answered_at` and `answer_seq`, `null` unless the row is answered.
+- **Client:** `RelayClient.get_answers(after, wait, after_seq=None)` sends
+  `after_seq` only when it is not `None`. `RelayClient.get_answer(message_id)`
+  is one `wait=0` look at the per-id endpoint, returning `{state, answer,
+  answered_at, answer_seq}` (`{"state": "open"}` for a 204); a 404 means the
+  message is not this installation's.
+- **Listener cursors.** The listener keeps both: the id watermark (still
+  advanced, so a relay rollback degrades to the old behaviour rather than to a
+  replay) and a per-feed `seq_watermarks` entry. It sends both, and treats a
+  page as seq-ordered when any row carries `answer_seq`. A feed with no seq
+  watermark polls with `after_seq=0`, which is a full replay: that is the
+  migration (see the operator guide).
+- **Rollout in either order** (`tasks/51_answer_feed_out_of_order_loss/architecture.md` §3):
+
+  | listener | relay | result |
+  |---|---|---|
+  | old | old | as before |
+  | old | v6 | as before (`after=` path; rows carry an extra key) |
+  | new | old | as before (`after_seq` ignored, no `answer_seq`, the id cursor advances) |
+  | new | v6 | fixed |
 
 `MessageKind` is `question | permission | notification`. `reply_required`
 controls whether Telegram shows a force-reply prompt. Answerability is per
@@ -309,6 +354,7 @@ One row per relayed message. Key columns:
 | `nudge_count` | How many nudge-replies have been sent for this row |
 | `next_nudge_at` | When the next nudge is due (active-time arithmetic); `NULL` when nudges are off or the ladder is spent |
 | `nudge_tg_message_id` | The Telegram message id of the row's current live nudge; `NULL` when none |
+| `answer_seq` | (schema v6) The answer order: allocated by a trigger when `state` becomes `answered`; `NULL` for every other row. The answer feed's cursor (see "The answer feed") |
 | `render_dirty` | `1` when `_record_answer` has flipped the state but the hook's PATCH has not yet re-rendered the text; the cleanup sweep uses this to remove the tag and the nudge asynchronously |
 
 Indexes: `messages_state_expiry (state, expires_at)` covers the expiry pass;
@@ -665,7 +711,7 @@ An agent addresses a role by prefixing `header` with `@alias` (e.g.
 2. Resolves the binding chain to a token (or falls back to the default role).
 3. Sends the message group to that token's installation.
 4. If `escalate_after` fires, a duplicate group goes to the default
-   destination; the first group to finalise wins and the other is patched +
+   destination (not when the target is in the sender's own chat); the first group to finalise wins and the other is patched +
    cancelled.
 
 ### Constraints
@@ -712,7 +758,7 @@ agent ──mcp__questions__ask──► questions-mcp/server.py
                                     relay: messages row
                                             │  human answers
                                             ▼
-                                   questions-listen ──GET /v1/answers?after=&wait=25──┘
+                                   questions-listen ──GET /v1/answers?after=&after_seq=&wait=25──┘
                                        │ (systemd --user, one per machine)
                                        ├─ index lookup: message_id → workspace_id, qid
                                        ├─ questions_store.apply_answer()  ──► queue file
@@ -725,7 +771,10 @@ agent ──mcp__questions__ask──► questions-mcp/server.py
 - **The file write precedes the relay call and is fsynced** — no crash can
   produce a Telegram message referring to an entry that does not exist.
 - **The watermark advances only after a terminal outcome** (applied, or moved to
-  `pending`) — a crash replays, never drops.
+  `pending`) — a crash replays, never drops. Since epic 51 there are two
+  watermarks (id and answer sequence), both advanced in the row's terminal
+  write, and a reconcile pass that moves neither (see "The answer feed" and
+  `docs/async-questions.md`).
 - **Applies are idempotent on relay message id** — every retry checks for an
   existing answer block before inserting.
 - **`questions_store.py` is the only module that parses or writes a queue file**
@@ -773,7 +822,9 @@ Design detail: `tasks/46_questions_withdraw_and_claims/`.
 
 `~/.claude/async_questions.json` maps relay message ids to workspace routing
 entries (workspace_id, anchor mode, queue-file path relative to the resolved
-root, qid).  The watermark advances after each terminal outcome.  The routing
+root, qid) and, once settled, the entry's `outcome`, `closed_at` and the
+`token_fp` of the installation that sent it.  The watermarks advance after each
+terminal outcome.  The routing
 entry is what lets the listener re-resolve the workspace at apply time rather
 than trusting a captured absolute path.
 
@@ -783,7 +834,8 @@ than trusting a captured absolute path.
 state and watermark, and any pending applies.  `--check` probes the relay for
 each distinct token.  `--check-contract` reports queue-file conformance.
 `--reindex` rebuilds missing index entries from `**Dispatched:**` markers in the
-queue files — the recovery path for a failed index write.  `--withdraw`,
+queue files — the recovery path for a failed index write.  `--apply-relay ID
+[--force]` applies one answer the listener never did (epic 51).  `--withdraw`,
 `--claim` and `--sync` are the operator's face of the epic-46 operations.
 
 Full reference: `docs/async-questions.md` (operator guide),

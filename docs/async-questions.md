@@ -71,6 +71,16 @@ does not set `sync` starts no git process and behaves as it did before epic 46.
 Without a `[questions]` section the system is fully inert — no queue is
 touched, no listener runs, every existing flow is byte-identical.
 
+### Escalation
+
+`escalate_after` counts **active time**: the relay measures it in the sending
+chat's active windows (the same clock as the nudge ladder), so `"24h"` over a
+night and a weekend of inactive hours does not fire after 24 wall-clock hours.
+When the escalation target is in the **same chat** as the sender, the relay
+drops the escalation (it is stored as no escalation, and an escalation already
+stored is cleared without sending): a duplicate into the chat the question is
+already in is only noise.  The nudge ladder is the reminder for that chat.
+
 ---
 
 ## Withdrawing a question
@@ -528,10 +538,89 @@ agent  ──mcp__questions__ask──►  queue file + Telegram message
                                     └─ PATCH /v1/messages/{id} ──► ✅ answer
 ```
 
-The listener polls `GET /v1/answers?after=<watermark>&wait=25` in a long-poll
-loop.  It resolves the workspace from the index entry's anchor mode — not from
-the path captured at ask time, which may be gone.  Applies are idempotent: a
-crash and replay never produces a double answer.
+The listener long-polls the relay's answer feed (`GET /v1/answers`, wire
+contract in `architecture.md`, "The answer feed") with two cursors per feed: the
+relay-message-id watermark and the **answer-sequence watermark**.  Against a
+current relay the sequence cursor is the one that decides what comes next,
+because it follows the order in which answers were given; the id cursor alone
+lost an answer whenever a message was answered after a higher-numbered one had
+already been delivered.  The listener resolves the workspace from the index
+entry's anchor mode — not from the path captured at ask time, which may be
+gone.  Applies are idempotent: a crash and replay never produces a double
+answer.
+
+### The answer text
+
+A typed reply is written as typed.  A **button** answer is written as `N. ` plus
+the option's **full text**, read from item `N` of the queue entry's
+`**Options:**` list (the Telegram button label is cut to 64 characters).  The
+full text is used only when the entry's last `**Options:**` list has an item
+`N` whose text starts with the label the human saw; otherwise the listener writes
+the label as it was, never a guess.  The finalized Telegram message shows the
+same text (capped for Telegram's size limit).  Answers recorded before this rule
+keep their cut label.
+
+### Outcomes
+
+When the listener settles an index entry it records the **outcome**, with a
+`closed_at` time, in `~/.claude/async_questions.json`.  An outcome is final:
+nothing re-applies or re-finalizes the entry, except `claude-questions
+--apply-relay ID --force`.
+
+| Outcome | Meaning |
+|---|---|
+| `applied` | the answer was written to the queue file (also recorded when the file already held it) |
+| `late` | written, but the entry was no longer open (for example withdrawn); it is on record as a late answer |
+| `acked` | an acknowledge-notification was tapped; finalized, no file written |
+| `cancelled` | the relay says the message was cancelled; no write, no edit |
+| `expired` | the relay says the message expired; no write, no edit |
+| `missing` | no configured installation knows the message id (every feed answered 404); final |
+
+`process_answer` and `--apply-relay` can also report `already`: the queue file
+already holds an answer for that message, so nothing was written and nothing was
+finalized on Telegram.  It is a result, and the recorded outcome is then
+`applied`.  Other results of `--apply-relay` (`pending`, `open`, `unreachable`,
+`unchanged`, `not_found`, `skipped` (the index entry vanished meanwhile),
+`unknown` (a relay state this build does not know)) are not outcomes; they are printed as in
+`claude-questions --apply-relay` below.
+
+### The reconcile pass
+
+Besides the feed, the listener runs a **reconcile pass** once after its first
+poll and then every `[questions_listen] reconcile_interval` seconds (default
+`3600`; `0` turns it off; a positive value below `60` is raised to `60`; a
+negative or non-numeric value is refused with a config warning and `3600` is
+used).  For each
+index entry that has a question id, no outcome, no pending retry and no sidecar
+citing its message id, it asks the relay about that one message and settles it
+as the feed would: an answer is applied, `cancelled` and `expired` are recorded,
+`open` and an unreachable relay change nothing until the next pass.  Limits:
+
+- it covers **index entries only**, so a message the index never learned about
+  (a lost index entry: run `--reindex` first) is not reached;
+- it **moves neither watermark**: it is not a feed;
+- a lost answer therefore waits up to one interval.
+
+### Crash safety, and one trade-off
+
+The queue write comes first and is durable; a crash replays, and a replay never
+doubles an answer.  An answer already on record is not finalized again, so a
+crash between the queue write and the Telegram edit (or a pending retry whose
+earlier attempt failed after the write) leaves the answer in the file but the
+message without its ✅ edit; the relay's own sweep still clears the
+`#unanswered` tag.
+
+### Migration to the sequence cursor
+
+A feed that has no sequence watermark polls from `after_seq=0`, so the first
+start of a current listener against a current relay **replays the
+installation's whole answer history** in pages of 500 (about 1,300 rows on
+the oldest installation, once).  Rows with an index entry that already has an
+answer in its file are recorded as `applied` without a write; a queue entry
+still open whose relay row is answered is applied, which is the point; an
+acknowledge-notification with no outcome is finalized once more with the same
+text (Telegram's "message is not modified" refusal is only logged).  Listener
+and relay may be upgraded in either order.
 
 ---
 
@@ -599,6 +688,8 @@ token.  The `[questions_listen]` section is optional tuning:
 [questions_listen]
 poll_seconds = 25    # long-poll budget per cycle
 max_attempts = 10    # pending-apply retries before the sidecar fallback
+reconcile_interval = 3600   # seconds between reconcile passes; 0 disables
+# on_applied = [...]        # optional hook, see "The on_applied hook"
 ```
 
 `[questions_listen] enabled` was the opt-in before the installer had
@@ -707,10 +798,66 @@ Commit and push whatever the queue files owe.  Use it after editing a queue
 file by hand, or when a result reported `pending`.  Exit 2 when something is
 still owed afterwards; the reason is printed.
 
+### `claude-questions --apply-relay ID [--force]`
+
+Recovers an answer the listener never applied.  `ID` is the relay message
+number (`relay #N`).  It asks the relay once and runs the listener's own
+pipeline for that message, exactly as a reconcile pass would, at once.  It
+prints the result, the recorded outcome and the queue file, and is safe while
+the listener runs.  It moves no watermark and fires `on_applied` like the
+listener does.
+
+```
+$ claude-questions --apply-relay 9279
+relay #9279 (Q-613): applied — the answer is now in the queue file
+  relay:   answered  (feed 3fa9c01b7d2e4a56)
+  outcome: applied at 2026-11-26T09:31:07Z
+  file:    /work/proj/docs/questions/for-product-lead.md
+```
+
+- An index entry that already has an outcome is left alone (`unchanged`) and its
+  outcome printed.  `--force` processes it anyway.
+- `missing` is final.  An old entry with no recorded feed (no `token_fp`) whose
+  installation token was removed from `config.toml` and later added back was
+  recorded `missing`, and its later answer was skipped; `--apply-relay ID
+  --force` recovers it.
+- `--force` on an entry recorded `missing`, `cancelled` or `expired` may apply
+  an answer that exists while the **recorded outcome stays as it was**.
+- `--force` on an answer already in the queue file prints `already` and writes
+  nothing.
+- Exit 0 for `applied`, `already`, `acked`, `cancelled`, `expired`, `open`,
+  `unchanged`; exit 2 for an id with no index entry, an unreachable relay, no
+  installation that knows the id, or an apply that went to `pending`, `skipped` or `unknown`; exit 1
+  when no relay is configured.  `--force` is only valid with `--apply-relay`,
+  and `--apply-relay` cannot be combined with another operation.
+
 ### `claude-questions --status`
 
-Prints detailed listener state: running/not, enabled/not, per-feed watermarks,
-last applied answer, and the full pending list with last errors.
+Prints detailed listener state: running/not, enabled/not, per-feed id and
+sequence watermarks, last applied answer, the reconcile line, and the full
+pending list with last errors.
+
+```
+questions-listen
+  running:        yes
+  enabled:        yes
+  server_url:     https://relay.example.com
+  config:         /home/me/.config/claude-tg-relay/config.toml
+  poll/attempts:  25s / 10
+  watermark:      1331
+  feeds:
+    3fa9c01b7d2e4a56  connected     watermark=1331 seq_watermark=1331  last_poll=2026-11-26T09:14:02Z
+  last applied:   Q-613 (proj/docs/questions/for-product-lead.md) relay #9279 at 2026-11-26T09:31:07Z
+  reconcile:      every 3600s; last 2026-11-26T08:20:41Z  probed=4 applied=1 recorded=2 missing=0
+  pending:        0
+  status file:    updated 2026-11-26T09:14:02Z
+```
+
+The `reconcile:` line shows `off (...)` when `reconcile_interval = 0` and
+`last (none yet)` before the first pass.  `probed` counts the entries asked
+about, `applied` the answers written, `recorded` the outcomes written without a
+write (`cancelled`, `expired`, an answer the file already held), `missing` the
+entries no feed knows.  `--status --json` carries the same under `reconcile`.
 
 **This is the first thing to read when "a question was answered and nothing
 happened."**
@@ -767,6 +914,18 @@ After the underlying cause is fixed, force a retry:
 ```
 questions-listen --once
 ```
+
+### Step 2b — The answer is on the relay but never arrived
+
+If nothing is pending and the question is still open in the file, the answer
+may have been missed by the feed.  Wait for the reconcile pass (see its line in
+`--status`), or apply it now:
+
+```
+claude-questions --apply-relay <relay #N>
+```
+
+See `--apply-relay` above for `--force` and for what `missing` means.
 
 ### Step 3 — Rebuild a missing index entry
 

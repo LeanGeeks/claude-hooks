@@ -967,6 +967,50 @@ class TestDocsExist(unittest.TestCase):
         self.assertIn("--reindex", text, "async-questions.md must document --reindex")
         self.assertIn("--status", text, "async-questions.md must document --status")
 
+    def test_async_questions_md_documents_epic51_surface(self):
+        """Every epic-51 flag, config key and outcome value is in the operator guide."""
+        text = self._doc("async-questions.md").read_text(encoding="utf-8")
+        for needle in ("--apply-relay", "--force", "reconcile_interval", "on_applied", "seq_watermark"):
+            self.assertIn(needle, text, f"async-questions.md must document {needle}")
+        for outcome in qll.ENTRY_OUTCOMES:
+            self.assertIn(f"| `{outcome}` |", text, f"outcome {outcome!r} must have a table row")
+        self.assertIn("already", text)
+
+    @staticmethod
+    def _section(text, heading):
+        """Text from `heading` to the next heading of the same or higher level
+        (a lone `# ` is a TOML comment inside a code fence, not a heading)."""
+        start = text.index(heading)
+        level = len(heading) - len(heading.lstrip("#"))
+        m = re.search(r"^#{2,%d} (?!\s)" % max(level, 2), text[start + len(heading):], re.M)
+        end = start + len(heading) + m.start() if m else len(text)
+        return text[start:end]
+
+    def test_async_questions_md_values_match_code(self):
+        """Documented defaults/limits are the code's constants, within their own sections."""
+        text = self._doc("async-questions.md").read_text(encoding="utf-8")
+        recon = self._section(text, "### The reconcile pass")
+        recon = " ".join(recon.split())  # independent of the docs' line wrapping
+        self.assertIn(f"(default `{qll.DEFAULT_RECONCILE_INTERVAL_S}`", recon)
+        self.assertIn(f"below `{qll.MIN_RECONCILE_INTERVAL_S}` is raised to `{qll.MIN_RECONCILE_INTERVAL_S}`", recon)
+        self.assertIn(f"`{qll.DEFAULT_RECONCILE_INTERVAL_S}` is used", recon)
+        hook = self._section(text, "### The `on_applied` hook")
+        self.assertIn(f"killed after {qll.ON_APPLIED_TIMEOUT_S} s", hook)
+        apply_sec = self._section(text, "### `claude-questions --apply-relay ID [--force]`")
+        self.assertIn("--force", apply_sec)
+        self.assertIn("`already`", apply_sec)
+
+    def test_architecture_md_documents_the_feed_wire_fields(self):
+        text = (_REPO_ROOT / "architecture.md").read_text(encoding="utf-8")
+        for needle in ("after_seq", "answer_seq", "get_answer(", "answered_at"):
+            self.assertIn(needle, text, f"architecture.md must document {needle}")
+        flat = " ".join(text.split())  # independent of the docs' line wrapping
+        self.assertRegex(
+            flat,
+            r"\*\*`?after_seq`?\*\*.{0,400}?When it is present it wins and `after` is ignored",
+            "architecture.md must say after_seq wins over after",
+        )
+
     def test_questions_contract_md_exists(self):
         doc = self._doc("questions-contract.md")
         self.assertTrue(doc.is_file(), "docs/questions-contract.md must exist")

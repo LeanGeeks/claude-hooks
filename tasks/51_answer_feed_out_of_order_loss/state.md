@@ -13,7 +13,7 @@ superseded single-file spec, kept for the record. Where it disagrees with brd/ar
 | 51-04 | [Listener: reconcile pass and `--apply-relay`](./51-04-listener-reconcile-and-apply-relay_opus.md) | done | 51-03 | |
 | 51-05 | [The full option text](./51-05-full-option-text_sonnet.md) | done | 51-03 | Store + listener. |
 | 51-06 | [`on_applied` hook](./51-06-on-applied-hook_sonnet.md) | done | 51-03, **P0-5** | Optional; the operator chose P0-5 (b) on 2026-11-25, so it runs. |
-| 51-07 | [Docs and installation](./51-07-docs-and-install_sonnet.md) | todo | 51-01…51-05 (and 51-06 if run) | |
+| 51-07 | [Docs and installation](./51-07-docs-and-install_sonnet.md) | done | 51-01…51-05 (and 51-06 if run) | |
 | 51-08 | [Deploy and live verification](./51-08-deploy-and-live-verification_human.md) | todo | 51-07 | **human** |
 
 51-01 and 51-02 both edit `relay-server/relay_server/app.py`. Run them one after the other, as the manager prompt
@@ -131,4 +131,13 @@ Epic 23's twelve (`tasks/23_async_questions/state.md`) and epic 46's eight bind 
   before the reaper and orphaned a hung hook. The fix is a bounded `wait_for_hooks` before the CLI exits.
   Guard tests were also added for the Q-613 shape. Epic 23 invariant 8 is amended in
   `tasks/23_async_questions/state.md` and `docs/async-questions.md`. Hooks suite 3236 OK (skipped=2); −11
-  de-duplicated config tests, +3 new ones.
+  de-duplicated config tests, +3 new ones. Committed `e57dc1a`.
+- **2026-11-26 — 51-07 done.** The feed contract (`after_seq`, `answer_seq`, the rollout matrix) is in a new
+  "The answer feed" section of the top-level `architecture.md`, which had none, with a dated pointer from epic
+  23's architecture. `docs/async-questions.md` covers reconcile, `--apply-relay`/`--force` recovery and its
+  edge cases, outcomes, the full option text, active-time escalation and the same-chat drop, `on_applied`,
+  the D6 replay and the `--status` example. `docs/questions-contract.md` no longer says a button answer is
+  the 64-char label. `install.sh` needs nothing new and was not run. Docs-consistency tests tie the documented
+  values to code constants and are whitespace-insensitive. Two review rounds: values-not-terms (MEDIUM), three
+  wording fixes, and wrap-brittleness (LOW, test-only, accepted on the fixer's re-wrap and mutation proof).
+  Hooks suite 3239 OK (skipped=2), relay suite 370.
