@@ -1,13 +1,13 @@
 # 51-06 — A hook after an applied answer (optional)
 
-**Status:** optional · blocked on state.md **P0-5** · **Depends on:** 51-03
+**Status:** todo (optional; P0-5 decided **(b)** by the operator on 2026-11-25) · **Depends on:** 51-03
 **Read first:** [brd.md](./brd.md) R7, D10 · state.md P0-5 · `tasks/23_async_questions/state.md` invariant 8 ·
 hyppie-flow `docs/analysis/2026-11-25-pm-tick-loop-review.md` F2 (the loop-side half)
 
-## Do not start this task until P0-5 records the operator's choice.
+## P0-5: decided (b)
 
-The manager asks the operator, records the answer in state.md P0-5, and then either marks this task `skipped`
-(choice a) or rewrites the Scope below for choice (b) or (c) before spawning an implementer.
+The operator chose (b), the machine-local hook, on 2026-11-25 (state.md P0-5). The "Scope, if P0-5 is (b)"
+and "Tests (for b)" sections below are the requirements. Options (a) and (c) are not built.
 
 ## Background
 

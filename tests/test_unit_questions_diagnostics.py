@@ -1179,6 +1179,49 @@ class TestApplyRelay(unittest.TestCase):
         self.assertEqual(idx.messages["9279"].outcome, "applied")
         self.assertEqual((idx.watermarks, idx.seq_watermarks), ({}, {}), "no watermark moved")
 
+    def test_hung_on_applied_hook_is_bounded_before_the_cli_exits(self):
+        """The reaper is a daemon thread: the CLI must wait for it, or the
+        hook's process group is orphaned with no time bound (51-06 review)."""
+        import time
+        marker = self.state / "child-pid"
+        hang = self.state / "hang.py"
+        hang.write_text(
+            "import subprocess, sys, time\n"
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(marker)!r}, 'w').write(str(c.pid))\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        self.write_config(
+            f'[questions_listen]\non_applied = [{json.dumps(sys.executable)}, {json.dumps(str(hang))}]\n'
+        )
+        self.add_entry(9279)
+        self.client.states[9279] = dict(_ANSWERED)
+        with patch.object(qll, "ON_APPLIED_TIMEOUT_S", 0.5):
+            started = time.time()
+            rc, out, err = self._main("--apply-relay", "9279")
+            elapsed = time.time() - started
+        self.assertEqual(rc, 0, err)
+        self.assertIn("relay #9279 (Q-613): applied", out)
+        self.assertLess(elapsed, 8, "the wait is bounded by the hook bound plus a margin")
+        self.assertTrue(marker.is_file(), "the hook ran")
+        pid = int(marker.read_text())
+        end = time.time() + 3
+        alive = True
+        while alive and time.time() < end:
+            try:
+                st = Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0]
+                alive = st != "Z"
+            except OSError:
+                alive = False
+            if alive:
+                time.sleep(0.05)
+        self.assertFalse(alive, "the hook's process group is dead when the CLI returns")
+        try:
+            os.kill(int(marker.read_text()), 9)
+        except OSError:
+            pass
+
     def test_an_entry_with_an_outcome_is_a_no_op_and_force_writes_nothing_twice(self):
         self.add_entry(9279)
         self.client.states[9279] = dict(_ANSWERED)

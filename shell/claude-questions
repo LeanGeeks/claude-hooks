@@ -978,7 +978,11 @@ def cmd_apply_relay(message_id: int, *, force: bool, json_out: bool = False) -> 
             print(f"error: cannot reach the relay: {reason}", file=sys.stderr)
         return 1
 
-    result = qll.Listener(listen_config).apply_relay(message_id, force=force)
+    listener = qll.Listener(listen_config)
+    result = listener.apply_relay(message_id, force=force)
+    # The on_applied hook's reaper is a daemon thread; keep this process alive
+    # until it has enforced the time bound.  Output and exit code are unchanged.
+    listener.wait_for_hooks()
     if json_out:
         print(json.dumps(result, ensure_ascii=False))
     else:

@@ -545,6 +545,37 @@ questions-listen --once       # one poll cycle, then exit (diagnostics)
 questions-listen --status     # print state without holding the lock
 ```
 
+### The `on_applied` hook (the one exception to "nothing spawns")
+
+Epic 23's invariant 8 says no component spawns anything.  Epic 51 (task 51-06)
+amends it with exactly one narrow exception: the listener can run **one
+machine-local, operator-configured argv hook** after it applies an answer.
+
+```toml
+# ~/.config/claude-tg-relay/config.toml  (this machine only)
+[questions_listen]
+on_applied = ["/home/me/bin/wake-loop", "--quiet"]
+```
+
+- It is an argv list.  A string, an empty list or a non-string item is rejected
+  with a logged warning and no hook runs.  No shell is involved.
+- It is read **only** from the listener's own config file, never from
+  `roles.toml`, a workspace or anything git sync can change (an `on_applied` key
+  in `roles.toml` does nothing).
+- It runs after the apply is recorded (outcome `applied` or `late`), including an
+  apply by the retry pass, the reconcile pass or `claude-questions --apply-relay`;
+  not for an answer already on record, an ack, or one that stays `pending`.
+- Environment (added to the inherited one): `QUESTIONS_QID`,
+  `QUESTIONS_REL_PATH`, `QUESTIONS_RELAY_ID`, `QUESTIONS_WORKSPACE_ID`.  The hook
+  inherits the listener's whole environment plus these four, so treat the hook
+  command as trusted code that can see whatever the listener can.
+- It is detached (own process group), killed after 10 s, and its exit status is
+  only logged.  It never delays or fails an apply, a watermark advance or the loop.
+  In the long-lived listener the kill happens in a background thread.
+  `claude-questions --apply-relay` also fires the hook; it waits (at most about
+  12 s) before exiting so the bound is enforced there too, and its output and
+  exit code never depend on the hook.
+
 ### systemd unit
 
 The installer creates `~/.config/systemd/user/claude-questions-listen.service`.

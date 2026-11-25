@@ -1325,11 +1325,8 @@ class TestSingleInstance(ListenerTestCase):
 # ── Config ────────────────────────────────────────────────────────────────────
 
 
-class TestListenConfig(unittest.TestCase):
-    """``[questions_listen] enabled`` is inert (task 45): the installer's
-    ``questions-listen`` sub-toggle decides whether systemd starts the unit, and
-    a listener that has been started runs.  ``ListenConfig.enabled`` only
-    *reports* that toggle."""
+class ListenConfigHelpers:
+    """Hermetic temp config + manifest/systemd patches, shared by the config tests."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="qlisten-cfg-"))
@@ -1351,6 +1348,13 @@ class TestListenConfig(unittest.TestCase):
         path = self.tmp / "config.toml"
         path.write_text(text, encoding="utf-8")
         return path
+
+
+class TestListenConfig(ListenConfigHelpers, unittest.TestCase):
+    """``[questions_listen] enabled`` is inert (task 45): the installer's
+    ``questions-listen`` sub-toggle decides whether systemd starts the unit, and
+    a listener that has been started runs.  ``ListenConfig.enabled`` only
+    *reports* that toggle."""
 
     def _manifest(self, value) -> None:
         self.manifest.write_text(
@@ -3026,6 +3030,279 @@ class TestFullOptionTextListener(ListenerTestCase):
         self.assertEqual(result["result"], "applied")
         self.assertIn("    2. " + self.OPTION, self.queue_text())
         self.assertIn(qll.html.escape(self.OPTION, quote=False), self._finalize_body(4187))
+
+
+# ── The on_applied hook (epic 51, task 51-06) ─────────────────────────────────
+
+
+class HookTestCase(ReconcileTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.out = self.state / "hook-out"
+        self.out.mkdir()
+        self.script = self.state / "hook.py"
+        self.script.write_text(
+            "import json, os, sys\n"
+            "keys = ['QUESTIONS_QID','QUESTIONS_REL_PATH','QUESTIONS_RELAY_ID','QUESTIONS_WORKSPACE_ID']\n"
+            "d = {k: os.environ.get(k) for k in keys}\n"
+            "d['argv'] = sys.argv[1:]\n"
+            f"open(os.path.join({str(self.out)!r}, d['QUESTIONS_RELAY_ID'] + '.json'), 'w').write(json.dumps(d))\n"
+            "sys.exit(int(os.environ.get('HOOK_EXIT', '0')))\n",
+            encoding="utf-8",
+        )
+        qll.logger.disabled = False
+
+    def hooked(self, *argv) -> qll.Listener:
+        cmd = argv or (sys.executable, str(self.script), "$(touch pwn)")
+        return self.make_listener(replace(self.config, on_applied=tuple(cmd)))
+
+    def wait_for(self, message_id: int, timeout: float = 10.0):
+        import time
+        path = self.out / f"{message_id}.json"
+        end = time.time() + timeout
+        while time.time() < end:
+            if path.is_file():
+                try:
+                    return json.loads(path.read_text(encoding="utf-8"))
+                except ValueError:
+                    pass
+            time.sleep(0.02)
+        return None
+
+    def settle(self):
+        import time
+        time.sleep(0.4)
+
+    def fired(self) -> list:
+        return sorted(p.name for p in self.out.iterdir())
+
+
+class TestOnAppliedHook(HookTestCase):
+
+    def test_runs_once_per_applied_answer_with_the_environment(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().rows.append(_answer_row(4187))
+        self.hooked().run_cycle()
+        got = self.wait_for(4187)
+        self.assertEqual(got["QUESTIONS_QID"], "Q-001")
+        self.assertEqual(got["QUESTIONS_REL_PATH"], REL_PATH)
+        self.assertEqual(got["QUESTIONS_RELAY_ID"], "4187")
+        self.assertEqual(got["QUESTIONS_WORKSPACE_ID"], "test-ws")
+        self.assertEqual(got["argv"], ["$(touch pwn)"], "values are literal argv, no shell")
+        self.assertFalse(Path("pwn").exists())
+        self.assertEqual(self.fired(), ["4187.json"])
+
+    def test_late_answer_fires(self):
+        path = self.ws / REL_PATH
+        path.write_text(path.read_text(encoding="utf-8").replace("Q-001 — ", "Q-001 — ", 1), encoding="utf-8")
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().rows.append(_answer_row(4187))
+        lis = self.hooked()
+        with patch.object(lis, "_apply", return_value=(None, True, False, "x")):
+            lis.run_cycle()
+        self.assertIsNotNone(self.wait_for(4187))
+        self.assertEqual(self.entry(4187).outcome, "late")
+
+    def test_not_for_already_ack_or_pending(self):
+        # already: the queue file cites the message
+        self.add_index_entry(1, qid="Q-001")
+        self.client_for().rows.append(_answer_row(1))
+        self.make_listener().run_cycle()
+        self.add_index_entry(2, qid="Q-001")
+        self.set_entry(2, outcome="applied", closed_at="2026-11-25T00:00:00Z")
+        self.client_for().rows.append(_answer_row(2))
+        # ack
+        self.add_index_entry(3, qid=None)
+        self.client_for().rows.append(_answer_row(3, kind="ack"))
+        # pending: unresolvable qid
+        self.add_index_entry(4, qid="Q-777")
+        self.client_for().rows.append(_answer_row(4))
+        self.out_clear()
+        self.hooked().run_cycle()
+        self.settle()
+        self.assertEqual(self.index().messages["4"].outcome, None)
+        self.assertEqual(len(self.index().pending), 1)
+        self.assertEqual(self.fired(), [], "already / acked / pending never fire")
+
+    def cite_in_file_only(self, message_id: int, qid: str = "Q-001") -> None:
+        """Put the answer in the queue file without recording any outcome: the
+        hand-recovered Q-613 shape."""
+        entry = self.entry(message_id)
+        error, _late, already, _w = self.make_listener()._apply(
+            entry, message_id, "Ship it", "2026-08-27T09:00:00Z", 0
+        )
+        self.assertIsNone(error)
+        self.assertFalse(already)
+        self.assertEqual(self.marker_count(message_id), 1)
+        self.assertIsNone(self.entry(message_id).outcome)
+
+    def test_already_cited_answer_with_no_outcome_records_it_but_never_fires(self):
+        self.add_index_entry(613, qid="Q-001")
+        self.cite_in_file_only(613)
+        self.client_for().rows.append(_answer_row(613))
+        self.out_clear()
+        self.hooked().run_cycle()
+        self.settle()
+        self.assertEqual(self.entry(613).outcome, "applied", "the outcome is recorded")
+        self.assertEqual(self.marker_count(613), 1, "no second marker")
+        self.assertEqual(self.fired(), [], "already cited: the apply was not ours")
+
+    def test_retry_pass_over_an_already_cited_answer_never_fires(self):
+        self.add_index_entry(613, qid="Q-001")
+        self.client_for().rows.append(_answer_row(613))
+        lis = self.hooked()
+        with patch.object(lis, "_apply", return_value=("transient", False, False, None)):
+            lis.run_cycle()
+        self.assertEqual(len(self.index().pending), 1)
+        self.cite_in_file_only(613)
+        self.out_clear()
+        self.now += 3600
+        lis.retry_pending()
+        self.settle()
+        self.assertEqual(len(self.index().pending), 0, "the pending entry is dropped")
+        self.assertEqual(self.entry(613).outcome, "applied")
+        self.assertEqual(self.fired(), [], "already cited: the retry did not apply it")
+
+    def out_clear(self):
+        for p in self.out.iterdir():
+            p.unlink()
+
+    def test_fires_when_the_retry_pass_applies(self):
+        self.add_index_entry(4187, qid="Q-777")
+        self.client_for().rows.append(_answer_row(4187))
+        lis = self.hooked()
+        lis.run_cycle()
+        self.settle()
+        self.assertEqual(self.fired(), [])
+        path = self.ws / REL_PATH
+        path.write_text(
+            path.read_text(encoding="utf-8") + "\n## Q-777 — Late arrival  [open]\n\nBody.\n",
+            encoding="utf-8",
+        )
+        self.now += 3600
+        self.assertEqual(lis.retry_pending(), 1)
+        self.assertIsNotNone(self.wait_for(4187))
+
+    def test_fires_through_reconcile_and_apply_relay(self):
+        self.add_index_entry(9279, qid="Q-001")
+        self.client_for().states[9279] = _answered("Ship it")
+        lis = self.hooked()
+        self.assertEqual(lis.reconcile()["applied"], 1)
+        self.assertIsNotNone(self.wait_for(9279))
+        self.out_clear()
+        self.add_index_entry(9280, qid="Q-001")
+        self.client_for().states[9280] = _answered("Ship it")
+        self.assertEqual(lis.apply_relay(9280)["result"], "applied")
+        self.assertIsNotNone(self.wait_for(9280))
+
+    def test_hung_hook_is_killed_and_the_loop_carries_on(self):
+        import time
+        marker = self.state / "child-pid"
+        hang = self.state / "hang.py"
+        hang.write_text(
+            "import os, subprocess, sys, time\n"
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(marker)!r}, 'w').write(str(c.pid))\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        self.add_index_entry(1, qid="Q-001")
+        self.add_index_entry(2, qid="Q-001")
+        self.client_for().rows.extend([_answer_row(1), _answer_row(2)])
+        lis = self.hooked(sys.executable, str(hang))
+        with patch.object(qll, "ON_APPLIED_TIMEOUT_S", 0.5):
+            started = time.time()
+            lis.run_cycle()
+            self.assertLess(time.time() - started, 5, "the loop never waits on the hook")
+            self.assertEqual(self.entry(1).outcome, "applied")
+            self.assertIn(self.entry(2).outcome, ("applied", "late"))
+            end = time.time() + 5
+            while time.time() < end and not marker.is_file():
+                time.sleep(0.02)
+            pid = int(marker.read_text())
+            end = time.time() + 5
+            alive = True
+            while time.time() < end and alive:
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+                else:
+                    # zombie children reparented to init vanish; check state
+                    try:
+                        st = Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0]
+                        alive = st != "Z"
+                    except OSError:
+                        alive = False
+            self.assertFalse(alive, "the whole process group is killed at the bound")
+
+    def test_failing_hook_changes_nothing(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().rows.append(_answer_row(4187))
+        with patch.dict(os.environ, {"HOOK_EXIT": "3"}):
+            lis = self.hooked()
+            lis.run_cycle()
+            self.assertIsNotNone(self.wait_for(4187))
+        self.assertEqual(self.entry(4187).outcome, "applied")
+        self.assertEqual(self.watermark(), 4187)
+
+    def test_spawn_failure_is_swallowed(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().rows.append(_answer_row(4187))
+        lis = self.hooked("/nonexistent/binary-xyz")
+        lis.run_cycle()
+        self.assertEqual(self.entry(4187).outcome, "applied")
+        self.assertEqual(self.marker_count(4187), 1)
+        self.assertEqual(self.watermark(), 4187)
+
+    def test_no_hook_configured_runs_nothing(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().rows.append(_answer_row(4187))
+        with patch.object(qll.subprocess, "Popen") as popen:
+            self.make_listener().run_cycle()
+        popen.assert_not_called()
+
+    def test_roles_toml_on_applied_runs_nothing(self):
+        roles = self.ws / ".claude" / "roles.toml"
+        hook = f'on_applied = ["{sys.executable}", "{self.script}"]'
+        text = roles.read_text(encoding="utf-8").replace(
+            "[questions]\n", "[questions]\n" + hook + "\n", 1
+        )
+        roles.write_text(text + "\n[questions_listen]\n" + hook + "\n", encoding="utf-8")
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().rows.append(_answer_row(4187))
+        self.make_listener().run_cycle()
+        self.settle()
+        self.assertEqual(self.entry(4187).outcome, "applied")
+        self.assertEqual(self.fired(), [])
+
+
+class TestOnAppliedConfig(ListenConfigHelpers, unittest.TestCase):
+
+    def _hook(self, line: str):
+        return qll.load_listen_config(self._write(
+            'server_url = "http://relay.test"\ninstallation_token = "rly_a"\n'
+            f"[questions_listen]\n{line}\n"
+        ))
+
+    def test_a_list_is_accepted(self):
+        self.assertEqual(self._hook('on_applied = ["/bin/true", "x"]').on_applied, ("/bin/true", "x"))
+
+    def test_absent_means_no_hook(self):
+        self.assertEqual(self._hook("poll_seconds = 5").on_applied, ())
+
+    def test_a_string_is_rejected_with_a_warning(self):
+        with self.assertLogs(qll.logger, level="WARNING"):
+            config = self._hook('on_applied = "/bin/true; rm -rf /"')
+        self.assertEqual(config.on_applied, ())
+        self.assertTrue(any("on_applied" in e for e in config.errors))
+
+    def test_malformed_lists_are_rejected(self):
+        for line in ('on_applied = []', 'on_applied = ["a", 3]', 'on_applied = [""]', "on_applied = 5"):
+            with self.subTest(line=line), self.assertLogs(qll.logger, level="WARNING"):
+                self.assertEqual(self._hook(line).on_applied, ())
 
 
 if __name__ == "__main__":

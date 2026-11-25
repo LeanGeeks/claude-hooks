@@ -12,7 +12,7 @@ superseded single-file spec, kept for the record. Where it disagrees with brd/ar
 | 51-03 | [Listener: answer cursor, outcomes, `ALREADY`](./51-03-listener-answer-cursor_opus.md) | done | 51-01 | Index-schema and invariant-2 work. |
 | 51-04 | [Listener: reconcile pass and `--apply-relay`](./51-04-listener-reconcile-and-apply-relay_opus.md) | done | 51-03 | |
 | 51-05 | [The full option text](./51-05-full-option-text_sonnet.md) | done | 51-03 | Store + listener. |
-| 51-06 | [`on_applied` hook](./51-06-on-applied-hook_sonnet.md) | todo | 51-03, **P0-5** | Optional; the operator chose P0-5 (b) on 2026-11-25, so it runs. |
+| 51-06 | [`on_applied` hook](./51-06-on-applied-hook_sonnet.md) | done | 51-03, **P0-5** | Optional; the operator chose P0-5 (b) on 2026-11-25, so it runs. |
 | 51-07 | [Docs and installation](./51-07-docs-and-install_sonnet.md) | todo | 51-01…51-05 (and 51-06 if run) | |
 | 51-08 | [Deploy and live verification](./51-08-deploy-and-live-verification_human.md) | todo | 51-07 | **human** |
 
@@ -122,4 +122,13 @@ Epic 23's twelve (`tasks/23_async_questions/state.md`) and epic 46's eight bind 
   the option starts with the label text. Otherwise the label is written. The listener's `_write` holds the store
   lock across resolve and apply. `PendingApply.option_idx` is optional. Text replies are byte-identical.
   Review fixes: tests for the prefix guard, the last-header rule and hostile-text resolution, plus the
-  single-lock change. Hooks suite 3219 OK (skipped=2).
+  single-lock change. Hooks suite 3219 OK (skipped=2). Committed `9c786f7`.
+- **2026-11-26 — 51-06 done (P0-5 b).** `[questions_listen] on_applied` is an argv list read only from the
+  listener's own config; a string or malformed value is rejected. It fires once per `applied`/`late` apply (feed,
+  pending retry, reconcile, `--apply-relay`), never for `already`/`acked`/`pending`/reconcile-recorded outcomes,
+  after the terminal write and outside every lock. It is detached, with event data in `QUESTIONS_*` env, and a
+  daemon reaper kills its process group at 10 s. The first review FAILED (HIGH): the `--apply-relay` CLI exited
+  before the reaper and orphaned a hung hook. The fix is a bounded `wait_for_hooks` before the CLI exits.
+  Guard tests were also added for the Q-613 shape. Epic 23 invariant 8 is amended in
+  `tasks/23_async_questions/state.md` and `docs/async-questions.md`. Hooks suite 3236 OK (skipped=2); −11
+  de-duplicated config tests, +3 new ones.

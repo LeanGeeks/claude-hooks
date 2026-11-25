@@ -126,7 +126,10 @@ import json
 import logging
 import os
 import random
+import signal
+import subprocess
 import sys
+import threading
 import tempfile
 import time
 
@@ -164,6 +167,9 @@ _LOCK_PATH = Path.home() / ".claude" / "async_questions.json.lock"
 
 # ── Data shapes ───────────────────────────────────────────────────────────────
 
+
+#: Seconds an ``on_applied`` hook may run before its process group is killed.
+ON_APPLIED_TIMEOUT_S = 10
 
 #: The terminal outcomes an index entry can record (epic 51 architecture §4).
 #: ``applied``/``late``/``acked`` are written by the listener's terminal
@@ -808,6 +814,9 @@ class ListenConfig:
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
     #: Seconds between reconcile passes; ``0`` disables them (epic 51 §6).
     reconcile_interval: int = DEFAULT_RECONCILE_INTERVAL_S
+    #: The machine-local ``on_applied`` hook: an argv list (never a shell
+    #: string), read only from this config file.  Empty = no hook (epic 51 R7).
+    on_applied: tuple[str, ...] = ()
     config_path: Path | None = None
     errors: tuple[str, ...] = ()
 
@@ -829,6 +838,7 @@ class ListenConfig:
             "poll_seconds": self.poll_seconds,
             "max_attempts": self.max_attempts,
             "reconcile_interval": self.reconcile_interval,
+            "on_applied": bool(self.on_applied),
             "feeds": [token_fingerprint(t) for t in self.tokens],
             "errors": list(self.errors),
         }
@@ -937,6 +947,24 @@ def load_listen_config(
     else:
         reconcile_interval = max(MIN_RECONCILE_INTERVAL_S, int(raw_reconcile))
 
+    on_applied: tuple[str, ...] = ()
+    if "on_applied" in section:
+        raw_hook = section["on_applied"]
+        if (
+            isinstance(raw_hook, list)
+            and raw_hook
+            and all(isinstance(a, str) and a for a in raw_hook)
+        ):
+            on_applied = tuple(raw_hook)
+        else:
+            # A string would invite shell interpolation; it is refused, not run.
+            msg = (
+                "[questions_listen].on_applied: expected a non-empty list of "
+                "argument strings (an argv, never a shell string); hook disabled"
+            )
+            errors.append(msg)
+            logger.warning(msg)
+
     # Bindings are parsed by their owning module, never re-parsed here.
     bindings = roles_config.load_bindings(path)
     errors.extend(bindings.errors)
@@ -968,6 +996,7 @@ def load_listen_config(
         poll_seconds=poll_seconds,
         max_attempts=max_attempts,
         reconcile_interval=reconcile_interval,
+        on_applied=on_applied,
         config_path=path,
         errors=tuple(errors),
     )
@@ -1150,6 +1179,9 @@ class Listener:
         self._clock = clock or time.time
         self._sleep = sleeper or time.sleep
         self._rng = rng or random.Random()
+        #: Reaper threads of the ``on_applied`` hooks this listener started.
+        self._hook_threads: list[threading.Thread] = []
+        self._hook_threads_lock = threading.Lock()
 
         self.primary_fingerprint = config.primary_fingerprint
         self.feeds: list[Feed] = [
@@ -1444,7 +1476,102 @@ class Listener:
         )
         if error is not None:
             return "pending"
+        if not already:
+            # After the terminal locked write, outside every lock.
+            self._run_on_applied(entry, message_id)
         return "already" if already else "applied"
+
+    def _run_on_applied(self, entry: IndexEntry, message_id: int) -> None:
+        """Fire the operator's ``on_applied`` argv hook; never raises, never waits.
+
+        The argv comes only from the listener's own machine-local config
+        (:attr:`ListenConfig.on_applied`) and is run without a shell.  The
+        qid, queue-file path, relay id and workspace id travel as environment
+        variables, never in argv.  The child gets its own session; a daemon
+        thread reaps it, and kills its whole process group once
+        :data:`ON_APPLIED_TIMEOUT_S` passes, so a hung hook costs the loop
+        nothing.  Its exit status is only logged (epic 51 R7; amends epic 23
+        invariant 8).
+        """
+        argv = self.config.on_applied
+        if not argv:
+            return
+        env = dict(os.environ)
+        env.update(
+            QUESTIONS_QID=entry.qid or "",
+            QUESTIONS_REL_PATH=entry.rel_path or "",
+            QUESTIONS_RELAY_ID=str(message_id),
+            QUESTIONS_WORKSPACE_ID=entry.workspace_id or "",
+        )
+        try:
+            proc = subprocess.Popen(
+                list(argv),
+                shell=False,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as exc:  # noqa: BLE001 — a hook never fails an apply
+            logger.warning("on_applied hook for relay #%s not started: %s", message_id, exc)
+            return
+        try:
+            thread = threading.Thread(
+                target=self._reap_hook,
+                args=(proc, message_id),
+                name=f"on-applied-{message_id}",
+                daemon=True,
+            )
+            thread.start()
+            with self._hook_threads_lock:
+                self._hook_threads = [t for t in self._hook_threads if t.is_alive()]
+                self._hook_threads.append(thread)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("on_applied hook for relay #%s not reaped: %s", message_id, exc)
+
+    def wait_for_hooks(self, timeout: float | None = None) -> bool:
+        """Block until every hook this listener started has been reaped.
+
+        A short-lived owner (``claude-questions --apply-relay``) calls this
+        before it exits: the reaper threads are daemons, so without the wait
+        a hung hook would outlive the process with no bound.  The reapers
+        kill an over-running hook's process group at
+        :data:`ON_APPLIED_TIMEOUT_S`; the default wait is that bound plus a
+        small margin.  Returns ``True`` when nothing is left running.  The
+        long-lived listener loop never calls this.
+        """
+        if timeout is None:
+            timeout = ON_APPLIED_TIMEOUT_S + 2
+        deadline = time.monotonic() + timeout
+        with self._hook_threads_lock:
+            threads = list(self._hook_threads)
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        return not any(t.is_alive() for t in threads)
+
+    @staticmethod
+    def _reap_hook(proc: "subprocess.Popen[bytes]", message_id: int) -> None:
+        try:
+            try:
+                code = proc.wait(timeout=ON_APPLIED_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                proc.wait()
+                logger.warning(
+                    "on_applied hook for relay #%s killed after %ss",
+                    message_id, ON_APPLIED_TIMEOUT_S,
+                )
+                return
+            if code != 0:
+                logger.warning("on_applied hook for relay #%s exited %s", message_id, code)
+            else:
+                logger.info("on_applied hook for relay #%s exited 0", message_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("on_applied hook reaper for relay #%s failed", message_id)
 
     def _apply(
         self,
@@ -1877,6 +2004,8 @@ class Listener:
                 self._drop_pending(
                     pending.message_id, outcome="late" if late else "applied"
                 )
+                if not already:
+                    self._run_on_applied(entry, pending.message_id)
                 continue
 
             attempts = pending.attempts + 1

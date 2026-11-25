@@ -98,6 +98,15 @@ consistent throughout.
    a captured absolute path (architecture §3.1).
 8. **No component spawns anything** (brd D9). A task that wants to "just kick the
    loop" is violating the epic.
+   *Amended by epic 51 (task 51-06, operator decision P0-5 = b).* The one narrow
+   exception: the listener may run **one machine-local, operator-configured argv
+   hook**, `[questions_listen] on_applied = ["cmd", "arg", ...]` in its own
+   `~/.config/claude-tg-relay/config.toml`, after it has successfully applied an
+   answer. It is an argv list (never a shell string, never `shell=True`), is
+   **never read from `roles.toml`, a workspace, or any file git sync can change**,
+   runs detached in its own process group and is killed after 10 s (the
+   short-lived `claude-questions --apply-relay` waits up to ~12 s before exiting
+   so the bound holds there too), and its exit status is only logged. Nothing else spawns anything.
 9. **Absent `[questions]`, nothing changes.** Every existing flow must produce
    byte-identical relay calls with the listener stopped and no config present —
    this is the regression floor of every task's test section.
