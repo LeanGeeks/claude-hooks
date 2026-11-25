@@ -581,7 +581,7 @@ def test_v3_migrates_to_v4_cleanly(tmp_path: Path) -> None:
     conn = connect(db_path)
     init_schema(conn)
 
-    assert get_schema_version(conn) == 5
+    assert get_schema_version(conn) == 6
     indexes = {
         r["name"]
         for r in conn.execute(

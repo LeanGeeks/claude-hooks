@@ -1,0 +1,82 @@
+# Epic 51 — State & orchestration
+
+Read [brd.md](./brd.md) and [architecture.md](./architecture.md) first. [spec_rev2.md](./spec_rev2.md) is the
+superseded single-file spec, kept for the record. Where it disagrees with brd/architecture, it is wrong.
+
+## Tasks
+
+| # | Task | Status | Depends on | Notes |
+|---|------|--------|------------|-------|
+| 51-01 | [Relay: answer sequence and the `after_seq` feed](./51-01-relay-answer-sequence_sonnet.md) | done | — | `relay-server/` only. Schema v6. **Takes effect only when the relay is redeployed (51-08).** |
+| 51-02 | [Relay: no escalation into the same chat](./51-02-relay-no-self-escalation_sonnet.md) | ready | — | `relay-server/` only. No schema change. |
+| 51-03 | [Listener: answer cursor, outcomes, `ALREADY`](./51-03-listener-answer-cursor_opus.md) | todo | 51-01 | Index-schema and invariant-2 work. |
+| 51-04 | [Listener: reconcile pass and `--apply-relay`](./51-04-listener-reconcile-and-apply-relay_opus.md) | todo | 51-03 | |
+| 51-05 | [The full option text](./51-05-full-option-text_sonnet.md) | todo | 51-03 | Store + listener. |
+| 51-06 | [`on_applied` hook](./51-06-on-applied-hook_sonnet.md) | optional · blocked | 51-03, **P0-5** | Do not run without the operator's P0-5 answer. |
+| 51-07 | [Docs and installation](./51-07-docs-and-install_sonnet.md) | todo | 51-01…51-05 (and 51-06 if run) | |
+| 51-08 | [Deploy and live verification](./51-08-deploy-and-live-verification_human.md) | todo | 51-07 | **human** |
+
+51-01 and 51-02 both edit `relay-server/relay_server/app.py`. Run them one after the other, as the manager prompt
+requires anyway.
+
+## Phase 0 — decisions locked before any task agent
+
+- **P0-1 — Allocation by trigger** (D1, architecture §1). No Python call site assigns `answer_seq`. Locked.
+- **P0-2 — Wire contract** (D2, D3, architecture §1 and §3): `after_seq` is optional; rows always carry
+  `answer_seq`; the listener sends both cursors and detects the relay by the presence of `answer_seq`. Locked.
+- **P0-3 — Index entry fields** `outcome`, `closed_at`, `token_fp` (D4, architecture §4), all optional, and
+  `Index.seq_watermarks`. 51-03 owns the dataclasses; 51-04 and 51-05 use them and do not reshape them. Locked.
+- **P0-4 — `ApplyResult.ALREADY`** (D5). Owned by 51-03; 51-05 builds on it. Locked.
+- **P0-5 — `on_applied`: OPEN, operator decision.** Spec rev 2 put a command in `roles.toml`. That
+  contradicts epic 23 invariant 8 ("No component spawns anything"), and `roles.toml` reaches the listener
+  through git sync, so the command would be code from the remote. Options:
+  - (a) drop it and leave the wake to hyppie-flow's own watchdog;
+  - (b) a machine-local `[questions_listen] on_applied` in the listener's own config, never read from a
+    workspace file, with invariant 8 amended in writing (recommended if it is wanted at all);
+  - (c) as rev 2 specified, in `roles.toml`.
+  Record the answer here; until then 51-06 stays `optional · blocked`.
+
+## Cross-task invariants
+
+Epic 23's twelve (`tasks/23_async_questions/state.md`) and epic 46's eight bind here. These are added:
+
+1. **Every row that becomes `answered` gets exactly one `answer_seq`**, in the transaction that made it
+   answered, and the feed never returns a row with `answer_seq` ≤ the cursor it was asked for.
+2. **Rollout in either order** (architecture §3's matrix). Any change that makes one of the four rows behave
+   differently from the table is a defect.
+3. **Without `after_seq`, `GET /v1/answers` returns the same rows in the same order as before**, plus the
+   `answer_seq` key.
+4. **An index entry's outcome, once written, is final.** Nothing re-applies or re-finalizes it except
+   `--apply-relay --force`.
+5. **Watermarks, both of them, advance only in the same locked write as the row's terminal outcome**
+   (amends epic 23 invariant 2 to cover the seq watermark). Reconcile moves neither.
+
+## Notes for the orchestrator
+
+- **Shared checkout.** Other work may be in flight in this repository. Agents never run repo-wide git
+  operations (`stash`, `checkout .`, `reset`, `clean`). Commits are by pathspec, for this epic's files only.
+- **`agents_output/` is git-ignored but tracked.** Reports are committed with `git add -f`; tell the committer.
+- **Suites run in the foreground.** Tell agents not to poll for a running suite with `pgrep -f run_all_tests`
+  (it matches itself and never exits).
+  - Hooks: `python3 tests/run_all_tests.py`.
+  - Relay: `cd relay-server && ./.venv/bin/python -m pytest tests -q` (see `relay-server/README.md`).
+  - Record both baselines in the log before 51-01.
+- **Do not let one agent run a suite while another is mid-edit** in files that suite imports (epic 46's log,
+  2026-11-15).
+- **Reviewer mutation testing** uses a `cp` backup of the file and restores it from that backup, never with
+  `git checkout`, then confirms with `git status` that the tree is as it was.
+- **Nothing in this epic touches the live relay, the live index or a real workspace** before 51-08. Tests use
+  the relay's `app_client` fixtures and the listener's fake client.
+
+## Log
+
+- **2026-11-25 — epic cut from spec rev 2** after a handover review checked it against the code and the live
+  relay database (brd §8). Not started.
+- **2026-11-25 — suite baselines before 51-01.** Relay: `345 passed` (13.6 s). Hooks: `Ran 3100 tests … OK
+  (skipped=2)` (561 s). The relay `.venv` was broken (system Python is now 3.14.4 and `.venv/lib` was gone);
+  it was rebuilt per `relay-server/README.md` (`python3 -m venv --clear .venv`, fastapi 0.165.0, pydantic
+  2.14.4, pytest 9.2.0) before the relay baseline was taken.
+- **2026-11-25 — 51-01 done.** Schema v6 (`answer_seq`, trigger allocation, O(n) backfill), `after_seq` feed,
+  `AnswerResponse.answered_at`/`answer_seq`, `RelayClient.get_answers(after_seq=None)`. Relay suite 363 passed
+  (+18); hooks suite 3100 OK (client.py touched). One review fix: backfill tie-break test. Not deployed (51-08).
+  Reports: `agents_output/51-01_*`.
