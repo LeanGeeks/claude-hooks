@@ -14,7 +14,7 @@ superseded single-file spec, kept for the record. Where it disagrees with brd/ar
 | 51-05 | [The full option text](./51-05-full-option-text_sonnet.md) | done | 51-03 | Store + listener. |
 | 51-06 | [`on_applied` hook](./51-06-on-applied-hook_sonnet.md) | done | 51-03, **P0-5** | Optional; the operator chose P0-5 (b) on 2026-11-25, so it runs. |
 | 51-07 | [Docs and installation](./51-07-docs-and-install_sonnet.md) | done | 51-01…51-05 (and 51-06 if run) | |
-| 51-08 | [Deploy and live verification](./51-08-deploy-and-live-verification_human.md) | todo | 51-07 | **human** |
+| 51-08 | [Deploy and live verification](./51-08-deploy-and-live-verification_human.md) | blocked | 51-07 | **human** |
 
 51-01 and 51-02 both edit `relay-server/relay_server/app.py`. Run them one after the other, as the manager prompt
 requires anyway.
@@ -140,4 +140,10 @@ Epic 23's twelve (`tasks/23_async_questions/state.md`) and epic 46's eight bind 
   the 64-char label. `install.sh` needs nothing new and was not run. Docs-consistency tests tie the documented
   values to code constants and are whitespace-insensitive. Two review rounds: values-not-terms (MEDIUM), three
   wording fixes, and wrap-brittleness (LOW, test-only, accepted on the fixer's re-wrap and mutation proof).
-  Hooks suite 3239 OK (skipped=2), relay suite 370.
+  Hooks suite 3239 OK (skipped=2), relay suite 370. Committed `8ee18b0`.
+- **2026-11-26 — engineering done; 51-08 awaits the operator** (blocked on human evidence). Nothing was
+  deployed or installed, and nothing touched the live relay, an index or a workspace. 51-08 needs to know three
+  things. (1) `RelayClient.get_answer` (51-04) is already importable on this workstation through the checkout
+  `.pth`; nothing calls it until the hooks are reinstalled. (2) The relay deploy ships the whole
+  `relay-server/` tree, so check what else is undeployed (51-08 "Before deploying"). (3) The rulings to confirm
+  or override are the crash/pending-retry ✅-edit trade-off (51-03) and `missing` finality (51-04).
