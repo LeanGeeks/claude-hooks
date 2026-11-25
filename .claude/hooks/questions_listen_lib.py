@@ -176,6 +176,16 @@ def _opt_str(value: Any) -> str | None:
     return str(value) if value else None
 
 
+def _opt_int(value: Any) -> int | None:
+    """An optional integer field: absent, ``null`` or non-numeric read as ``None``."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class IndexEntry:
     """One entry in the ``messages`` dict (keyed by relay message_id string).
@@ -257,7 +267,9 @@ class PendingApply:
     retry pass treats a missing ``last_attempt_at`` as "due now".  ``token_fp``
     is the **fingerprint** of the installation token whose feed carried the
     answer — never the token itself — so a retry knows which relay client to
-    finalise the Telegram message with.
+    finalise the Telegram message with.  ``option_idx`` (epic 51 D8, optional)
+    is the button index the relay reported, so a retry resolves the full option
+    text as the first attempt would; absent means a text reply.
     """
 
     message_id: int
@@ -268,9 +280,10 @@ class PendingApply:
     answered_at: str = ""
     last_attempt_at: str = ""
     token_fp: str = ""
+    option_idx: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "message_id": self.message_id,
             "answer": self.answer,
             "attempts": self.attempts,
@@ -280,6 +293,10 @@ class PendingApply:
             "last_attempt_at": self.last_attempt_at,
             "token_fp": self.token_fp,
         }
+        if self.option_idx is not None:
+            # Omitted for a text reply, so its pending record is unchanged.
+            out["option_idx"] = self.option_idx
+        return out
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "PendingApply":
@@ -292,6 +309,7 @@ class PendingApply:
             answered_at=str(d.get("answered_at", "")),
             last_attempt_at=str(d.get("last_attempt_at", "")),
             token_fp=str(d.get("token_fp", "")),
+            option_idx=_opt_int(d.get("option_idx")),
         )
 
 
@@ -1360,6 +1378,7 @@ class Listener:
         answer_text = str(row.get("answer_text") or "")
         answered_at = str(row.get("answered_at") or "") or self._now_iso()
         answer_seq = _row_answer_seq(row)
+        option_idx = _opt_int(row.get("option_idx"))
 
         # ── step 1: index lookup ──
         entry = read_index(self.index_path).messages.get(str(message_id))
@@ -1399,11 +1418,13 @@ class Listener:
             return "acked"
 
         # ── steps 3 + 4: re-resolve now, then apply ──
-        error, late, already = self._apply(entry, message_id, answer_text, answered_at)
+        error, late, already, written = self._apply(
+            entry, message_id, answer_text, answered_at, option_idx
+        )
 
         # ── step 5: finalize the Telegram message (never for ``already``) ──
         if error is None and not already:
-            self._finalize(feed, message_id, answer_text, entry, late=late)
+            self._finalize(feed, message_id, written, entry, late=late)
             self._record_applied(entry, message_id)
 
         # ── step 6: terminal record + outcome + watermarks, one atomic write ──
@@ -1418,6 +1439,7 @@ class Listener:
             outcome=outcome,
             answer=answer_text,
             answered_at=answered_at,
+            option_idx=option_idx,
             advance_watermarks=advance_watermarks,
         )
         if error is not None:
@@ -1430,8 +1452,14 @@ class Listener:
         message_id: int,
         answer_text: str,
         answered_at: str,
-    ) -> tuple[str | None, bool, bool]:
-        """Steps 3 + 4.  Returns ``(error, late, already)``.
+        option_idx: int | None = None,
+    ) -> tuple[str | None, bool, bool, str]:
+        """Steps 3 + 4.  Returns ``(error, late, already, written)``.
+
+        ``written`` is the text the store recorded: *answer_text*, or the full
+        option when *option_idx* named a button whose option the store could
+        prove (epic 51 D8).  The finalize text uses it, so the Telegram message
+        and the queue file agree; it is *answer_text* on every failure.
 
         ``error`` is ``None`` on success, else the failure reason.  ``late`` is
         True when the answer was recorded under an entry that was no longer
@@ -1463,19 +1491,31 @@ class Listener:
         try:
             store = resolve_target(entry)
         except ResolveError as exc:
-            return f"workspace not resolvable: {exc}", False, False
+            return f"workspace not resolvable: {exc}", False, False, answer_text
         except qs.QuestionsStoreError as exc:
-            return f"store error while resolving: {exc}", False, False
+            return f"store error while resolving: {exc}", False, False, answer_text
         except OSError as exc:
-            return f"io error while resolving: {exc}", False, False
+            return f"io error while resolving: {exc}", False, False, answer_text
         except Exception as exc:  # noqa: BLE001 — see below
             logger.exception("unexpected error resolving message %s", message_id)
-            return f"unexpected error while resolving: {type(exc).__name__}: {exc}", False, False
+            return f"unexpected error while resolving: {type(exc).__name__}: {exc}", False, False, answer_text
 
-        try:
-            result, report = qg.run(
-                store,
-                lambda s: s.apply_answer(
+        written = [answer_text]
+
+        def _write(s: qs.QuestionsStore) -> qs.ApplyResult:
+            # One lock across resolve and apply (re-entrant; qg.run already holds
+            # it when sync is on), so both read the same file either way.
+            with s.lock():
+                # What the finalize will show, read the same way the apply will
+                # resolve it; the queue file is parsed only inside the store.
+                written[0] = s.resolve_answer_text(
+                    qid,
+                    answer_text,
+                    option_idx,
+                    rel_path=entry.rel_path or None,
+                    role=entry.role,
+                )
+                return s.apply_answer(
                     qid,
                     answer_text,
                     self._answered_by(entry),
@@ -1483,7 +1523,13 @@ class Listener:
                     rel_path=entry.rel_path or None,
                     role=entry.role,
                     answered_at=answered_at,
-                ),
+                    option_idx=option_idx,
+                )
+
+        try:
+            result, report = qg.run(
+                store,
+                _write,
                 summary=f"answer {qid} (relay #{message_id})",
                 network_timeout=LISTENER_GIT_TIMEOUT_S,
                 retries=LISTENER_GIT_RETRIES,
@@ -1493,9 +1539,9 @@ class Listener:
                 offline=self._sync_failed_recently((entry.workspace_id, entry.root)),
             )
         except qs.QuestionsStoreError as exc:
-            return f"store error: {exc}", False, False
+            return f"store error: {exc}", False, False, answer_text
         except OSError as exc:
-            return f"io error: {exc}", False, False
+            return f"io error: {exc}", False, False, answer_text
         except Exception as exc:  # noqa: BLE001
             # The catch-all is deliberate and loud.  This is the component whose
             # whole job is to never lose a human decision: an unforeseen error
@@ -1503,7 +1549,7 @@ class Listener:
             # entry, not the death of the resident loop.  ``logger.exception``
             # keeps the traceback in the journal, so it is surfaced, not masked.
             logger.exception("unexpected error applying message %s", message_id)
-            return f"unexpected error: {type(exc).__name__}: {exc}", False, False
+            return f"unexpected error: {type(exc).__name__}: {exc}", False, False, answer_text
 
         if report is not None and report.pending:
             # The answer *is* in the file; only the commit or the push is owed.
@@ -1518,25 +1564,25 @@ class Listener:
             self._sync_checked.pop((entry.workspace_id, entry.root), None)
 
         if result is qs.ApplyResult.APPLIED:
-            return None, False, False
+            return None, False, False, written[0]
         if result is qs.ApplyResult.ALREADY:
             logger.info(
                 "answer %s already on record under %s; nothing written, not re-finalized",
                 message_id, qid,
             )
-            return None, False, True
+            return None, False, True, written[0]
         if result is qs.ApplyResult.LATE:
             logger.info(
                 "answer %s recorded under %s as a late answer; the entry was no longer open",
                 message_id, qid,
             )
-            return None, True, False
+            return None, True, False, written[0]
         if result is qs.ApplyResult.CONFLICT:
             # Two entries claim this id in the target file.  The store refuses
             # to guess and so does this: retryable, kept in ``pending``, visible
             # in ``pending_answers``.  Never silently applied to a guess.
-            return f"conflict: more than one entry for {qid} in {entry.rel_path or '(queue set)'}", False, False
-        return f"not_found: no entry for {qid} in {entry.rel_path or '(queue set)'}", False, False
+            return f"conflict: more than one entry for {qid} in {entry.rel_path or '(queue set)'}", False, False, answer_text
+        return f"not_found: no entry for {qid} in {entry.rel_path or '(queue set)'}", False, False, answer_text
 
     @staticmethod
     def _answered_by(entry: IndexEntry) -> str:
@@ -1703,6 +1749,7 @@ class Listener:
         answered_at: str,
         answer_seq: int | None = None,
         outcome: str | None = None,
+        option_idx: int | None = None,
         advance_watermarks: bool = True,
     ) -> None:
         """Record the terminal outcome **and** advance the watermarks, atomically.
@@ -1733,6 +1780,7 @@ class Listener:
                 existing.last_attempt_at = now_iso
                 existing.answer = answer
                 existing.answered_at = answered_at or existing.answered_at
+                existing.option_idx = option_idx
                 existing.token_fp = fingerprint
             else:
                 idx.pending.append(
@@ -1745,6 +1793,7 @@ class Listener:
                         answered_at=answered_at,
                         last_attempt_at=now_iso,
                         token_fp=fingerprint,
+                        option_idx=option_idx,
                     )
                 )
             self._mark_entry(
@@ -1813,15 +1862,16 @@ class Listener:
                 )
                 continue
 
-            error, late, already = self._apply(
+            error, late, already, written = self._apply(
                 entry,
                 pending.message_id,
                 pending.answer,
                 pending.answered_at or self._now_iso(),
+                pending.option_idx,
             )
             if error is None:
                 if not already:
-                    self._finalize(feed, pending.message_id, pending.answer, entry, late=late)
+                    self._finalize(feed, pending.message_id, written, entry, late=late)
                     self._record_applied(entry, pending.message_id)
                     applied += 1
                 self._drop_pending(

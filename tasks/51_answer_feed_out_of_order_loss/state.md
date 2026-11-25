@@ -11,7 +11,7 @@ superseded single-file spec, kept for the record. Where it disagrees with brd/ar
 | 51-02 | [Relay: no escalation into the same chat](./51-02-relay-no-self-escalation_sonnet.md) | done | — | `relay-server/` only. No schema change. |
 | 51-03 | [Listener: answer cursor, outcomes, `ALREADY`](./51-03-listener-answer-cursor_opus.md) | done | 51-01 | Index-schema and invariant-2 work. |
 | 51-04 | [Listener: reconcile pass and `--apply-relay`](./51-04-listener-reconcile-and-apply-relay_opus.md) | done | 51-03 | |
-| 51-05 | [The full option text](./51-05-full-option-text_sonnet.md) | todo | 51-03 | Store + listener. |
+| 51-05 | [The full option text](./51-05-full-option-text_sonnet.md) | done | 51-03 | Store + listener. |
 | 51-06 | [`on_applied` hook](./51-06-on-applied-hook_sonnet.md) | todo | 51-03, **P0-5** | Optional; the operator chose P0-5 (b) on 2026-11-25, so it runs. |
 | 51-07 | [Docs and installation](./51-07-docs-and-install_sonnet.md) | todo | 51-01…51-05 (and 51-06 if run) | |
 | 51-08 | [Deploy and live verification](./51-08-deploy-and-live-verification_human.md) | todo | 51-07 | **human** |
@@ -115,4 +115,11 @@ Epic 23's twelve (`tasks/23_async_questions/state.md`) and epic 46's eight bind 
   --apply-relay ID [--force]` and the reconcile line in `--status` are in. Hooks suite 3200 OK (skipped=2),
   relay suite 370. Review: no issues; 5 of 6 mutations caught, and the sixth is an equivalent mutant.
   **For 51-07:** `--force` on an entry recorded `missing`, `cancelled` or `expired` can apply an answer while the
-  recorded outcome stays as it was (invariant 4). Document that alongside the recovery.
+  recorded outcome stays as it was (invariant 4). Document that alongside the recovery. Committed `113db70`
+  (message amended from `407aac4` to fix the trailer; same tree).
+- **2026-11-25 — 51-05 done.** The store helper `resolve_answer_text` turns a button label into the full option
+  text. It uses the entry's last `**Options:**` list, and only when the label number equals `option_idx+1` and
+  the option starts with the label text. Otherwise the label is written. The listener's `_write` holds the store
+  lock across resolve and apply. `PendingApply.option_idx` is optional. Text replies are byte-identical.
+  Review fixes: tests for the prefix guard, the last-header rule and hostile-text resolution, plus the
+  single-lock change. Hooks suite 3219 OK (skipped=2).

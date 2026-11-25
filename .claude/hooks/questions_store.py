@@ -758,6 +758,53 @@ def _sanitise_heading_field(value: str) -> str:
     return _sanitise_inline(value).replace("[", "(").replace("]", ")")
 
 
+_OPTIONS_HEADER = "**Options:**"
+_OPTION_ITEM_RE = re.compile(r"^(\d+)\. (.*)$")
+
+
+def _resolve_button_answer(
+    lines: Sequence[str], entry: "Entry", answer_text: str, option_idx: int | None
+) -> str:
+    """The text to record for a button answer: the full option, when provably it.
+
+    The relay reports the button label, ``"<n>. " + option[:64]`` (Telegram's
+    cap), so a long option arrives truncated.  The entry's rendered
+    ``**Options:**`` list still holds it whole.  It is used only when item
+    ``option_idx + 1`` exists **and** starts with the label's text (after the
+    ``"<n>. "`` prefix is stripped and the label is inline-sanitised the way
+    the option was when rendered): the list holds only non-empty sanitised
+    options, so an index can shift, and a mismatch must record what the human
+    saw, never a different option.  Every other case returns *answer_text*
+    unchanged.  The result goes through the same answer-block escaping as any
+    answer (invariant 11).
+    """
+    if isinstance(option_idx, bool) or not isinstance(option_idx, int) or option_idx < 0:
+        return answer_text
+    wanted = option_idx + 1
+    prefix = _OPTION_ITEM_RE.match(answer_text)
+    if prefix is None or int(prefix.group(1)) != wanted:
+        return answer_text
+    label = _sanitise_inline(prefix.group(2))
+    if not label:
+        return answer_text
+
+    body = [line.rstrip("\r") for line in lines[entry.start:entry.end]]
+    headers = [i for i, line in enumerate(body) if line.rstrip() == _OPTIONS_HEADER]
+    if not headers:
+        return answer_text
+    # The list is rendered after the body, so the last header is the real one.
+    for line in body[headers[-1] + 1:]:
+        item = _OPTION_ITEM_RE.match(line)
+        if item is None:
+            break
+        if int(item.group(1)) == wanted:
+            option = item.group(2).strip()
+            if option.startswith(label):
+                return f"{wanted}. {option}"
+            return answer_text
+    return answer_text
+
+
 def escape_answer_text(text: str, fmt: QuestionsFormat | None = None) -> list[str]:
     """Render human answer text as lines that cannot forge structure.
 
@@ -1661,6 +1708,7 @@ class QuestionsStore:
         rel_path: str | None = None,
         role: str | None = None,
         answered_at: str | None = None,
+        option_idx: int | None = None,
     ) -> ApplyResult:
         """Write a human's answer into the entry (architecture §3.5).
 
@@ -1680,6 +1728,10 @@ class QuestionsStore:
         the answer is still written under the entry with a one-line note, and
         the result is :attr:`ApplyResult.LATE`.  Nothing a human said is ever
         dropped, and no status a human set is ever overwritten.
+
+        A button answer (*option_idx* given) is recorded as the full option
+        text when :func:`_resolve_button_answer` can prove which option it is
+        (epic 51 D8); :meth:`resolve_answer_text` returns what that would be.
         """
         stamp = answered_at or _utc_now()
 
@@ -1710,7 +1762,7 @@ class QuestionsStore:
             block = render_answer_block(
                 self.fmt,
                 qid=qid,
-                answer_text=answer_text,
+                answer_text=_resolve_button_answer(lines, entry, answer_text, option_idx),
                 answered_by=answered_by,
                 message_id=int(message_id),
                 answered_at=stamp,
@@ -1726,6 +1778,31 @@ class QuestionsStore:
             lines = _insert_before_boundary(lines, entry, block)
             self._write(located.path, "\n".join(lines))
             return ApplyResult.LATE if late else ApplyResult.APPLIED
+
+    def resolve_answer_text(
+        self,
+        qid: str,
+        answer_text: str,
+        option_idx: int | None,
+        *,
+        rel_path: str | None = None,
+        role: str | None = None,
+    ) -> str:
+        """The text :meth:`apply_answer` would record for this answer.
+
+        Read-only.  For the caller that must show the human the same text the
+        file holds (the listener's Telegram finalize) without parsing a queue
+        file itself (epic 23 invariant 5).  Anything that cannot be located
+        returns *answer_text* unchanged.
+        """
+        if option_idx is None:
+            return answer_text
+        with self.lock():
+            located = self._locate(qid, rel_path=rel_path, role=role)
+            if located.result is not ApplyResult.APPLIED:
+                return answer_text
+            assert located.entry is not None and located.lines is not None
+            return _resolve_button_answer(located.lines, located.entry, answer_text, option_idx)
 
     # ── withdrawal (epic 46 architecture §3.2) ──
 

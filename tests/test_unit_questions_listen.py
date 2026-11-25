@@ -2917,5 +2917,116 @@ class TestReconcileStatus(ReconcileTestCase):
         self.assertIn("reconcile:      off", rendered)
 
 
+class TestFullOptionTextListener(ListenerTestCase):
+    """Epic 51 D8: the recorded answer and the finalize text are the full option."""
+
+    OPTION = ("(a) Fresh-load determinism is the criterion; amend 101-001's provision "
+              "so the cache is rebuilt on every load, never trusted.")[:120]
+    LABEL = "2. " + OPTION[:64]
+
+    def _queue_with_options(self):
+        path = self.ws / REL_PATH
+        path.write_text(
+            path.read_text(encoding="utf-8")
+            + "\n## Q-777 — Pick  [open]\n\nBody.\n\n**Options:**\n1. short\n2. "
+            + self.OPTION + "\n",
+            encoding="utf-8",
+        )
+
+    def _row(self, message_id, option_idx=1, text=None):
+        row = _answer_row(message_id, text or self.LABEL)
+        row["option_idx"] = option_idx
+        return row
+
+    def _finalize_body(self, message_id):
+        return next(t for m, t in self.client_for().edits if m == message_id)
+
+    def test_a_fresh_apply_records_and_finalizes_the_full_option(self):
+        self._queue_with_options()
+        self.assertEqual(len(self.OPTION), 120)
+        self.add_index_entry(4187, qid="Q-777")
+        self.client_for().rows.append(self._row(4187))
+        self.make_listener().run_cycle()
+
+        self.assertIn("    2. " + self.OPTION, self.queue_text())
+        body = self._finalize_body(4187)
+        self.assertIn(qll.html.escape("2. " + self.OPTION, quote=False), body)
+        self.assertLessEqual(len(body), qll._FINALIZE_TEXT_BUDGET + 200)
+
+    def test_a_mismatch_writes_and_finalizes_the_label(self):
+        self._queue_with_options()
+        self.add_index_entry(4187, qid="Q-777")
+        self.client_for().rows.append(self._row(4187, option_idx=0, text=self.LABEL))
+        self.make_listener().run_cycle()
+        self.assertIn("    " + self.LABEL, self.queue_text())
+        self.assertNotIn("    2. " + self.OPTION, self.queue_text())
+        self.assertNotIn(self.OPTION, self._finalize_body(4187))
+
+    def test_a_late_apply_records_the_full_option(self):
+        self._queue_with_options()
+        path = self.ws / REL_PATH
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("Pick  [open]", "Pick  [WITHDRAWN]"),
+            encoding="utf-8",
+        )
+        self.add_index_entry(4187, qid="Q-777")
+        self.client_for().rows.append(self._row(4187))
+        self.make_listener().run_cycle()
+        self.assertEqual(self.index().messages["4187"].outcome, "late")
+        self.assertIn("    2. " + self.OPTION, self.queue_text())
+        self.assertIn(qll.html.escape(self.OPTION, quote=False), self._finalize_body(4187))
+
+    def test_a_text_reply_is_unchanged(self):
+        self._queue_with_options()
+        self.add_index_entry(4187, qid="Q-777")
+        row = _answer_row(4187, "2. " + self.OPTION[:20])
+        row.pop("option_idx")
+        self.client_for().rows.append(row)
+        self.make_listener().run_cycle()
+        self.assertIn("    2. " + self.OPTION[:20] + "\n", self.queue_text() + "\n")
+        self.assertNotIn("    2. " + self.OPTION, self.queue_text())
+        self.assertNotIn("option_idx", self.index_path.read_text(encoding="utf-8"))
+
+    def test_a_pending_retry_of_a_button_answer_resolves_the_full_text(self):
+        self.add_index_entry(4187, qid="Q-777")
+        self.client_for().rows.append(self._row(4187))
+        listener = self.make_listener()
+        listener.run_cycle()
+        pending = self.index().pending[0]
+        self.assertEqual(pending.option_idx, 1)
+        self.assertEqual(pending.answer, self.LABEL)
+
+        self._queue_with_options()
+        self.now += 3600
+        self.assertEqual(listener.retry_pending(), 1)
+        self.assertIn("    2. " + self.OPTION, self.queue_text())
+        self.assertIn(qll.html.escape(self.OPTION, quote=False), self._finalize_body(4187))
+        self.assertEqual(self.index().pending, [])
+
+    def test_a_pending_file_without_option_idx_still_loads(self):
+        raw = {"message_id": 5, "answer": "x", "attempts": 1}
+        p = qll.PendingApply.from_dict(raw)
+        self.assertIsNone(p.option_idx)
+        self.assertNotIn("option_idx", p.to_dict())
+        self.assertEqual(qll.PendingApply.from_dict(dict(p.to_dict(), option_idx=3)).option_idx, 3)
+
+    def test_the_reconcile_row_carries_option_idx(self):
+        row = self.make_listener().answer_row(
+            4187, _answered(self.LABEL) | {"answer": {"label": self.LABEL, "option_idx": 1}}
+        )
+        self.assertEqual(row["option_idx"], 1)
+
+    def test_apply_relay_resolves_the_full_option(self):
+        self._queue_with_options()
+        self.add_index_entry(4187, qid="Q-777")
+        response = _answered(self.LABEL)
+        response["answer"]["option_idx"] = 1
+        self.client_for().states[4187] = response
+        result = self.make_listener().apply_relay(4187)
+        self.assertEqual(result["result"], "applied")
+        self.assertIn("    2. " + self.OPTION, self.queue_text())
+        self.assertIn(qll.html.escape(self.OPTION, quote=False), self._finalize_body(4187))
+
+
 if __name__ == "__main__":
     unittest.main()
