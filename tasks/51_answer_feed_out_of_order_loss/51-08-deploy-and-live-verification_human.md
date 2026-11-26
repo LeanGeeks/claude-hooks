@@ -6,6 +6,9 @@ What a fake cannot show. Record everything in a sibling `51-08-signoff-evidence.
 
 ## Before deploying
 
+- **Do task 52 first** ([`../52_h02_checkout_out_of_step.md`](../52_h02_checkout_out_of_step.md)). h02's
+  installed checkout carries an unpushed, live fix (`08fc5de`, Q-626) that conflicts with this epic in two
+  files, and it lacks 50-02. Step 2's "update each checkout" must not reset it.
 - **The deploy ships the whole `relay-server/` tree**, so check what else in it is undeployed. Epic 46's state.md
   still says 46-01 is "done (not deployed)", and 49 touched the relay since. Write down what is going live.
 - **Back up the database first:** `docker exec relay-server-relay-1 sqlite3 /var/lib/relay/relay.db ".backup
