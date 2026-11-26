@@ -623,32 +623,6 @@ def mutate_index(
     return idx
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """tmp + ``os.replace`` for a text file (the sidecar), fsynced."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    try:
-        dir_fd = os.open(str(path.parent), os.O_DIRECTORY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except OSError:
-        pass
-
-
 # ── Config ────────────────────────────────────────────────────────────────────
 
 
@@ -1650,9 +1624,10 @@ class Listener:
         path = store.answered_dir / f"{qid}.md"
         try:
             with store.lock():
-                existing = ""
-                if path.is_file():
-                    existing = path.read_text(encoding="utf-8", errors="replace")
+                # Read and written through the store: under its lock, and never
+                # over an edit made to the file in between (task 50).
+                existing = store.read_text(path) or ""
+                if existing:
                     for line in existing.split("\n"):
                         m = qs.ANSWER_MARKER_RE.match(line)
                         if m is not None and m.group(1) == str(pending.message_id):
@@ -1666,8 +1641,7 @@ class Listener:
                 parts.append(note)
                 parts.append("")
                 parts.extend(block)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                _atomic_write_text(path, "\n".join(parts) + "\n")
+                store.write_text(path, "\n".join(parts) + "\n")
         except qs.QuestionsStoreError as exc:
             return False, str(exc)
         except OSError as exc:

@@ -227,7 +227,9 @@ Then the `**Dispatched:**` line is written and published the same way, so an
   primary checkout's copy.  Earlier edits to *that same queue file* that you had
   not pushed — a hand-filed entry, a hand-written answer — therefore travel
   with it.  The result says so: `carried_local_changes: true`.  No other path is
-  ever published.
+  ever published.  An edit that lands *while* the push is in flight is not in
+  the pushed copy; it is kept in the file and owed — `concurrent_edits:
+  [<file>]` (see "A hand edit while a tool is writing").
 - **Queue files only, and the engine checks.**  A path is committed or pushed
   only if it is a regular file in this workspace's queue set: a file the config
   names (`[questions.queue]` / `file`), the claims ledger, or a file matching
@@ -436,6 +438,38 @@ file's earlier uncommitted edits with it, and paying a debt publishes every
 queue file that differs from the upstream.  If you edit a queue file by hand,
 finish the edit and run `claude-questions --sync`; do not leave it half done in
 a workspace whose tools are syncing.
+
+**A hand edit while a tool is writing.**  An editor takes no lock, so a hand
+edit can land while a tool write is in flight — for the listener with sync on,
+that is the whole of a push, a few seconds.  The tool never writes over it
+(task 50; before that it did, silently — hyppie-flow Q-626).  When the write
+reaches the file it compares the file with what it read, and:
+
+- **The two changes are in different entries** (you fold Q-624 while the answer
+  to Q-625 arrives): your edit is merged with the tool's, entry by entry, and
+  your text is kept byte for byte.  With sync on, the pushed commit was built
+  before your edit, so the repository now owes it: the result says
+  `concurrent-edit-kept` and `OWED`, and the listener's retry or your
+  `claude-questions --sync` publishes it.
+- **They touch the same entry** (or one removes it, or the file): your text is
+  left in the file and the tool's change is not written over it.  An answer
+  the listener was applying stays pending and is applied on top of your edit at
+  its next attempt.  An answer that was already pushed is upstream only, and the
+  repository owes a reconcile: the reason names the entry, and `--sync` refuses
+  with "cannot be merged automatically" until the two are made one (see "When
+  the files cannot be merged" above).
+
+Either way, whatever an editor has saved by the time the tool writes is kept,
+and nothing says "in sync" while it is not.  On Linux the tool installs its
+text with a compare-and-swap built on an atomic exchange: an edit landing in
+the last microseconds is seen too, and an editor caught in the middle of a
+save keeps its own file (the tool's write is refused and retried).  Elsewhere
+that last instant is a plain rename.
+
+What this does not cover is the other direction: an editor that saves a
+buffer it loaded *before* the tool wrote, and so writes the tool's change
+away.  Claude Code's Edit refuses to save over a file that changed since it
+was read; a human's editor may only warn.  Reload the file before saving.
 
 ### Claiming an id without asking
 

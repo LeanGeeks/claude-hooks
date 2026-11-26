@@ -33,9 +33,18 @@ exactly:
 
 Write discipline (architecture.md §3.3): every mutation takes the store lock
 (``flock``), reads, modifies in memory, writes a temp file in the same
-directory and ``os.replace``s it into place, then releases.  Never a partial
-write, never truncate-then-write.  In a git workspace the lock file lives in
-the repository's common git dir, not in the working tree (epic 46 D14).
+directory and swaps it into place, then releases.  Never a partial write,
+never truncate-then-write.  In a git workspace the lock file lives in the
+repository's common git dir, not in the working tree (epic 46 D14).
+
+The lock orders the tools, not a session's editor or a human, who take none
+(task 50, hyppie-flow Q-626).  So a write never puts its text over a change
+it did not read: it compares the disk with what it read, merges another
+writer's change in entry by entry (or refuses with
+:class:`ConcurrentEditError`, leaving the other writer's text), and installs
+the result with a compare-and-swap built on an atomic exchange, so that an
+edit in the last instant is not written over either.  See
+:meth:`QuestionsStore._put`.
 
 Epic 46 adds withdrawal, the claims ledger, the "an answer flips only an open
 entry" rule and a *capture* overlay — a way to run any mutation without
@@ -60,10 +69,13 @@ parse_entries          — the contract's entry parser, exposed for diagnostics
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import fnmatch
+import logging
 import os
 import re
+import sys
 import tempfile
 import threading
 
@@ -80,6 +92,8 @@ from pathlib import Path
 from typing import Iterator, NamedTuple, Sequence
 
 import roles_config
+
+logger = logging.getLogger("questions_store")
 
 # ── Defaults (brd §5 — the reference workspace's §5.2 shapes) ─────────────────
 
@@ -137,6 +151,30 @@ class QuestionsStoreError(Exception):
     layer (task 23-03 §6).  ``not_found`` and ``conflict`` are **not** errors —
     they are ordinary return values of :class:`ApplyResult`.
     """
+
+
+class ConcurrentEditError(QuestionsStoreError):
+    """A queue file changed under a write, and the two changes cannot be merged.
+
+    Someone who does not take the store lock — a session's editor, a human —
+    changed *path* after this write read it, and the change touches the same
+    entry this write changes (or removes or creates the file).  The write is
+    refused: *path* holds the other writer's text, and this write's change was
+    not written to it (task 50).  When two other writers replace the file
+    within the same few microseconds, the second one's file is kept beside the
+    queue as a dotfile, and *rescued* names it.
+    """
+
+    def __init__(self, path: Path, detail: str, rescued: Path | None = None) -> None:
+        self.path = Path(path)
+        self.detail = detail
+        self.rescued = rescued
+        super().__init__(detail)
+
+    def __str__(self) -> str:
+        if self.rescued is not None and self.rescued.name not in self.detail:
+            return f"{self.detail} Another writer's text is saved as {self.rescued.name}."
+        return self.detail
 
 
 class ApplyResult(str, Enum):
@@ -846,6 +884,310 @@ def render_answer_block(
     return out
 
 
+# ── Entry-level three-way merge (architecture §4.3) ───────────────────────────
+#
+# Written for ``questions_git`` (epic 46): the upstream's copy of a queue file
+# against the local one.  Here since task 50, because the store's own write
+# needs it too: an edit made without the lock while a write is in flight is
+# merged in the same way (:meth:`QuestionsStore._put`).  Pure text; no git.
+
+
+def _strip_blank_tail(lines: Sequence[str]) -> list[str]:
+    out = list(lines)
+    while out and out[-1].strip() == "":
+        out.pop()
+    return out
+
+
+class _Split:
+    """A queue file as a preamble plus one block per entry.
+
+    A block runs from an entry's heading to the next *entry* heading, so
+    anything between two entries travels with the first of them and the blocks
+    partition the file exactly.
+    """
+
+    def __init__(self, text: str, fmt: QuestionsFormat) -> None:
+        self.lines = text.split("\n")
+        entries = parse_entries(self.lines, fmt)
+        self.keys = [e.key for e in entries]
+        self.entries = {e.key: e for e in entries}
+        self.duplicate = len(self.keys) != len(set(self.keys))
+        starts = [e.start for e in entries] + [len(self.lines)]
+        self.preamble = self.lines[: starts[0]]
+        self.spans = {e.key: (starts[i], starts[i + 1]) for i, e in enumerate(entries)}
+
+    def block(self, key: tuple[int, str]) -> list[str] | None:
+        span = self.spans.get(key)
+        return None if span is None else self.lines[span[0]: span[1]]
+
+    def body(self, key: tuple[int, str]) -> list[str] | None:
+        """The block without its trailing blank lines — what is compared.
+
+        The same entry has different trailing blank lines at the end of a file
+        and in the middle of one; that is spacing, not content.
+        """
+        block = self.block(key)
+        return None if block is None else _strip_blank_tail(block)
+
+
+def _heading_without_status(entry: Entry) -> str:
+    token = entry.status_token
+    heading = entry.heading.rstrip("\r")
+    if token is not None:
+        heading = heading[: token.start] + heading[token.end:]
+    return " ".join(heading.split())
+
+
+def _is_subsequence(short: Sequence[str], long: Sequence[str]) -> bool:
+    remaining = iter(long)
+    return all(any(line == other for other in remaining) for line in short)
+
+
+def _later_state(
+    mine: list[str], mine_entry: Entry,
+    other: list[str], other_entry: Entry,
+    fmt: QuestionsFormat,
+    base: list[str] | None = None,
+) -> str | None:
+    """Which of two versions of one entry is the other *plus what came after*.
+
+    An entry only ever grows: asked → dispatched → answered, or → withdrawn
+    (→ a late answer).  Each step keeps every line of the one before, flips
+    the status word and adds lines.  So when two versions of the same question
+    differ and one contains the other line for line, in order, the containing
+    one is simply later, and taking it loses nothing.  That is the case a
+    three-way base cannot settle when the base predates the entry — a twin
+    carries another machine's question as it was when the twin was made, and
+    the upstream has since recorded the answer.
+
+    When the entry is in *base* too, the earlier version must itself contain
+    every line of the base: otherwise it is not an earlier state at all but an
+    edit — somebody deleted a line — and taking the "later" one would quietly
+    put the line back (review round 5).
+
+    ``"ours"`` | ``"theirs"`` | ``None`` (not one history: two different
+    answers, two different questions under one id, a hand edit on each side).
+    """
+    if _heading_without_status(mine_entry) != _heading_without_status(other_entry):
+        return None                           # two questions, one id
+    mine_body = [line.rstrip("\r") for line in mine[1:]]
+    other_body = [line.rstrip("\r") for line in other[1:]]
+    in_other = _is_subsequence(mine_body, other_body)
+    in_mine = _is_subsequence(other_body, mine_body)
+    open_word = fmt.open_status.lower()
+    mine_open, other_open = mine_entry.status == open_word, other_entry.status == open_word
+    if not mine_open and not other_open and mine_entry.status != other_entry.status:
+        return None                           # two different closures: a human decides
+    if base is not None:
+        base_body = [line.rstrip("\r") for line in base[1:]]
+        earlier = mine_body if in_other else other_body
+        if (in_other or in_mine) and not _is_subsequence(base_body, earlier):
+            return None                       # the "earlier" one dropped a line: an edit
+    if in_other and in_mine:                  # same body; only the status differs
+        if mine_open != other_open:
+            return "theirs" if mine_open else "ours"
+        return None
+    if in_other:
+        # Theirs has everything of ours and more — unless it is the *open* one
+        # and ours is not: then ours was closed while theirs was added to.
+        return None if (other_open and not mine_open) else "theirs"
+    if in_mine:
+        return None if (mine_open and not other_open) else "ours"
+    return None
+
+
+def merge_queue_text(ours: str, base: str | None, theirs: str, fmt: QuestionsFormat) -> str | None:
+    """Merge the upstream's copy of a queue file into the local one, by entry.
+
+    The unit is the entry, never the line.  For each entry (and for the
+    preamble): the two sides agree → take it; only one side changed it since
+    *base* → take that side's; both changed it → take the one that is the
+    other's later state (:func:`_later_state`), and if neither is,
+    **refuse**.  New entries from the upstream are appended.  ``None`` means
+    "cannot be merged automatically": the caller reports it and a human
+    reconciles.
+
+    This replaced ``git merge-file --union``, which kept both sides' lines of a
+    conflicting hunk and merged their common tail — so two answers applied to
+    one entry on two machines came out as one fence left open with the other's
+    marker inside it, in a file that still parsed and so passed validation.
+    A line merge cannot be trusted with a block-structured file.
+
+    Whatever is taken from *ours* is kept byte for byte, spacing included.
+    """
+    o = _Split(ours, fmt)
+    t = _Split(theirs, fmt)
+    b = _Split(base if base is not None else "", fmt)
+    if o.duplicate or t.duplicate:
+        return None                           # an id already heads two entries
+
+    def pick(mine: list[str] | None, base_: list[str] | None, other: list[str] | None) -> str:
+        """``"ours"`` | ``"theirs"`` | ``"conflict"`` for one unit."""
+        if mine == other:
+            return "ours"
+        if base is not None and mine == base_:
+            return "theirs"
+        if base is not None and other == base_:
+            return "ours"
+        return "conflict"
+
+    # ── preamble ──
+    verdict = pick(_strip_blank_tail(o.preamble), _strip_blank_tail(b.preamble),
+                   _strip_blank_tail(t.preamble))
+    if verdict == "conflict":
+        return None
+    if verdict == "theirs":
+        tail = o.preamble[len(_strip_blank_tail(o.preamble)):]
+        preamble = _strip_blank_tail(t.preamble) + (tail or ([""] if o.keys else []))
+    else:
+        preamble = list(o.preamble)
+
+    # ── entries the local file has ──
+    out: list[str] = preamble
+    for key in o.keys:
+        mine, other = o.body(key), t.body(key)
+        block = o.block(key)
+        assert mine is not None and block is not None
+        if other is None:
+            if b.body(key) is not None:
+                return None                   # deleted upstream; not ours to decide
+            out.extend(block)                 # new here, unknown upstream
+            continue
+        verdict = pick(mine, b.body(key), other)
+        if verdict == "conflict":
+            later = _later_state(mine, o.entries[key], other, t.entries[key], fmt, b.body(key))
+            if later is None:
+                return None
+            verdict = later
+        if verdict == "theirs":
+            out.extend(other + block[len(mine):])     # their content, our spacing
+        else:
+            out.extend(block)
+
+    # ── entries only the upstream has ──
+    for key in t.keys:
+        if key in o.spans:
+            continue
+        if b.body(key) is not None:
+            return None                       # deleted here; refuse to resurrect or drop
+        other = t.body(key)
+        assert other is not None
+        out = _strip_blank_tail(out)
+        if out:
+            # A blank line in the file's own line ending — and an ending for a
+            # last line that had none (a file without a final newline).
+            crlf = "\r\n" in ours
+            if crlf and not out[-1].endswith("\r"):
+                out[-1] += "\r"
+            out.append("\r" if crlf else "")
+        out.extend(other)
+        out.append("")
+
+    merged = "\n".join(out)
+    check = _Split(merged, fmt)
+    if check.duplicate or set(check.keys) != set(o.keys) | set(t.keys):
+        return None
+    return merged
+
+
+def explain_merge_refusal(ours: str, base: str | None, theirs: str, fmt: QuestionsFormat) -> str:
+    """Why :func:`merge_queue_text` refused, naming the entries — for a human."""
+
+    def ids(text: str) -> dict[tuple[int, str], str]:
+        return {e.key: e.qid for e in parse_entries(text.split("\n"), fmt)}
+
+    o, t = _Split(ours, fmt), _Split(theirs, fmt)
+    b = _Split(base if base is not None else "", fmt)
+    names = {**ids(theirs), **ids(ours)}
+
+    def listed(keys: list[tuple[int, str]]) -> str:
+        return ", ".join(names.get(k, str(k[0])) for k in sorted(keys))
+
+    reasons: list[str] = []
+    if o.duplicate or t.duplicate:
+        side = "the local file" if o.duplicate else "the upstream file"
+        reasons.append(f"an id heads two entries in {side}")
+    taken, edited = [], []
+    for key in o.keys:
+        mine, other = o.body(key), t.body(key)
+        if other is None or mine == other:
+            continue
+        old = b.body(key)
+        if _later_state(mine, o.entries[key], other, t.entries[key], fmt, old) is not None:
+            continue                          # one is the other's later state: mergeable
+        if base is None:
+            edited.append(key)                # no common version to tell which
+        elif old is None:
+            taken.append(key)                 # two different questions, one id
+        elif mine != old and other != old:
+            edited.append(key)
+    if taken:
+        reasons.append(
+            f"{listed(taken)} was given to two different questions (one here, one upstream)"
+        )
+    if edited:
+        reasons.append(f"{listed(edited)} differs here and upstream and neither is the older version")
+    gone_upstream = [k for k in o.keys if k not in t.spans and b.body(k) is not None]
+    gone_here = [k for k in t.keys if k not in o.spans and b.body(k) is not None]
+    if gone_upstream:
+        reasons.append(f"{listed(gone_upstream)} was removed upstream")
+    if gone_here:
+        reasons.append(f"{listed(gone_here)} was removed here")
+    if not reasons:
+        reasons.append("the text before the first entry was changed on both sides")
+    return "; ".join(reasons)
+
+
+def merge_ledger_text(
+    ours: str,
+    base: str | None,
+    theirs: str,
+    claim_re: "re.Pattern[str]",
+) -> str | None:
+    """Merge two copies of the claims ledger: the union of their claim lines.
+
+    A line both sides have is kept once.  **The same id claimed differently on
+    the two sides is a collision** — exactly what a claim exists to prevent —
+    and is refused.  A line one side pruned is dropped.
+    """
+
+    def key_of(line: str) -> tuple[int, str] | None:
+        m = claim_re.match(line)
+        if m is None:
+            return None
+        return int(m.group("num")), (m.group("var") or "").lower()
+
+    def claims(text: str | None) -> dict[tuple[int, str], str]:
+        found: dict[tuple[int, str], str] = {}
+        for line in (text or "").split("\n"):
+            key = key_of(line)
+            if key is not None:
+                found[key] = line.rstrip("\r")
+        return found
+
+    mine, other, old = claims(ours), claims(theirs), claims(base)
+    drop: set[tuple[int, str]] = set()
+    add: list[str] = []
+    for key, line in other.items():
+        if key not in mine:
+            if key in old:
+                continue                      # we pruned it; stay pruned
+            add.append(line)
+        elif mine[key] != line and key not in old:
+            return None                       # one id, two different claims
+    for key in mine:
+        if key not in other and key in old:
+            drop.add(key)                     # pruned upstream
+    lines = [line for line in ours.split("\n") if key_of(line) not in drop]
+    if add:
+        lines = _strip_blank_tail(lines)
+        suffix = "\r" if lines and lines[-1].endswith("\r") else ""
+        lines.extend(line + suffix for line in add)
+        lines.append("")
+    return "\n".join(lines)
+
+
 # ── Anchor resolution (architecture §3.1) ─────────────────────────────────────
 
 
@@ -1076,6 +1418,14 @@ class Capture:
         self.writes: dict[Path, str] = {}
         #: Paths the mutation itself wrote, as opposed to ones only seeded.
         self.touched: set[Path] = set()
+        #: What each file held on disk when the store last read it inside this
+        #: capture (``None``: it did not exist) — the text its overlay entry was
+        #: computed from.  :meth:`QuestionsStore.materialize` compares the disk
+        #: with it before writing (task 50).
+        self.bases: dict[Path, str | None] = {}
+        #: Files :meth:`QuestionsStore.materialize` found changed by another
+        #: writer since that read, and merged rather than overwrote.
+        self.merged: list[Path] = []
 
     def seed(self, path: Path, text: str) -> None:
         """Pretend *path* holds *text* (e.g. the upstream's copy of the file)."""
@@ -1086,36 +1436,236 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _atomic_write(path: Path, text: str) -> None:
-    """tmp + ``os.replace`` in the same directory (architecture §3.3).
+# ── The one disk write (architecture §3.3; task 50) ───────────────────────────
+#
+# The store lock orders the tools' writes.  It does not order a session's
+# editor or a human, who take no lock: such an edit can land between the
+# moment a write reads a file and the moment it puts the new text in place —
+# for ``questions_git`` that is the whole of a push, seconds.  Replacing the
+# file then silently discards the edit (hyppie-flow Q-626).  So every write
+# here (1) compares the disk with the text it read, merging in whatever
+# changed since, and (2) installs the result only if the file still holds what
+# it looked at — a compare-and-swap built on an atomic *exchange*.  When the
+# swap finds another writer's file, it trades back: that very file, not a
+# copy, is what stays in place, so an editor still writing into it writes into
+# the queue file.  Then the write looks again.
 
-    A reader — a human's editor, a concurrent ``apply_answer``, ``git`` — sees
-    either the old file or the new one, never a partial one, and a writer that
-    dies before the replace leaves the original untouched.
+
+#: A write whose text was not computed from a read of the file under the lock:
+#: there is nothing to compare the disk with, so nothing is merged before the
+#: first look (the swap still never replaces anything but what that look saw).
+_UNREAD: object = object()
+
+#: Looks a write takes — "read, merge, swap; the file changed in between, so
+#: look again" — before it gives up and leaves the file to the other writer.
+#: One is the normal case; a second needs an edit to land in the microseconds
+#: between a look and its swap.
+_PUT_ROUNDS = 8
+
+_AT_FDCWD = -100
+_RENAME_EXCHANGE = 2
+_renameat2_fn: list[object] = []
+
+
+def _renameat2() -> object | None:
+    """libc's ``renameat2``, or ``None`` where there is none (not Linux)."""
+    if not _renameat2_fn:
+        fn: object | None = None
+        if sys.platform.startswith("linux"):
+            try:
+                import ctypes
+
+                libc = ctypes.CDLL(None, use_errno=True)
+                fn = libc.renameat2
+                fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+                fn.restype = ctypes.c_int
+            except (OSError, AttributeError):
+                fn = None
+        _renameat2_fn.append(fn)
+    return _renameat2_fn[0]
+
+
+def _exchange(a: str, b: Path) -> bool:
+    """Swap the files named *a* and *b* in one atomic step.
+
+    False when this kernel or filesystem cannot; ``FileNotFoundError`` when
+    *b* does not exist.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    fn = _renameat2()
+    if fn is None:
+        return False
+    import ctypes
+
+    rc = fn(_AT_FDCWD, os.fsencode(a), _AT_FDCWD, os.fsencode(str(b)), _RENAME_EXCHANGE)  # type: ignore[operator]
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EPERM):
+        return False
+    raise OSError(err, os.strerror(err), str(b))
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Durability of a rename or link in *directory*.  Best-effort."""
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    # Durability of the rename itself.
-    try:
-        dir_fd = os.open(str(path.parent), os.O_DIRECTORY)
+        dir_fd = os.open(str(directory), os.O_DIRECTORY)
         try:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
     except OSError:
         pass
+
+
+def _read_bytes(path: Path) -> bytes | None:
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def _decode(data: bytes | None) -> str | None:
+    return None if data is None else data.decode("utf-8")
+
+
+def _install(path: Path, data: bytes, expected: bytes | None) -> bool:
+    """Put *data* at *path* if, and only if, *path* holds *expected*.
+
+    *expected* ``None`` means "no file".  ``True``: done.  ``False``: *path*
+    held something else — another writer's file — and is left exactly as that
+    writer left it: the same file, not a copy, so an editor still writing into
+    it is writing into the queue file.  A reader sees either the old file or
+    the new one, never a partial one, and a writer that dies before the swap
+    leaves the original untouched (architecture §3.3, unchanged).
+
+    Where the kernel can exchange two names (Linux ``renameat2``), this is
+    exact: the new file and the old one trade places, the old one is read back
+    *after* the swap, and if it is not *expected* they trade back.  A missing
+    file is created with a hard link, which never replaces one that appears
+    meanwhile; a file that disappears is not put back.  Elsewhere the file is
+    compared just before an ``os.replace``, and a write in the microseconds
+    between the two is not seen.
+
+    Raises :class:`ConcurrentEditError` only when, during the trade back, a
+    third writer had replaced this write's file: that writer's file is kept
+    beside the queue (:func:`_rescue`), the second's is in place.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    #: True while *tmp* names somebody else's file, which must not be deleted.
+    theirs_at_tmp = False
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        for _ in range(4):
+            if expected is None:
+                try:
+                    os.link(tmp, path)
+                except FileExistsError:
+                    return False              # somebody created it meanwhile
+                except OSError:
+                    break                     # no hard links here
+                _fsync_dir(path.parent)
+                return True
+            try:
+                if not _exchange(tmp, path):
+                    break
+            except FileNotFoundError:
+                return False                  # removed meanwhile: not ours to recreate
+            theirs_at_tmp = True
+            with open(tmp, "rb") as fh:
+                old = fh.read()
+            if old == expected:
+                theirs_at_tmp = False         # what we looked at: ours to drop
+                _fsync_dir(path.parent)
+                return True
+            # Another writer's file.  Trade back, so it is the file again.
+            if not _exchange(tmp, path):
+                raise OSError(errno.EIO, "the exchange back failed; the other writer's file is " + tmp)
+            with open(tmp, "rb") as fh:
+                back = fh.read()
+            if back == data:
+                theirs_at_tmp = False         # our own file came back: drop it
+                return False
+            rescued = _rescue(tmp, path)
+            theirs_at_tmp = False
+            raise ConcurrentEditError(
+                path,
+                f"{path.name} was replaced twice within an instant while this write "
+                f"was installing it; the file holds the first replacement, the "
+                f"second is saved as {rescued.name}; nothing of this write was written",
+                rescued,
+            )
+        if _read_bytes(path) != expected:
+            return False
+        os.replace(tmp, path)
+    finally:
+        if not theirs_at_tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    _fsync_dir(path.parent)
+    return True
+
+
+def _rescue(name: str | Path, path: Path) -> Path:
+    """Keep the file at *name* (somebody's, displaced) beside *path*, by rename.
+
+    A rename keeps the very file, so a writer still writing into it writes
+    into the kept copy.  The name is a dotfile — never taken for a queue file
+    or published — and unique, however many rescues land in one second.
+    """
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for n in range(1, 1000):
+        target = path.with_name(f".{path.name}.unmerged-{stamp}-{os.getpid()}-{n}")
+        try:
+            os.link(str(name), str(target))
+        except FileExistsError:
+            continue
+        except OSError:
+            if target.exists():
+                continue
+            os.rename(str(name), str(target))
+            return target
+        os.unlink(str(name))
+        return target
+    raise QuestionsStoreError(f"no free name beside {path} to keep a displaced file in")
+
+
+class _PutResult(NamedTuple):
+    written: bool          # the file's content changed
+    merged: bool           # another writer's change was merged in
+    text: str              # what the file holds now, as far as this write knows
+
+
+def _describe_overlap(edited: str, base: str | None, ours: str, fmt: QuestionsFormat) -> str:
+    """Which entries make two changes to one file unmergeable — for a human."""
+    e, b, o = _Split(edited, fmt), _Split(base or "", fmt), _Split(ours, fmt)
+    names: dict[tuple[int, str], str] = {}
+    for split in (b, o, e):
+        names.update({key: entry.qid for key, entry in split.entries.items()})
+    both: list[tuple[int, str]] = []
+    removed: list[tuple[int, str]] = []
+    for key in sorted(set(e.keys) | set(o.keys)):
+        mine, old, other = e.body(key), b.body(key), o.body(key)
+        if mine is None or other is None:
+            if old is not None:
+                removed.append(key)
+            continue
+        if mine != old and other != old and mine != other:
+            both.append(key)
+    parts: list[str] = []
+    if both:
+        parts.append("both change " + ", ".join(names[k] for k in both))
+    if removed:
+        parts.append("one of them removes " + ", ".join(names[k] for k in removed))
+    if e.duplicate:
+        parts.append("an id heads two entries in the other writer's text")
+    return "; ".join(parts) or "both change the text before the first entry"
 
 
 class QuestionsStore:
@@ -1230,6 +1780,9 @@ class QuestionsStore:
         preserves every byte this module did not deliberately change.
 
         Inside a :meth:`capture`, a captured file is read from the overlay.
+
+        A read from the disk under the lock is remembered as the text a later
+        write of *path* is computed from (:meth:`_note_read`).
         """
         capture = self._capture
         if capture is not None and path in capture.writes:
@@ -1240,6 +1793,7 @@ class QuestionsStore:
             with open(path, "r", encoding="utf-8", newline="") as fh:
                 text = fh.read()
         except FileNotFoundError:
+            self._note_read(path, None)
             return None
         except IsADirectoryError as exc:
             raise QuestionsStoreError(f"{path} is a directory, not a queue file") from exc
@@ -1247,7 +1801,25 @@ class QuestionsStore:
             raise QuestionsStoreError(f"{path} is not valid UTF-8: {exc}") from exc
         except OSError as exc:
             raise QuestionsStoreError(f"{path} could not be read: {exc}") from exc
+        self._note_read(path, text)
         return text.split("\n")
+
+    def _note_read(self, path: Path, text: str | None) -> None:
+        """Remember what *path* held when it was read (task 50).
+
+        Inside a capture, in the capture (``Capture.bases``): its overlay is
+        computed from this text.  Otherwise, while the lock is held, for the
+        lock's scope: a mutator reads, then writes, under one lock.  The latest
+        read wins — whatever a write puts in a file was computed from the last
+        time the file was read from the disk.
+        """
+        capture = self._capture
+        if capture is not None:
+            capture.bases[Path(path)] = text
+            return
+        seen = getattr(self._local, "seen", None)
+        if seen is not None:
+            seen[Path(path)] = text
 
     def entries_in(self, path: Path) -> list[Entry]:
         """Every entry in *path* (empty when the file does not exist)."""
@@ -1425,10 +1997,15 @@ class QuestionsStore:
                     fcntl.flock(legacy_handle.fileno(), fcntl.LOCK_EX)
 
             self._local.lock_depth = 1
+            # What this lock's scope has read from each file (_note_read): a
+            # direct write compares the disk with it.  Never carried over to the
+            # next scope — between two scopes anyone may edit the file.
+            self._local.seen = {}
             try:
                 yield
             finally:
                 self._local.lock_depth = 0
+                self._local.seen = None
         finally:
             for handle in reversed(handles):
                 try:
@@ -1466,18 +2043,21 @@ class QuestionsStore:
 
         Returns the paths whose content actually changed.  Must not be called
         inside the capture it materializes.
+
+        Each file goes through :meth:`_put` against ``capture.bases``: a file
+        somebody edited since the capture read it gets that edit merged in
+        (and is listed in ``capture.merged``), or — when the two cannot be
+        merged — :class:`ConcurrentEditError` is raised and that file is left
+        with the other writer's text.  Files before it are already written.
         """
         written: list[Path] = []
         with self.lock():
             for path, text in capture.writes.items():
-                try:
-                    with open(path, "r", encoding="utf-8", newline="") as fh:
-                        if fh.read() == text:
-                            continue
-                except (OSError, UnicodeDecodeError):
-                    pass
-                _atomic_write(path, text)
-                written.append(path)
+                result = self._put(path, text, capture.bases.get(path, _UNREAD))
+                if result.merged:
+                    capture.merged.append(path)
+                if result.written:
+                    written.append(path)
         return written
 
     def _write(self, path: Path, text: str) -> None:
@@ -1487,7 +2067,111 @@ class QuestionsStore:
             capture.writes[path] = text
             capture.touched.add(path)
             return
-        _atomic_write(path, text)
+        seen = getattr(self._local, "seen", None)
+        base = seen.get(Path(path), _UNREAD) if seen is not None else _UNREAD
+        result = self._put(path, text, base)
+        if seen is not None:
+            seen[Path(path)] = result.text
+
+    def write_text(self, path: Path, text: str) -> None:
+        """Write a file beside the queue — the listener's ``answered/`` sidecar —
+        with the queue files' discipline: under :meth:`lock`, after reading it
+        with :meth:`read_text`, and never over an edit made in between."""
+        self._write(Path(path), text)
+
+    def _put(self, path: Path, text: str, base: object = _UNREAD) -> _PutResult:
+        """Write *text* to *path* without discarding a change made meanwhile.
+
+        *base* is the text *text* was computed from — the file as this store
+        last read it under the lock, ``None`` if it did not exist — or
+        :data:`_UNREAD`.  Somebody who takes no lock (a session's editor, a
+        human) may have written the file since; the store lock cannot stop
+        that.  So, in rounds:
+
+        1. Look at the file.  If it differs from *base*, the difference is the
+           other writer's change, merged with this one entry by entry
+           (:meth:`_merge_edit`: the other writer's text is kept byte for byte,
+           this write's entries are taken into it).  Two changes that cannot be
+           merged raise :class:`ConcurrentEditError`; nothing is written.
+        2. Swap the result in only if the file still holds what step 1 saw
+           (:func:`_install`).  If it does not, the other writer's file is
+           left in place, untouched, and the round starts again.
+
+        So a queue file always ends up holding every change, or the other
+        writer's own file — never a copy of it — and a loud error.  Never this
+        write's text over an edit it did not see (hyppie-flow Q-626).
+        """
+        path = Path(path)
+        rel = self.rel_path(path)
+        for _ in range(_PUT_ROUNDS):
+            current_bytes = _read_bytes(path)
+            try:
+                current = _decode(current_bytes)
+            except UnicodeDecodeError as exc:
+                if base is _UNREAD:
+                    raise QuestionsStoreError(
+                        f"{rel} is not valid UTF-8 ({exc}); nothing was written to it"
+                    ) from exc
+                raise ConcurrentEditError(
+                    path,
+                    f"{rel} was changed by another writer to text that is not valid "
+                    f"UTF-8 ({exc}); it is left as it is, and nothing was written to it",
+                ) from exc
+            if base is _UNREAD:
+                base = current
+            merged = current != base
+            want = self._merge_edit(path, base, current, text) if merged else text  # type: ignore[arg-type]
+            if current == want:
+                return _PutResult(False, merged, want)
+            if _install(path, want.encode("utf-8"), current_bytes):
+                if merged:
+                    logger.warning(
+                        "%s was changed by another writer during this write; the change "
+                        "is kept and merged with this one", rel,
+                    )
+                return _PutResult(True, merged, want)
+        raise ConcurrentEditError(
+            path,
+            f"{rel} kept changing while this write tried to install it ({_PUT_ROUNDS} "
+            "times); the other writer's text is in the file, and nothing of this "
+            "write was written",
+        )
+
+    def _merge_edit(self, path: Path, base: str | None, edited: str | None, ours: str) -> str:
+        """Another writer turned *base* into *edited*; this write, into *ours*.
+
+        Returns the merge, or raises :class:`ConcurrentEditError`.  The same
+        entry-by-entry merge ``questions_git`` uses for an upstream's copy,
+        with the other writer's text in the role that is kept byte for byte:
+        it is the file a human is looking at.
+        """
+        rel = self.rel_path(path)
+        if edited is None:
+            raise ConcurrentEditError(
+                path, f"{rel} was removed while it was being written; nothing was written to it",
+            )
+        if base is not None and base.endswith("\n") and not edited.endswith("\n"):
+            # An editor that saves in place, caught mid-save: what is there is
+            # only the start of its text.  Merging that would keep half an edit.
+            raise ConcurrentEditError(
+                path,
+                f"{rel} was being saved by another writer (it does not end with a "
+                "newline yet); it is left to that writer, and nothing was written to it",
+            )
+        if path == self.claims_path:
+            merged = merge_ledger_text(edited, base, ours, self.claim_line_re())
+            why = "the same id is claimed differently by the two"
+        else:
+            merged = merge_queue_text(edited, base, ours, self.fmt)
+            why = _describe_overlap(edited, base, ours, self.fmt) if merged is None else ""
+        if merged is None:
+            raise ConcurrentEditError(
+                path,
+                f"{rel} was changed by another writer while this one was writing it, and "
+                f"the two changes cannot be merged entry by entry ({why}). The other "
+                "writer's text is kept; this change was not written to the file.",
+            )
+        return merged
 
     # ── composition (invariant 6: frame only) ──
 

@@ -168,6 +168,10 @@ class SyncReport:
     reason: str = ""                 # why committed/pushed is false
     files: list[str] = field(default_factory=list)
     changed: bool = True             # False: the mutation wrote nothing
+    #: Queue files somebody else (an editor, a human — no lock) changed while
+    #: this write was in flight.  Their change is kept: merged into the file,
+    #: or, when it could not be merged, left as the file's text (task 50).
+    concurrent_edits: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -188,6 +192,8 @@ class SyncReport:
                 out[key] = True
         if self.files:
             out["files"] = list(self.files)
+        if self.concurrent_edits:
+            out["concurrent_edits"] = list(self.concurrent_edits)
         return out
 
 
@@ -569,302 +575,17 @@ def _inspect(git: _Git, config: qs.QuestionsConfig) -> _Checkout:
 
 
 # ── Entry-level three-way merge (architecture §4.3) ───────────────────────────
+#
+# The merge itself lives in ``questions_store`` (since task 50): the store's own
+# write uses it to keep an edit that lands while a write is in flight.  The
+# names stay importable from here.
 
-
-def _strip_blank_tail(lines: Sequence[str]) -> list[str]:
-    out = list(lines)
-    while out and out[-1].strip() == "":
-        out.pop()
-    return out
-
-
-class _Split:
-    """A queue file as a preamble plus one block per entry.
-
-    A block runs from an entry's heading to the next *entry* heading, so
-    anything between two entries travels with the first of them and the blocks
-    partition the file exactly.
-    """
-
-    def __init__(self, text: str, fmt: qs.QuestionsFormat) -> None:
-        self.lines = text.split("\n")
-        entries = qs.parse_entries(self.lines, fmt)
-        self.keys = [e.key for e in entries]
-        self.entries = {e.key: e for e in entries}
-        self.duplicate = len(self.keys) != len(set(self.keys))
-        starts = [e.start for e in entries] + [len(self.lines)]
-        self.preamble = self.lines[: starts[0]]
-        self.spans = {e.key: (starts[i], starts[i + 1]) for i, e in enumerate(entries)}
-
-    def block(self, key: tuple[int, str]) -> list[str] | None:
-        span = self.spans.get(key)
-        return None if span is None else self.lines[span[0]: span[1]]
-
-    def body(self, key: tuple[int, str]) -> list[str] | None:
-        """The block without its trailing blank lines — what is compared.
-
-        The same entry has different trailing blank lines at the end of a file
-        and in the middle of one; that is spacing, not content.
-        """
-        block = self.block(key)
-        return None if block is None else _strip_blank_tail(block)
-
-
-def _heading_without_status(entry: qs.Entry) -> str:
-    token = entry.status_token
-    heading = entry.heading.rstrip("\r")
-    if token is not None:
-        heading = heading[: token.start] + heading[token.end:]
-    return " ".join(heading.split())
-
-
-def _is_subsequence(short: Sequence[str], long: Sequence[str]) -> bool:
-    remaining = iter(long)
-    return all(any(line == other for other in remaining) for line in short)
-
-
-def _later_state(
-    mine: list[str], mine_entry: qs.Entry,
-    other: list[str], other_entry: qs.Entry,
-    fmt: qs.QuestionsFormat,
-    base: list[str] | None = None,
-) -> str | None:
-    """Which of two versions of one entry is the other *plus what came after*.
-
-    An entry only ever grows: asked → dispatched → answered, or → withdrawn
-    (→ a late answer).  Each step keeps every line of the one before, flips
-    the status word and adds lines.  So when two versions of the same question
-    differ and one contains the other line for line, in order, the containing
-    one is simply later, and taking it loses nothing.  That is the case a
-    three-way base cannot settle when the base predates the entry — a twin
-    carries another machine's question as it was when the twin was made, and
-    the upstream has since recorded the answer.
-
-    When the entry is in *base* too, the earlier version must itself contain
-    every line of the base: otherwise it is not an earlier state at all but an
-    edit — somebody deleted a line — and taking the "later" one would quietly
-    put the line back (review round 5).
-
-    ``"ours"`` | ``"theirs"`` | ``None`` (not one history: two different
-    answers, two different questions under one id, a hand edit on each side).
-    """
-    if _heading_without_status(mine_entry) != _heading_without_status(other_entry):
-        return None                           # two questions, one id
-    mine_body = [line.rstrip("\r") for line in mine[1:]]
-    other_body = [line.rstrip("\r") for line in other[1:]]
-    in_other = _is_subsequence(mine_body, other_body)
-    in_mine = _is_subsequence(other_body, mine_body)
-    open_word = fmt.open_status.lower()
-    mine_open, other_open = mine_entry.status == open_word, other_entry.status == open_word
-    if not mine_open and not other_open and mine_entry.status != other_entry.status:
-        return None                           # two different closures: a human decides
-    if base is not None:
-        base_body = [line.rstrip("\r") for line in base[1:]]
-        earlier = mine_body if in_other else other_body
-        if (in_other or in_mine) and not _is_subsequence(base_body, earlier):
-            return None                       # the "earlier" one dropped a line: an edit
-    if in_other and in_mine:                  # same body; only the status differs
-        if mine_open != other_open:
-            return "theirs" if mine_open else "ours"
-        return None
-    if in_other:
-        # Theirs has everything of ours and more — unless it is the *open* one
-        # and ours is not: then ours was closed while theirs was added to.
-        return None if (other_open and not mine_open) else "theirs"
-    if in_mine:
-        return None if (mine_open and not other_open) else "ours"
-    return None
-
-
-def merge_queue_text(ours: str, base: str | None, theirs: str, fmt: qs.QuestionsFormat) -> str | None:
-    """Merge the upstream's copy of a queue file into the local one, by entry.
-
-    The unit is the entry, never the line.  For each entry (and for the
-    preamble): the two sides agree → take it; only one side changed it since
-    *base* → take that side's; both changed it → take the one that is the
-    other's later state (:func:`_later_state`), and if neither is,
-    **refuse**.  New entries from the upstream are appended.  ``None`` means
-    "cannot be merged automatically": the caller reports it and a human
-    reconciles.
-
-    This replaced ``git merge-file --union``, which kept both sides' lines of a
-    conflicting hunk and merged their common tail — so two answers applied to
-    one entry on two machines came out as one fence left open with the other's
-    marker inside it, in a file that still parsed and so passed validation.
-    A line merge cannot be trusted with a block-structured file.
-
-    Whatever is taken from *ours* is kept byte for byte, spacing included.
-    """
-    o = _Split(ours, fmt)
-    t = _Split(theirs, fmt)
-    b = _Split(base if base is not None else "", fmt)
-    if o.duplicate or t.duplicate:
-        return None                           # an id already heads two entries
-
-    def pick(mine: list[str] | None, base_: list[str] | None, other: list[str] | None) -> str:
-        """``"ours"`` | ``"theirs"`` | ``"conflict"`` for one unit."""
-        if mine == other:
-            return "ours"
-        if base is not None and mine == base_:
-            return "theirs"
-        if base is not None and other == base_:
-            return "ours"
-        return "conflict"
-
-    # ── preamble ──
-    verdict = pick(_strip_blank_tail(o.preamble), _strip_blank_tail(b.preamble),
-                   _strip_blank_tail(t.preamble))
-    if verdict == "conflict":
-        return None
-    if verdict == "theirs":
-        tail = o.preamble[len(_strip_blank_tail(o.preamble)):]
-        preamble = _strip_blank_tail(t.preamble) + (tail or ([""] if o.keys else []))
-    else:
-        preamble = list(o.preamble)
-
-    # ── entries the local file has ──
-    out: list[str] = preamble
-    for key in o.keys:
-        mine, other = o.body(key), t.body(key)
-        block = o.block(key)
-        assert mine is not None and block is not None
-        if other is None:
-            if b.body(key) is not None:
-                return None                   # deleted upstream; not ours to decide
-            out.extend(block)                 # new here, unknown upstream
-            continue
-        verdict = pick(mine, b.body(key), other)
-        if verdict == "conflict":
-            later = _later_state(mine, o.entries[key], other, t.entries[key], fmt, b.body(key))
-            if later is None:
-                return None
-            verdict = later
-        if verdict == "theirs":
-            out.extend(other + block[len(mine):])     # their content, our spacing
-        else:
-            out.extend(block)
-
-    # ── entries only the upstream has ──
-    for key in t.keys:
-        if key in o.spans:
-            continue
-        if b.body(key) is not None:
-            return None                       # deleted here; refuse to resurrect or drop
-        other = t.body(key)
-        assert other is not None
-        out = _strip_blank_tail(out)
-        if out:
-            # A blank line in the file's own line ending — and an ending for a
-            # last line that had none (a file without a final newline).
-            crlf = "\r\n" in ours
-            if crlf and not out[-1].endswith("\r"):
-                out[-1] += "\r"
-            out.append("\r" if crlf else "")
-        out.extend(other)
-        out.append("")
-
-    merged = "\n".join(out)
-    check = _Split(merged, fmt)
-    if check.duplicate or set(check.keys) != set(o.keys) | set(t.keys):
-        return None
-    return merged
-
-
-def explain_merge_refusal(ours: str, base: str | None, theirs: str, fmt: qs.QuestionsFormat) -> str:
-    """Why :func:`merge_queue_text` refused, naming the entries — for a human."""
-
-    def ids(text: str) -> dict[tuple[int, str], str]:
-        return {e.key: e.qid for e in qs.parse_entries(text.split("\n"), fmt)}
-
-    o, t = _Split(ours, fmt), _Split(theirs, fmt)
-    b = _Split(base if base is not None else "", fmt)
-    names = {**ids(theirs), **ids(ours)}
-
-    def listed(keys: list[tuple[int, str]]) -> str:
-        return ", ".join(names.get(k, str(k[0])) for k in sorted(keys))
-
-    reasons: list[str] = []
-    if o.duplicate or t.duplicate:
-        side = "the local file" if o.duplicate else "the upstream file"
-        reasons.append(f"an id heads two entries in {side}")
-    taken, edited = [], []
-    for key in o.keys:
-        mine, other = o.body(key), t.body(key)
-        if other is None or mine == other:
-            continue
-        old = b.body(key)
-        if _later_state(mine, o.entries[key], other, t.entries[key], fmt, old) is not None:
-            continue                          # one is the other's later state: mergeable
-        if base is None:
-            edited.append(key)                # no common version to tell which
-        elif old is None:
-            taken.append(key)                 # two different questions, one id
-        elif mine != old and other != old:
-            edited.append(key)
-    if taken:
-        reasons.append(
-            f"{listed(taken)} was given to two different questions (one here, one upstream)"
-        )
-    if edited:
-        reasons.append(f"{listed(edited)} differs here and upstream and neither is the older version")
-    gone_upstream = [k for k in o.keys if k not in t.spans and b.body(k) is not None]
-    gone_here = [k for k in t.keys if k not in o.spans and b.body(k) is not None]
-    if gone_upstream:
-        reasons.append(f"{listed(gone_upstream)} was removed upstream")
-    if gone_here:
-        reasons.append(f"{listed(gone_here)} was removed here")
-    if not reasons:
-        reasons.append("the text before the first entry was changed on both sides")
-    return "; ".join(reasons)
-
-
-def merge_ledger_text(
-    ours: str,
-    base: str | None,
-    theirs: str,
-    claim_re: "re.Pattern[str]",
-) -> str | None:
-    """Merge two copies of the claims ledger: the union of their claim lines.
-
-    A line both sides have is kept once.  **The same id claimed differently on
-    the two sides is a collision** — exactly what a claim exists to prevent —
-    and is refused.  A line one side pruned is dropped.
-    """
-
-    def key_of(line: str) -> tuple[int, str] | None:
-        m = claim_re.match(line)
-        if m is None:
-            return None
-        return int(m.group("num")), (m.group("var") or "").lower()
-
-    def claims(text: str | None) -> dict[tuple[int, str], str]:
-        found: dict[tuple[int, str], str] = {}
-        for line in (text or "").split("\n"):
-            key = key_of(line)
-            if key is not None:
-                found[key] = line.rstrip("\r")
-        return found
-
-    mine, other, old = claims(ours), claims(theirs), claims(base)
-    drop: set[tuple[int, str]] = set()
-    add: list[str] = []
-    for key, line in other.items():
-        if key not in mine:
-            if key in old:
-                continue                      # we pruned it; stay pruned
-            add.append(line)
-        elif mine[key] != line and key not in old:
-            return None                       # one id, two different claims
-    for key in mine:
-        if key not in other and key in old:
-            drop.add(key)                     # pruned upstream
-    lines = [line for line in ours.split("\n") if key_of(line) not in drop]
-    if add:
-        lines = _strip_blank_tail(lines)
-        suffix = "\r" if lines and lines[-1].endswith("\r") else ""
-        lines.extend(line + suffix for line in add)
-        lines.append("")
-    return "\n".join(lines)
+_strip_blank_tail = qs._strip_blank_tail
+_Split = qs._Split
+_later_state = qs._later_state
+merge_queue_text = qs.merge_queue_text
+explain_merge_refusal = qs.explain_merge_refusal
+merge_ledger_text = qs.merge_ledger_text
 
 
 # ── The merge driver (architecture §4.7) ──────────────────────────────────────
@@ -1342,7 +1063,12 @@ class _Transaction:
                 report.reason = reason
             return result
 
-        store.materialize(cap)
+        try:
+            store.materialize(cap)
+        finally:
+            # A file an editor changed meanwhile: its change is in the file
+            # now (merged), and the commit below records it with this one's.
+            report.concurrent_edits = [store.rel_path(p) for p in cap.merged]
 
         strangers = [p for p in touched if p not in allowed]
         paths = [p for p in touched if p in allowed]
@@ -1482,9 +1208,11 @@ class _Transaction:
                     # A sync brings both in.  An ordinary no-op write does not:
                     # the next real write integrates the upstream again.
                     written, committed = self._finish_local(
-                        git, checkout, tip, None, {}, seeded, self._message(result)
+                        git, checkout, tip, None, {}, seeded, self._message(result), cap.bases,
                     )
-                    report.changed = bool(seeded) or report.twin
+                    if written:
+                        self._owe_concurrent_edits(checkout)
+                    report.changed = bool(seeded) or report.twin or bool(report.concurrent_edits)
                     # What was brought down is now common to both sides: record
                     # it, or the upstream's next change to one of those entries
                     # would be compared against a base that predates them.
@@ -1552,9 +1280,11 @@ class _Transaction:
             report.pushed = True
             report.files = [store.rel_path(p) for p in sorted(files)]
             written, committed = self._finish_local(
-                git, checkout, tip, commit, files, seeded, message
+                git, checkout, tip, commit, files, seeded, message, cap.bases,
             )
             self.state.pop("in_flight", None)
+            if written:
+                self._owe_concurrent_edits(checkout)
             # The base for every integrated file: the upstream's blob for the
             # ones only brought down, the pushed blob for the ones published.
             self._record_base(
@@ -1571,6 +1301,24 @@ class _Transaction:
             f"lost the push race {retries + 1} time(s) on {checkout.upstream_name}"
             + (f" (the remote last answered: {last_refusal})" if last_refusal else "")
         )
+
+    def _owe_concurrent_edits(self, checkout: _Checkout) -> None:
+        """An edit merged in after the push leaves the file ahead of the upstream.
+
+        The pushed commit was built before the edit landed, so the edit is in
+        the working file (and in whatever the local commit recorded) and not
+        upstream.  That is a debt like any other: the listener's retry pass or
+        the next ``claude-questions --sync`` publishes it.
+        """
+        edits = self.report.concurrent_edits
+        if not edits:
+            return
+        note = (
+            f"{', '.join(edits)} changed while this write was in flight; the change is "
+            f"kept (merged with this one) and is owed to {checkout.upstream_name}"
+        )
+        self.report.reason = f"{self.report.reason}; {note}" if self.report.reason else note
+        self._mark_pending(self.report.reason)
 
     def _upstream_blobs(self, git: _Git, tip: str, theirs: dict[Path, str]) -> dict[str, str]:
         """``{rel: blob id}`` at *tip* for every integrated file."""
@@ -1856,6 +1604,7 @@ class _Transaction:
         files: dict[Path, str],
         seeded: dict[Path, str],
         message: str,
+        bases: dict[Path, str | None] | None = None,
     ) -> tuple[bool, bool]:
         """Write the files and record them on the local branch.
 
@@ -1863,6 +1612,14 @@ class _Transaction:
         has the change, so the claim stands and the caller must get its result
         back (the id, above all) — a full disk at this point is a debt to
         record, not a reason to lose the question.
+
+        *bases* is what the transaction read from each file before the push
+        (``Capture.bases``).  The push takes seconds, and an editor takes no
+        lock: whatever the file holds now beyond that is somebody's edit, and
+        the store merges it in rather than writing over it (task 50).  Merged,
+        the file holds more than the upstream does, so the repository owes it
+        (:meth:`_owe_concurrent_edits`).  Unmergeable, the edit is left as the
+        file's text, and the debt says why.
         """
         report = self.report
         store = self.store
@@ -1870,8 +1627,23 @@ class _Transaction:
         landed = qs.Capture()
         for path, text in {**seeded, **files}.items():
             landed.seed(path, text)
+            if bases is not None and path in bases:
+                landed.bases[path] = bases[path]
         try:
-            store.materialize(landed)
+            try:
+                store.materialize(landed)
+            finally:
+                report.concurrent_edits = [store.rel_path(p) for p in landed.merged]
+        except qs.ConcurrentEditError as exc:
+            if store.rel_path(exc.path) not in report.concurrent_edits:
+                report.concurrent_edits.append(store.rel_path(exc.path))
+            report.reason = (
+                f"pushed to {checkout.upstream_name}, but {exc} The pushed change is on "
+                f"{checkout.upstream_name} only: reconcile the two (see \"When the files "
+                "cannot be merged\" in docs/async-questions.md), then run claude-questions --sync"
+            )
+            self._mark_pending(report.reason)
+            return False, False
         except (OSError, qs.QuestionsStoreError) as exc:
             report.reason = (
                 f"pushed to {checkout.upstream_name}, but the local write failed: {exc} — "

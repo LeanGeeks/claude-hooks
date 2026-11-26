@@ -2068,5 +2068,220 @@ class TestAskWithSyncOn(GitSyncTestCase):
         self.assertIn("relay #4321", self.read(self.a))
 
 
+
+# ── Q-626: a hand edit that lands while a tool write is in flight ─────────────
+
+
+FOLD = "**Answer:** folded by hand — cycle starts from the planned date.\n**Status:** resolved — folded.\n"
+
+
+def fold_in_place(path: Path, after: str, text: str = FOLD) -> None:
+    """A session's Edit: read the file, insert *text* after *after*, write it
+    back over the same inode (truncate + write), taking no lock."""
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        current = fh.read()
+    assert current.count(after) == 1, f"{after!r} must occur once"
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(current.replace(after, after + "\n" + text, 1))
+
+
+def fold_by_rename(path: Path, after: str, text: str = FOLD) -> None:
+    """The same edit, written the way an editor that saves atomically does."""
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        current = fh.read()
+    assert current.count(after) == 1, f"{after!r} must occur once"
+    tmp = path.with_name(path.name + ".editor-tmp")
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        fh.write(current.replace(after, after + "\n" + text, 1))
+    os.replace(tmp, path)
+
+
+class TestHandEditDuringAWrite(GitSyncTestCase):
+    """hyppie-flow Q-626, 2026-11-26.  A session folded Q-624 by hand (its
+    Edit landed at 07:54:06.99Z) while the listener was pushing the answer to
+    Q-625 (read ≈ 07:54:05.6, written ≈ 07:54:08).  The listener then wrote
+    the file from the copy it had read before the push, the fold was gone from
+    the working file and from the commit, and the session's ``--sync`` said
+    "nothing to commit".
+
+    The two entries here play the same parts: Q-002 is answered and gets the
+    hand fold, Q-003 is open and gets the listener's answer.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.ask(self.a, "Cycle on a past date?")
+        self.ask(self.a, "Course hint text?")
+        qg.run(self.store(self.a), lambda s: s.apply_answer("Q-002", "1. Planned record", "@ux", 9466),
+               summary="answer Q-002 (relay #9466)")
+        self.queue = self.a / QUEUE
+        self.after = "    1. Planned record\n```\n"
+        self.assertIn(self.after, self.read(self.a))
+        self.assertCleanCheckout(self.a)
+
+    def answer_q003(self, store=None):
+        return qg.run(
+            store or self.store(self.a),
+            lambda s: s.apply_answer("Q-003", "1. Like Regular", "@ux", 9467),
+            summary="answer Q-003 (relay #9467)",
+        )
+
+    def edit_during_the_push(self, edit):
+        """Run *edit* once, from inside the push: after the engine has read the
+        file and built its commit, before it writes the file back."""
+        real = qg._Transaction._push_commit
+        done = []
+
+        def push(txn, git_, checkout, commit):
+            if not done:
+                done.append(True)
+                edit()
+            return real(txn, git_, checkout, commit)
+
+        return patch.object(qg._Transaction, "_push_commit", push)
+
+    def assertBoth(self, text: str):
+        self.assertIn(FOLD, text, "the hand fold must survive")
+        self.assertIn("    1. Like Regular", text, "the answer must be written")
+        self.assertIn("## Q-003 — Course hint text?  [resolved]", text)
+
+    def test_the_incident_a_fold_during_the_listeners_push_survives(self):
+        with self.edit_during_the_push(lambda: fold_in_place(self.queue, self.after)):
+            result, report = self.answer_q003()
+        self.assertIs(result, qs.ApplyResult.APPLIED)
+        self.assertTrue(report.pushed)
+        self.assertBoth(self.read(self.a))
+        # The upstream has the answer the push carried; the fold is owed.
+        self.assertIn("    1. Like Regular", self.remote_file())
+        self.assertNotIn(FOLD, self.remote_file())
+        self.assertTrue(report.pending, "the kept edit is owed to the upstream")
+        self.assertEqual(report.concurrent_edits, [QUEUE])
+        self.assertIn("changed while this write was in flight", report.reason)
+
+        # The session's --sync now has something to publish, and does.
+        report = qg.sync(self.store(self.a))
+        self.assertTrue(report.pushed, report.reason)
+        self.assertFalse(report.pending, report.reason)
+        self.assertBoth(self.remote_file())
+        self.assertBoth(git(self.a, "show", f"HEAD:{QUEUE}") + "\n")
+        self.assertEqual(self.read(self.a), self.remote_file())
+        self.assertCleanCheckout(self.a)
+
+    def test_a_fold_saved_by_rename_during_the_push_survives(self):
+        with self.edit_during_the_push(lambda: fold_by_rename(self.queue, self.after)):
+            _result, report = self.answer_q003()
+        self.assertBoth(self.read(self.a))
+        self.assertFalse(qg.sync(self.store(self.a)).pending)
+        self.assertBoth(self.remote_file())
+
+    def test_a_fold_during_the_push_of_a_checkout_that_is_ahead_survives(self):
+        """The twin path: the local commit is made with ``git commit --only``."""
+        self.write(self.a, "src/app.txt", "unpushed\n")
+        git(self.a, "commit", "--quiet", "-am", "unpushed work")
+        with self.edit_during_the_push(lambda: fold_in_place(self.queue, self.after)):
+            _result, report = self.answer_q003()
+        self.assertTrue(report.twin)
+        self.assertBoth(self.read(self.a))
+        self.assertFalse(qg.sync(self.store(self.a)).pending)
+        self.assertBoth(self.remote_file())
+        self.assertEqual(self.read(self.a), self.remote_file())
+
+    def test_an_edit_to_the_same_entry_is_kept_and_the_conflict_is_loud(self):
+        """Two changes to Q-003 cannot be merged entry by entry.  The hand edit
+        stays in the file, the answer is upstream, and nothing claims to be
+        in sync until a human has reconciled the two."""
+        note = "Context added by hand while the answer was arriving.\n"
+        anchor = "## Q-003 — Course hint text?  [open]\n"
+        with self.edit_during_the_push(lambda: fold_in_place(self.queue, anchor, note)):
+            result, report = self.answer_q003()
+        self.assertIs(result, qs.ApplyResult.APPLIED, "the answer is on record upstream")
+        self.assertTrue(report.pushed)
+        self.assertTrue(report.pending)
+        self.assertIn("Q-003", report.reason)
+        self.assertIn("kept", report.reason)
+        local = self.read(self.a)
+        self.assertIn(note, local, "the hand edit must be kept")
+        self.assertIn("    1. Like Regular", self.remote_file(), "…and the answer is not lost either")
+        self.assertTrue(qg.is_pending(self.store(self.a)))
+
+        report = qg.sync(self.store(self.a))
+        self.assertTrue(report.pending, "a sync must not call this in sync")
+        self.assertIn("cannot be merged automatically", report.reason)
+        self.assertEqual(self.read(self.a), local, "and must not touch the hand edit")
+
+    def test_commit_mode_merges_an_edit_made_after_the_store_read_the_file(self):
+        """The local path: capture → mutation → write, no network in between."""
+        self.write(self.a, ".claude/roles.toml", ROLES_TOML.format(sync="commit", extra=""))
+        git(self.a, "commit", "--quiet", "-am", "commit mode")
+
+        def op(s):
+            result = s.apply_answer("Q-003", "1. Like Regular", "@ux", 9467)
+            fold_in_place(self.queue, self.after)       # read done, write not yet
+            return result
+
+        result, report = qg.run(self.store(self.a), op, summary="answer Q-003")
+        self.assertIs(result, qs.ApplyResult.APPLIED)
+        self.assertTrue(report.committed)
+        self.assertEqual(report.concurrent_edits, [QUEUE])
+        self.assertBoth(self.read(self.a))
+        self.assertBoth(git(self.a, "show", f"HEAD:{QUEUE}") + "\n")
+        self.assertEqual(self.status(self.a), "")
+
+    def test_commit_mode_refuses_a_same_entry_edit_and_writes_nothing(self):
+        self.write(self.a, ".claude/roles.toml", ROLES_TOML.format(sync="commit", extra=""))
+        git(self.a, "commit", "--quiet", "-am", "commit mode")
+        head = git(self.a, "rev-parse", "HEAD")
+        anchor = "## Q-003 — Course hint text?  [open]\n"
+
+        def op(s):
+            result = s.apply_answer("Q-003", "1. Like Regular", "@ux", 9467)
+            fold_in_place(self.queue, anchor, "Hand context.\n")
+            return result
+
+        with self.assertRaises(qs.ConcurrentEditError) as ctx:
+            qg.run(self.store(self.a), op, summary="answer Q-003")
+        self.assertIn("Q-003", str(ctx.exception))
+        self.assertIn("Hand context.\n", self.read(self.a))
+        self.assertNotIn("Like Regular", self.read(self.a))
+        self.assertEqual(git(self.a, "rev-parse", "HEAD"), head, "nothing committed")
+        # A retry — what the listener does with a pending answer — lands on top.
+        result, _report = self.answer_q003()
+        self.assertIs(result, qs.ApplyResult.APPLIED)
+        self.assertIn("Hand context.\n", self.read(self.a))
+        self.assertIn("    1. Like Regular", self.read(self.a))
+
+    def test_the_listener_end_to_end(self):
+        """The resident listener, a relay row, and the session's --sync after."""
+        state = self.tmp / "state"
+        state.mkdir()
+        index_path, index_lock = state / "async_questions.json", state / "async_questions.json.lock"
+        qll.add_message_entry(9467, qll.IndexEntry(
+            workspace_id="demo-ws", anchor="worktree", root=str(self.a), rel_path=QUEUE,
+            qid="Q-003", role="hpl", created_at="2026-11-26T07:49:52Z",
+        ), path=index_path, lock_path=index_lock)
+        client = _FeedClient([{
+            "id": 9467, "kind": "question", "answer_text": "1. Like Regular",
+            "via": "button", "option_idx": 0, "answered_at": "2026-11-26T07:54:05Z",
+        }])
+        listener = qll.Listener(
+            qll.ListenConfig(
+                enabled=True, server_url="http://relay.test", tokens=("rly_primary_token",),
+                poll_seconds=25, max_attempts=10, config_path=state / "config.toml",
+            ),
+            index_path=index_path, index_lock_path=index_lock, status_path=state / "status.json",
+            client_factory=lambda url, token: client, clock=lambda: 1_800_000_000.0,
+            sleeper=lambda s: None,
+        )
+        with self.edit_during_the_push(lambda: fold_in_place(self.queue, self.after)):
+            listener.run_cycle()
+        self.assertEqual(qll.read_index(index_path).pending, [])
+        self.assertBoth(self.read(self.a))
+
+        report = qg.sync(self.store(self.a))
+        self.assertTrue(report.pushed, report.reason)
+        self.assertBoth(self.remote_file())
+        self.assertCleanCheckout(self.a)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -866,6 +866,46 @@ class TestPendingRetries(ListenerTestCase):
         second = (self.ws / "docs/questions/answered/Q-777.md").read_text(encoding="utf-8")
         self.assertEqual(first, second, "a second sidecar write must be a no-op")
 
+    def test_sidecar_does_not_write_over_an_edit_made_meanwhile(self):
+        """Task 50: the sidecar goes through the store's write.  A note a
+        human adds while a second answer is being appended is not written
+        over.  A sidecar has no entries to merge by, so the write is refused
+        — the answer stays pending — and the next attempt lands on top."""
+        config = replace(self.config, max_attempts=1)
+        entry = self.add_index_entry(4187, qid="Q-777")
+        listener = self.make_listener(config)
+
+        def pending(mid: int, answer: str) -> qll.PendingApply:
+            return qll.PendingApply(
+                message_id=mid, answer=answer, attempts=1,
+                first_failed_at="2026-08-27T09:00:00Z", last_error="not_found",
+                answered_at="2026-08-27T09:00:00Z",
+            )
+
+        self.assertTrue(listener._sidecar(entry, pending(4187, "Ship it"))[0])
+        sidecar = self.ws / "docs/questions/answered/Q-777.md"
+        real = qs.QuestionsStore._put
+
+        def put(store, path, text, base=qs._UNREAD):
+            with open(path, "a", encoding="utf-8") as fh:    # read done; write next
+                fh.write("\nReviewed by hand.\n")
+            return real(store, path, text, base)
+
+        with patch.object(qs.QuestionsStore, "_put", put):
+            ok, err = listener._sidecar(entry, pending(4188, "Ship it twice"))
+        self.assertFalse(ok, "refused, so the caller keeps the answer pending")
+        self.assertIn("kept", err)
+        text = sidecar.read_text(encoding="utf-8")
+        self.assertIn("Reviewed by hand.", text)
+        self.assertNotIn("<!-- answer:4188 -->", text)
+
+        ok, err = listener._sidecar(entry, pending(4188, "Ship it twice"))
+        self.assertTrue(ok, err)
+        text = sidecar.read_text(encoding="utf-8")
+        self.assertIn("Reviewed by hand.", text)
+        self.assertIn("<!-- answer:4187 -->", text)
+        self.assertIn("<!-- answer:4188 -->", text)
+
     def test_sidecar_failure_keeps_the_answer_pending(self):
         """If even the sidecar cannot be written, nothing is dropped."""
         config = replace(self.config, max_attempts=2)

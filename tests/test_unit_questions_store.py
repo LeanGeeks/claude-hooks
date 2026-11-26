@@ -23,6 +23,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 # ── Path setup ────────────────────────────────────────────────────────────────
 
@@ -893,7 +894,10 @@ class TestWriteDiscipline(StoreTestCase):
                 def boom(*a, **k):
                     os.kill(os.getpid(), signal.SIGKILL)
 
+                # Killed at the install, whichever way it is done: the
+                # exchange (Linux) or the rename it falls back to.
                 os.replace = boom
+                qs._exchange = boom
                 config = qs.load_questions_config({str(self.ws)!r}, roles_path=pathlib.Path({str(self.roles_path)!r}))
                 store = qs.store_for_root(config, {str(self.ws)!r})
                 store.create_entry(title="doomed", body="b", role="hpl", routed_to="hpl")
@@ -913,25 +917,26 @@ class TestWriteDiscipline(StoreTestCase):
         self.assertEqual([e.qid for e in store.entries_in(path)], ["Q-001"])
 
     def test_a_failed_replace_cleans_up_and_changes_nothing(self):
-        path = self.write_queue("for-product-lead.md", "## Q-001 — a  [open]\n")
-        before = path.read_bytes()
-        directory = path.parent
-        original = os.replace
+        """The install fails — the exchange where there is one, else the
+        rename that stands in for it: the file is as it was, no temp left."""
+        def boom(*args, **kwargs):
+            raise OSError("simulated install failure")
 
-        def boom(src, dst):
-            raise OSError("simulated replace failure")
-
-        store = self.store()
-        qs.os.replace = boom
-        try:
-            with self.assertRaises(OSError):
-                store.create_entry(title="doomed", role="hpl", routed_to="hpl")
-        finally:
-            qs.os.replace = original
-
-        self.assertEqual(path.read_bytes(), before)
-        leftovers = [p.name for p in directory.iterdir() if p.name.endswith(".tmp")]
-        self.assertEqual(leftovers, [])
+        for name, patches in (
+            ("exchange fails", {"_exchange": boom}),
+            ("no exchange, replace fails", {"_exchange": lambda a, b: False}),
+        ):
+            with self.subTest(name):
+                path = self.write_queue("for-product-lead.md", "## Q-001 — a  [open]\n")
+                before = path.read_bytes()
+                directory = path.parent
+                store = self.store()
+                with patch.multiple(qs, **patches), patch.object(qs.os, "replace", boom):
+                    with self.assertRaises(OSError):
+                        store.create_entry(title="doomed", role="hpl", routed_to="hpl")
+                self.assertEqual(path.read_bytes(), before)
+                leftovers = [p.name for p in directory.iterdir() if p.name.endswith(".tmp")]
+                self.assertEqual(leftovers, [])
 
     def test_corrupt_file_degrades_to_a_clear_error(self):
         path = self.ws / "docs" / "questions" / "for-product-lead.md"
@@ -2050,6 +2055,419 @@ class TestSyncConfig(StoreTestCase):
         self.assertEqual(config.git_retries, 5)
         self.assertEqual(config.git_message, "chore(questions): {summary}")
         self.assertEqual(len(config.errors), 5, config.errors)
+
+
+# ── Task 50 — an edit made without the lock while a write is in flight ───────
+
+
+def edit_in_place(path: Path, after: str, text: str) -> None:
+    """What a session's Edit does: read, change, write back over the same
+    inode.  No lock."""
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        current = fh.read()
+    assert current.count(after) == 1, f"{after!r} must occur once"
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(current.replace(after, after + text, 1))
+
+
+def _exchange_works(directory: Path) -> bool:
+    """Can this kernel and filesystem exchange two names?  Asked of libc
+    directly, not of the code under test: a store that stopped using the
+    exchange must fail these tests, not skip them."""
+    if not sys.platform.startswith("linux"):
+        return False
+    import ctypes
+
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).renameat2
+    except (OSError, AttributeError):
+        return False
+    a, b = directory / ".probe-a", directory / ".probe-b"
+    a.write_text("a")
+    b.write_text("b")
+    try:
+        rc = fn(-100, os.fsencode(str(a)), -100, os.fsencode(str(b)), 2)
+        return rc == 0 and a.read_text() == "b"
+    finally:
+        for leftover in (a, b):
+            leftover.unlink(missing_ok=True)
+
+
+class TestEditDuringAWrite(StoreTestCase):
+    """hyppie-flow Q-626: the store's write replaced a queue file with text
+    computed from an earlier read, and an edit made in between was gone.  The
+    store lock cannot stop an editor; the write must not discard what it did."""
+
+    QUEUE = """\
+        # Questions
+
+        ## Q-001 — answered earlier  [resolved]
+
+        <!-- answer:10 -->
+        **Answered by:** @hpl · 2026-11-26T07:52:36Z · relay #10
+
+        ```text
+            yes
+        ```
+
+        ## Q-002 — still open  [open]
+
+        Body two.
+        """
+    FOLD = "\n**Answer:** yes — folded by hand.\n**Status:** resolved — folded.\n"
+    AFTER = "    yes\n```\n"
+
+    def setUp(self):
+        super().setUp()
+        self.path = self.write_queue("for-product-lead.md", self.QUEUE)
+
+    def read(self) -> str:
+        with open(self.path, "r", encoding="utf-8", newline="") as fh:
+            return fh.read()
+
+    def edit_after_the_read(self, edit):
+        """Run *edit* once, right after the store has read the queue file."""
+        real = qs.QuestionsStore._read_lines
+        done = []
+
+        def read_lines(store, path):
+            lines = real(store, path)
+            if Path(path) == self.path and not done:
+                done.append(True)
+                edit()
+            return lines
+
+        return patch.object(qs.QuestionsStore, "_read_lines", read_lines)
+
+    def at_the_swap(self, before=None, after=None):
+        """Hook the system call that swaps a file into place.
+
+        *before* / *after* map a call number to a callable run just before /
+        just after that ``renameat2``.  Calls are counted over every exchange
+        of the queue file: a swap in is call 1; when it finds another writer's
+        file, the swap back is call 2; the next try is call 3; and so on.
+        """
+        real = qs._renameat2()
+        self.assertIsNotNone(real, "renameat2 exists on Linux")
+        before, after = before or {}, after or {}
+        calls = []
+
+        def renameat2(olddirfd, oldpath, newdirfd, newpath, flags):
+            n = None
+            if Path(os.fsdecode(newpath)) == self.path:
+                calls.append(True)
+                n = len(calls)
+                if n in before:
+                    before[n]()
+            rc = real(olddirfd, oldpath, newdirfd, newpath, flags)
+            if n in after:
+                after[n]()
+            return rc
+
+        self.swap_calls = calls
+        return patch.object(qs, "_renameat2", lambda: renameat2)
+
+    def edit_before_the_swap(self, edit):
+        """Run *edit* in the last instant: after every look at the file, at
+        the system call that swaps the new text in."""
+        return self.at_the_swap(before={1: edit})
+
+    def assertBoth(self, text: str):
+        self.assertIn(self.FOLD, text, "the edit must survive")
+        self.assertIn("## Q-002 — still open  [resolved]", text)
+        self.assertIn("<!-- answer:11 -->", text)
+
+    # ── merged ──
+
+    def test_an_edit_after_the_read_is_merged_into_the_write(self):
+        with self.edit_after_the_read(lambda: edit_in_place(self.path, self.AFTER, self.FOLD)):
+            result = self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        self.assertIs(result, qs.ApplyResult.APPLIED)
+        self.assertBoth(self.read())
+
+    def test_the_merge_keeps_the_edited_text_byte_for_byte(self):
+        """Only the entry the store changed comes from the store."""
+        with self.edit_after_the_read(lambda: edit_in_place(self.path, self.AFTER, self.FOLD)):
+            self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        text = self.read()
+        edited = textwrap.dedent(self.QUEUE).replace(self.AFTER, self.AFTER + self.FOLD)
+        head = edited[: edited.index("## Q-002")]
+        self.assertTrue(text.startswith(head), "everything before Q-002 is the editor's text")
+
+    def test_an_edit_in_the_last_instant_is_merged_too(self):
+        if not _exchange_works(self.path.parent):
+            self.skipTest("this filesystem cannot exchange two names")
+        with self.edit_before_the_swap(lambda: edit_in_place(self.path, self.AFTER, self.FOLD)):
+            self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        self.assertBoth(self.read())
+
+    def test_edits_in_two_last_instants_are_both_merged(self):
+        if not _exchange_works(self.path.parent):
+            self.skipTest("this filesystem cannot exchange two names")
+        # Before the first swap in (call 1) and before the second (call 3; call
+        # 2 is the swap back that the first edit causes).
+        with self.at_the_swap(before={
+            1: lambda: edit_in_place(self.path, self.AFTER, self.FOLD),
+            3: lambda: edit_in_place(self.path, "# Questions\n", "Second edit.\n"),
+        }):
+            self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        text = self.read()
+        self.assertBoth(text)
+        self.assertIn("# Questions\nSecond edit.\n", text)
+        self.assertEqual(len(self.swap_calls), 5, "in, back, in, back, in")
+
+    def test_without_an_exchange_an_edit_after_the_read_is_still_merged(self):
+        with patch.object(qs, "_exchange", lambda a, b: False), \
+             self.edit_after_the_read(lambda: edit_in_place(self.path, self.AFTER, self.FOLD)):
+            self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        self.assertBoth(self.read())
+
+    def test_a_capture_materialized_after_an_edit_merges_it(self):
+        """``questions_git``'s path: compute in a capture, write later."""
+        store = self.store()
+        with store.capture() as cap:
+            store.apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        self.assertEqual(cap.bases[self.path], textwrap.dedent(self.QUEUE))
+        edit_in_place(self.path, self.AFTER, self.FOLD)          # the push takes seconds
+        self.assertEqual(store.materialize(cap), [self.path])
+        self.assertEqual(cap.merged, [self.path])
+        self.assertBoth(self.read())
+
+    def test_claims_made_by_hand_meanwhile_are_kept(self):
+        store = self.store()
+        store.claim(1, note="first")
+        ledger = store.claims_path
+
+        def hand_claim():
+            with open(ledger, "a", encoding="utf-8") as fh:
+                fh.write("- Q-099 · 2026-11-26T08:00:00Z · by hand\n")
+
+        real = qs.QuestionsStore._read_lines
+        done = []
+
+        def read_lines(s, path):
+            lines = real(s, path)
+            if Path(path) == ledger and not done and s._local.lock_depth:
+                done.append(True)
+                hand_claim()
+            return lines
+
+        with patch.object(qs.QuestionsStore, "_read_lines", read_lines):
+            ids = store.claim(1, note="second")
+        text = ledger.read_text(encoding="utf-8")
+        self.assertIn("by hand", text)
+        self.assertIn(f"- {ids[0]} · ", text)
+        self.assertIn("first", text)
+
+    def test_no_edit_no_merge(self):
+        store = self.store()
+        with store.capture() as cap:
+            store.apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        store.materialize(cap)
+        self.assertEqual(cap.merged, [])
+
+    # ── refused: the edit is kept, the error is loud ──
+
+    def test_an_edit_to_the_same_entry_is_refused_and_kept(self):
+        note = "Context added by hand.\n"
+        with self.edit_after_the_read(lambda: edit_in_place(self.path, "Body two.\n", note)):
+            with self.assertRaises(qs.ConcurrentEditError) as ctx:
+                self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        self.assertIn("Q-002", str(ctx.exception))
+        self.assertIn("kept", str(ctx.exception))
+        self.assertIsInstance(ctx.exception, qs.QuestionsStoreError,
+                              "callers that catch store errors catch this one")
+        text = self.read()
+        self.assertIn("Body two.\n" + note, text)
+        self.assertNotIn("<!-- answer:11 -->", text, "nothing of the write")
+        # What the listener does with a pending answer: try again.  It lands.
+        self.assertIs(self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl"),
+                      qs.ApplyResult.APPLIED)
+        self.assertIn("Body two.\n" + note, self.read())
+        self.assertIn("<!-- answer:11 -->", self.read())
+
+    def test_an_unmergeable_edit_in_the_last_instant_is_put_back(self):
+        if not _exchange_works(self.path.parent):
+            self.skipTest("this filesystem cannot exchange two names")
+        note = "Context added by hand.\n"
+        with self.edit_before_the_swap(lambda: edit_in_place(self.path, "Body two.\n", note)):
+            with self.assertRaises(qs.ConcurrentEditError) as ctx:
+                self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        self.assertIsNone(ctx.exception.rescued)
+        text = self.read()
+        self.assertIn("Body two.\n" + note, text, "the editor's text is back in the file")
+        self.assertNotIn("<!-- answer:11 -->", text)
+        leftovers = [p.name for p in self.path.parent.iterdir()
+                     if p.name.startswith(".") and p.name != qs.LOCK_FILENAME]
+        self.assertEqual(leftovers, [])
+
+    def test_an_editor_caught_between_its_truncate_and_its_write_keeps_its_file(self):
+        """Review finding 1.  An editor that saves in place has truncated the
+        file and not yet written it when the swap lands.  Its text must end
+        up in the queue file — it writes into the file it opened, so that very
+        file must be the one left in place — and nothing may be written over it."""
+        if not _exchange_works(self.path.parent):
+            self.skipTest("this filesystem cannot exchange two names")
+        edited = textwrap.dedent(self.QUEUE).replace(self.AFTER, self.AFTER + self.FOLD)
+        editor = {}
+
+        def truncate():
+            editor["fh"] = open(self.path, "w", encoding="utf-8", newline="")
+
+        with self.at_the_swap(before={1: truncate}):
+            with self.assertRaises(qs.ConcurrentEditError):
+                self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        # …and only now does the editor's write arrive.
+        editor["fh"].write(edited)
+        editor["fh"].close()
+        self.assertEqual(self.read(), edited, "the editor's save is the file")
+        # The answer was not written, so it is applied again — on top.
+        self.assertIs(self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl"),
+                      qs.ApplyResult.APPLIED)
+        self.assertBoth(self.read())
+
+    def test_an_editor_that_finishes_its_save_during_the_write_is_merged(self):
+        """The same editor, finishing while the store looks again."""
+        if not _exchange_works(self.path.parent):
+            self.skipTest("this filesystem cannot exchange two names")
+        edited = textwrap.dedent(self.QUEUE).replace(self.AFTER, self.AFTER + self.FOLD)
+        editor = {}
+
+        def truncate():
+            editor["fh"] = open(self.path, "w", encoding="utf-8", newline="")
+
+        def finish():
+            editor["fh"].write(edited)
+            editor["fh"].close()
+
+        with self.at_the_swap(before={1: truncate}, after={2: finish}):
+            self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        self.assertBoth(self.read())
+
+    def test_a_half_saved_file_is_not_merged(self):
+        """An editor mid-save, its text cut inside an entry the store does not
+        touch: merging would keep the half.  The write is refused instead, and
+        the editor's file — still being written — stays the queue file."""
+        edited = textwrap.dedent(self.QUEUE).replace("Body two.\n", "Body two, edited by hand.\n")
+        half = edited[: edited.index("edited by hand")]           # cut mid-line, in Q-002
+        editor = {}
+
+        def start_saving():
+            editor["fh"] = open(self.path, "w", encoding="utf-8", newline="")
+            editor["fh"].write(half)
+            editor["fh"].flush()
+
+        # A late answer to Q-001: the store changes Q-001 only.
+        with self.edit_after_the_read(start_saving):
+            with self.assertRaises(qs.ConcurrentEditError) as ctx:
+                self.store().apply_answer("Q-001", "late", "@hpl", 12, role="hpl")
+        self.assertIn("being saved", str(ctx.exception))
+        editor["fh"].write(edited[len(half):])
+        editor["fh"].close()
+        self.assertEqual(self.read(), edited)
+
+    def test_an_edit_that_never_stops_is_kept_and_the_write_gives_up(self):
+        if not _exchange_works(self.path.parent):
+            self.skipTest("this filesystem cannot exchange two names")
+        counter = iter(range(1, 100))
+
+        def edit():
+            edit_in_place(self.path, "# Questions\n", f"Edit {next(counter)}.\n")
+
+        forward = {n: edit for n in range(1, 2 * qs._PUT_ROUNDS, 2)}
+        with self.at_the_swap(before=forward):
+            with self.assertRaises(qs.ConcurrentEditError) as ctx:
+                self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        self.assertIn("kept changing", str(ctx.exception))
+        text = self.read()
+        self.assertIn(f"Edit {qs._PUT_ROUNDS}.", text, "every edit is in the file")
+        self.assertNotIn("<!-- answer:11 -->", text, "nothing of the write")
+        self.assertEqual(len(self.swap_calls), 2 * qs._PUT_ROUNDS)
+
+    def test_a_third_writer_during_the_swap_back_is_kept_beside_the_file(self):
+        """Within microseconds: one editor's save makes the store swap back,
+        and a second editor replaces the store's file before it can.  The
+        first editor's text is the queue file; the second's is kept beside it."""
+        if not _exchange_works(self.path.parent):
+            self.skipTest("this filesystem cannot exchange two names")
+
+        def third():
+            tmp = self.path.with_name("editor-two.tmp")
+            tmp.write_text("third writer's text\n", encoding="utf-8")
+            os.replace(tmp, self.path)
+
+        with self.at_the_swap(before={
+            1: lambda: edit_in_place(self.path, self.AFTER, self.FOLD),
+            2: third,
+        }):
+            with self.assertRaises(qs.ConcurrentEditError) as ctx:
+                self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        rescued = ctx.exception.rescued
+        self.assertIsNotNone(rescued)
+        self.assertIn(rescued.name, str(ctx.exception))
+        self.assertTrue(rescued.name.startswith("."), "a dotfile: never taken for a queue file")
+        self.assertEqual(rescued.read_text(encoding="utf-8"), "third writer's text\n")
+        self.assertIn(self.FOLD, self.read())
+
+    def test_two_rescues_in_one_second_do_not_collide(self):
+        a = self.path.with_name(".a.tmp")
+        b = self.path.with_name(".b.tmp")
+        a.write_text("one")
+        b.write_text("two")
+        first, second = qs._rescue(a, self.path), qs._rescue(b, self.path)
+        self.assertNotEqual(first, second)
+        self.assertEqual((first.read_text(), second.read_text()), ("one", "two"))
+
+    def test_a_file_removed_in_the_last_instant_is_not_put_back(self):
+        if not _exchange_works(self.path.parent):
+            self.skipTest("this filesystem cannot exchange two names")
+        with self.at_the_swap(before={1: lambda: self.path.unlink()}):
+            with self.assertRaises(qs.ConcurrentEditError) as ctx:
+                self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        self.assertIn("removed", str(ctx.exception))
+        self.assertFalse(self.path.exists())
+
+    def test_a_file_removed_meanwhile_is_not_written(self):
+        with self.edit_after_the_read(lambda: self.path.unlink()):
+            with self.assertRaises(qs.ConcurrentEditError) as ctx:
+                self.store().apply_answer("Q-002", "ok", "@hpl", 11, role="hpl")
+        self.assertIn("removed", str(ctx.exception))
+        self.assertFalse(self.path.exists())
+
+    def test_a_file_created_meanwhile_is_not_overwritten(self):
+        target = self.ws / "docs" / "questions" / "for-tech-lead.md"
+        mine = "# Tech lead\n\n## Q-005 — written by hand  [open]\n"
+
+        real = qs.QuestionsStore._put
+
+        def put(s, path, text, base=qs._UNREAD):
+            # Every read is done (the store saw no file); the write is next.
+            target.write_text(mine, encoding="utf-8")
+            return real(s, path, text, base)
+
+        with patch.object(qs.QuestionsStore, "_put", put):
+            with self.assertRaises(qs.ConcurrentEditError):
+                self.store().create_entry(title="from the tool", role="htl", routed_to="htl")
+        self.assertEqual(target.read_text(encoding="utf-8"), mine)
+
+    def test_a_file_that_appears_in_the_last_instant_is_not_overwritten(self):
+        if not _exchange_works(self.path.parent):
+            self.skipTest("this filesystem cannot exchange two names")
+        target = self.ws / "docs" / "questions" / "for-tech-lead.md"
+        mine = "# Tech lead\n\n## Q-005 — written by hand  [open]\n"
+        real_link = os.link
+        done = []
+
+        def link(src, dst):
+            if Path(dst) == target and not done:
+                done.append(True)
+                target.write_text(mine, encoding="utf-8")
+            return real_link(src, dst)
+
+        with patch.object(qs.os, "link", link):
+            with self.assertRaises(qs.ConcurrentEditError):
+                self.store().create_entry(title="from the tool", role="htl", routed_to="htl")
+        self.assertEqual(target.read_text(encoding="utf-8"), mine)
 
 
 if __name__ == "__main__":
