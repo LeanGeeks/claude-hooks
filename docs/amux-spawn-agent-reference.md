@@ -128,7 +128,7 @@ reboot is restarted **in place** — same name, same transcript, same model,
 effort and profile:
 
 ```bash
-amux-spawn resume <name> [--json] [--wait] [--timeout T] [-- "prompt"]
+amux-spawn resume <name> [--json] [--wait] [--timeout T] [--session-env K=V …] [-- "prompt"]
 ```
 
 - It resumes only a **terminated** session: tmux gone, or a session whose
@@ -139,6 +139,7 @@ amux-spawn resume <name> [--json] [--wait] [--timeout T] [-- "prompt"]
   `CLAUDE_CODE_CHILD_SESSION`, re-passes the `--pin-env` pairs, and adds
   `--model`/`--effort` only when amux's persisted `CC_FLAGS` lack them.
   `--yolo`, `--profile`, `--dir` and every pass-through flag are refused.
+  `--session-env` is the one exception: it is the caller's, for this launch.
 - Refused too: a missing transcript (the resume would be an empty, unrelated
   conversation) and a session with no model in either `CC_FLAGS`
   or the handle (it would run on the harness default). A missing effort is
@@ -198,6 +199,7 @@ Override with `--include-self` for testing only.
 | `--handle <name>` | `watch` | none | Watch specific handles (repeatable) |
 | `--force` | `rm` | off | Kill before reaping |
 | `--pin-env KEY=VALUE` | `spawn` (Claude) | none | Pin a compaction variable in the pane, over the profile; recorded for `resume`. Keys: `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` (repeatable) |
+| `--session-env KEY=VALUE` | `spawn`, `resume` (Claude) | none | Export an operator-environment variable in the pane for this launch only; never recorded, so pass it again on `resume`. Keys: `PATH`, `GOPATH`, `GOROOT`, `GOBIN`, `CARGO_HOME`, `RUSTUP_HOME`, `NVM_*`, `LANG`, `LC_ALL`, `LC_CTYPE`, `EDITOR`, `PYENV_ROOT`; a credential-like name is refused (the value is visible in `ps`). An empty value is allowed. Why: tmux gives a new session the `PATH` of the client that runs `new-session` (even over `new-session -e PATH=…`), so a caller with a thin `PATH` (a systemd unit) would hand it to the pane; the epic driver passes its environment snapshot this way (repeatable) |
 
 Model selection has its own three flags — use the `--flag=value` form:
 

@@ -489,6 +489,10 @@ class TestResumeFlagRefusals(unittest.TestCase):
             self._refused(
                 Path(d), ["--dir", "/elsewhere"], "workspace the session was spawned")
 
+    def test_session_env_refused_for_codex(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._refused(Path(d), ["--session-env", "PATH=/a"], "--session-env is for Claude sessions")
+
 
 # ── §7 coordination: lock, serialization, concurrent rejection ────────────────
 
@@ -1061,6 +1065,31 @@ class TestClaudeResume(_ClaudeResumeBase):
             "RESUME E-1: read x", "--resume", handle["session_id"],
         ])
 
+    def test_session_env_rides_the_resume_after_the_pins(self):
+        """Task 50-14: the caller's --session-env reaches `amux start` as --env, after the handle's
+        pins; the handle gains nothing."""
+        name, _handle = self.spawn_dead(
+            "drv", "--model=opus", "--effort=high", "--yolo",
+            "--pin-env", "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS=400000")
+        # The operator's PATH: it must still find `claude` (here the fake bin), as the real one does.
+        snap_path = f"{self.env.bin}:/usr/local/go/bin:/usr/bin:/bin"
+        proc = self.resume(name, "--json", "--session-env", f"PATH={snap_path}",
+                           "--session-env", "GOPATH=/home/u/go", "--", "RESUME E-1: read x")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.amux_starts(name)[-1], [
+            "start", name, "--no-attach",
+            "--env", "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS=400000",
+            "--env", f"PATH={snap_path}",
+            "--env", "GOPATH=/home/u/go",
+            "RESUME E-1: read x",
+        ])
+        # The restarted claude runs with them, whatever PATH amux-spawn itself had.
+        self.assertEqual(self.env.claude_calls()[-1]["session_env"],
+                         {"PATH": snap_path, "GOPATH": "/home/u/go"})
+        after = self.env.handle(name)
+        self.assertEqual(after["pinned_env"], {"CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS": "400000"})
+        self.assertNotIn("/usr/local/go/bin", json.dumps(after))
+
     def test_model_effort_passed_when_cc_flags_lack_them(self):
         """A session spawned before the normalisation: amux persisted only
         --dangerously-skip-permissions; the handle supplies model and effort."""
@@ -1236,6 +1265,11 @@ class TestClaudeResumeRefusals(_ClaudeResumeBase):
     def test_dash_prompt_refused(self):
         name, _handle = self.spawn_dead()
         self._refused(name, ["--", "--print hi"], "must not start with '-'")
+
+    def test_bad_session_env_refused(self):
+        name, _handle = self.spawn_dead()
+        self._refused(name, ["--session-env", "HOME=/x", "--", "go"], "--session-env cannot set")
+        self._refused(name, ["--session-env", "NVM_AUTH_HEADER=x", "--", "go"], "credential")
 
 
 # ── Hermeticity ───────────────────────────────────────────────────────────────

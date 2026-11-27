@@ -48,7 +48,8 @@ or uninstalled) no manifest is written or kept; `./install.sh --uninstall epic-d
 rest of the feature's files and leaves the run state in `~/.local/state/epic-driver/`.
 
 **Switch 2, `epic-driver enable <ledger>`.** Run it from your own interactive shell (it snapshots your `PATH`, Go,
-Rust and Node environment for the tick, which runs without a login shell):
+Rust and Node environment for the tick, which runs without a login shell; every session the tick spawns or resumes
+gets that snapshot, and so do the checks. Re-run `enable` after you change them):
 
 ```bash
 epic-driver validate tasks/037_image_optimization/ledger.yaml   # lint only, changes nothing
@@ -78,7 +79,9 @@ epic-driver disable                  # stop the timer and the inhibitor; session
 ```
 
 `disable` leaves driven sessions running in tmux and the state under `~/.local/state/epic-driver/` alone, so
-`enable` on the same ledger picks the run up again. To remove the feature itself, `./install.sh --uninstall epic-driver`
+`enable` on the same ledger picks the run up again. It does withdraw the Telegram messages of the run's alarms,
+including the ones still active (no tick will run to clear them), and its one notify names the alarms that were
+still active. To remove the feature itself, `./install.sh --uninstall epic-driver`
 (it stops, disables and removes the units and installed files, and never deletes `~/.local/state/epic-driver/`).
 
 After a reboot the user manager starts the enabled timer once you have unlocked the disk and logged in (lingering is
@@ -238,8 +241,10 @@ use `mark` for state the tick owns. Leave the pane's input line empty when you d
 
 An alarm is raised when the tick finds a condition (a step overdue, a session stuck, a check erroring, a
 stamp mismatch, ...) and cleared when the condition goes. Raising sends a Telegram notify that you must acknowledge,
-repeated every 4 hours while it stays active. Alarms and the `enable`/`disable` and phase-transition lines are the
-only notifies the driver sends. There is **no daily "alive" message** and no setting for one.
+repeated every 4 hours while it stays active. When an alarm clears, or a repeat replaces its message, the tick
+withdraws the old message (it then reads "Withdrawn", with the reason), so its reminders stop. Alarms and the
+`enable`/`disable` and phase-transition lines are the only notifies the driver sends. There is **no daily "alive"
+message** and no setting for one.
 
 The full catalogue, with when each alarm is raised and when it clears, is architecture
 [section 16.2](../tasks/50_epic_driver/architecture.md#162-catalogue). Everything the tick considers "not an alarm" is

@@ -836,6 +836,46 @@ class TestNotifyWorkspaceDir(QuestionsLibTestCase):
             self.assertEqual(a, b)
         self.assertEqual((e1.workspace_id, e1.root, e1.qid, e1.role), (e2.workspace_id, e2.root, e2.qid, e2.role))
 
+    def test_withdraw_takes_the_same_keyword(self):
+        """Task 50-14: the tick withdraws a cleared alarm's ack-notification in the epic workspace, with no
+        CLAUDE_PROJECT_DIR and PWD elsewhere."""
+        import inspect
+        params = inspect.signature(lib.withdraw).parameters
+        self.assertEqual(list(params), ["reason", "id", "message_id", "workspace_dir"])
+        self.assertEqual(params["workspace_dir"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIsNone(params["workspace_dir"].default)
+        elsewhere = tempfile.mkdtemp(prefix="qs-elsewhere-")
+        try:
+            sent, _c, _r = self._notify_capturing(
+                env={"PWD": elsewhere}, text="ALARM x", ack=True, workspace_dir=self.ws.workspace_dir)
+            self.assertTrue(sent["dispatched"], sent)
+            relay = MagicMock()
+            relay.cancel_message.return_value = {"final_text_shown": "edit"}
+            resolved = []
+            with patch.dict(os.environ, {"PWD": elsewhere}), \
+                 patch.object(roles_config, "load_bindings", return_value=_make_fake_bindings()), \
+                 patch.object(lib, "_client", return_value=relay), \
+                 patch.object(lib, "_resolve_workspace_dir", side_effect=lambda: resolved.append(1)), \
+                 patch.object(qll, "INDEX_PATH", self.index_path), \
+                 patch.object(qll, "_LOCK_PATH", self.index_lock):
+                os.environ.pop("CLAUDE_PROJECT_DIR", None)
+                result = lib.withdraw("alarm cleared", message_id=7001, workspace_dir=self.ws.workspace_dir)
+        finally:
+            shutil.rmtree(elsewhere, ignore_errors=True)
+        self.assertTrue(result["withdrawn"], result)
+        self.assertTrue(result["relay_cancelled"])
+        self.assertEqual(resolved, [])
+        self.assertEqual(relay.cancel_message.call_args.args[0], 7001)
+        self.assertIn("alarm cleared", relay.cancel_message.call_args.kwargs["final_text"])
+
+    def test_the_withdraw_tool_path_is_unchanged(self):
+        import ast
+        tree = ast.parse((_REPO_ROOT / "questions-mcp" / "server.py").read_text(encoding="utf-8"))
+        tool = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "withdraw")
+        call = next(n for n in ast.walk(tool) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute) and n.func.attr == "withdraw")
+        self.assertNotIn("workspace_dir", [k.arg for k in call.keywords])
+
 
 # ── Test: caps (brd D12) ──────────────────────────────────────────────────────
 

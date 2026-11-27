@@ -170,13 +170,10 @@ DUE_NOT_STARTED_TICKS = 2
 LOG_ROTATE_BYTES = 1024 * 1024
 LOG_KEEP = 3
 
-#: §21.2: the allowlisted keys of the operator's interactive environment.
-ENV_SNAPSHOT_KEYS = (
-    "PATH", "GOPATH", "GOROOT", "GOBIN", "CARGO_HOME", "RUSTUP_HOME",
-    "NVM_DIR", "NVM_BIN", "NVM_INC", "LANG", "LC_ALL", "LC_CTYPE", "EDITOR",
-    "PYENV_ROOT",
-)
-ENV_SNAPSHOT_PREFIXES = ("NVM_",)
+#: §21.2: the allowlisted keys of the operator's interactive environment. Owned by amux_spawn_lib
+#: (``--session-env`` accepts exactly these), so a snapshot key is always one a launch may pass (50-14).
+ENV_SNAPSHOT_KEYS = asl.SESSION_ENV_KEYS
+ENV_SNAPSHOT_PREFIXES = asl.SESSION_ENV_PREFIXES
 
 #: §5.2 startup_dialogs: the only keys the tick may send to a listed dialog.
 STARTUP_DIALOG_KEYS = ("Enter", "Escape")
@@ -278,6 +275,12 @@ INHIBIT_MODE = "block"
 INHIBIT_VERIFY_TRIES = 5             # `enable` polls the list this many times, 1 s apart
 #: §16.1: an active alarm repeats every 4 h once its nudge ladder is no longer live.
 ALARM_REPEAT_S = 4 * 3600
+#: 50-14: an alarm's relay message is withdrawn once it no longer stands for an active alarm (cleared,
+#: or superseded by a repeat), so the relay's nudge ladder (never-expiring, "4h*" repeating) stops. A
+#: failed withdrawal is tried again after 10 min, doubling, capped at 4 h (10, 20, 40, 80, 160, 240, 240
+#: min: about 13 h in all); given up after 8 attempts.
+WITHDRAW_RETRY_BASE_S = 600
+WITHDRAW_MAX_ATTEMPTS = 8
 NOTIFY_FAILURES_KEEP = 20            # §8: the last 20
 RUN_SUBJECT = "run"                  # the subject of the run-level alarms (§16.2)
 #: §16.2 in catalogue order: every alarm id the engine knows.
@@ -584,6 +587,12 @@ class World:
     def notify(self, text: str, *, role: Optional[str], ack: bool, workspace_dir: str) -> Dict[str, Any]:
         """``questions_mcp_lib.notify(text, role=…, ack=…, workspace_dir=…)`` in process (§16.4); never raises."""
         raise NotImplementedError("World.notify")
+
+    def withdraw_notify(self, message_id: int, reason: str, *, workspace_dir: str) -> Dict[str, Any]:
+        """``questions_mcp_lib.withdraw(reason, message_id=…, workspace_dir=…)`` in process: cancel an
+        ack-notification on the relay (its keyboard, its nudge ladder) and end it on the withdrawn text
+        (50-14). The result is ``questions_ops.withdraw``'s (``withdrawn``, ``error``, ``note``); never raises."""
+        raise NotImplementedError("World.withdraw_notify")
 
     def notify_index_ids(self) -> Optional[set]:
         """The message ids in the listener's index (``questions_listen_lib.read_index().messages``)."""
@@ -973,6 +982,16 @@ class RealWorld(World):
             return dict(qml.notify(text, role=role, ack=ack, workspace_dir=workspace_dir))
         except Exception as exc:  # noqa: BLE001 - a notify failure is a recorded fact, never a crash
             return {"dispatched": False, "message_id": None, "error": f"{type(exc).__name__}: {exc}"}
+
+    def withdraw_notify(self, message_id: int, reason: str, *, workspace_dir: str) -> Dict[str, Any]:
+        self.prepare_notify()
+        qml = self._qml
+        if qml is None:
+            return {"withdrawn": False, "message_id": message_id, "error": self._qml_error}
+        try:
+            return dict(qml.withdraw(reason, message_id=int(message_id), workspace_dir=workspace_dir))
+        except Exception as exc:  # noqa: BLE001 - a failed withdrawal is a recorded fact, never a crash
+            return {"withdrawn": False, "message_id": message_id, "error": f"{type(exc).__name__}: {exc}"}
 
     def notify_index_ids(self) -> Optional[set]:
         try:
@@ -5699,9 +5718,26 @@ def session_name_for(ledger: Ledger, key: str, gen: int, worker_dirs: Optional[D
     return session_name(os.path.basename(d.rstrip("/")), session_suffix(ledger.epic, role, step, gen))
 
 
-def spawn_args(ledger: Ledger, key: str, gen: int, directory: str, line: str) -> List[str]:
+def session_env_args(snapshot: Optional[Dict[str, str]]) -> List[str]:
+    """``--session-env K=V …`` for every snapshot key a launch may pass (§21.2, 50-14), sorted.
+
+    The pane of a session the tick launches would otherwise get the tick unit's PATH (tmux gives a new
+    session the PATH of the client that runs ``new-session``) and the tmux server's global values for
+    the rest, whoever started that server. A key ``--session-env`` would refuse (outside the allowlist,
+    a credential name, not a string) is left out rather than failing the launch."""
+    out: List[str] = []
+    for k in sorted(snapshot or {}):
+        v = (snapshot or {})[k]
+        if isinstance(v, str) and asl.session_env_key_allowed(k) and not is_secret_key(k):
+            out += ["--session-env", f"{k}={v}"]
+    return out
+
+
+def spawn_args(ledger: Ledger, key: str, gen: int, directory: str, line: str,
+               session_env: Optional[Dict[str, str]] = None) -> List[str]:
     """``spawn <suffix> --dir <dir> --yolo --model=<m> --effort=<e> [--profile <p>] --run-id <run_id>
-    [--pin-env K=V …] --detach -- "<line>"`` (item 5; amux-spawn normalises the ``=`` form, P0-3)."""
+    [--pin-env K=V …] [--session-env K=V …] --detach -- "<line>"`` (item 5; amux-spawn normalises the
+    ``=`` form, P0-3; ``session_env`` is the environment snapshot, 50-14)."""
     role_key, step = _role_of(key)
     role = ledger.roles[role_key]
     args = ["spawn", session_suffix(ledger.epic, role_key, step, gen), "--dir", directory, "--yolo",
@@ -5711,13 +5747,14 @@ def spawn_args(ledger: Ledger, key: str, gen: int, directory: str, line: str) ->
     args += ["--run-id", ledger.run_id]
     for k in sorted(role.pinned_env):
         args += ["--pin-env", f"{k}={role.pinned_env[k]}"]
-    return args + ["--detach", "--", line]
+    return args + session_env_args(session_env) + ["--detach", "--", line]
 
 
-def resume_args(name: str, line: str) -> List[str]:
-    """``resume <name> --json -- "<line>"``: amux-spawn splits the prompt off at its own ``--`` and
-    hands it to ``amux start`` as one trailing argv element, without ``--`` (§13.3 as amended)."""
-    return ["resume", name, "--json", "--", line]
+def resume_args(name: str, line: str, session_env: Optional[Dict[str, str]] = None) -> List[str]:
+    """``resume <name> --json [--session-env K=V …] -- "<line>"``: amux-spawn splits the prompt off at its
+    own ``--`` and hands it to ``amux start`` as one trailing argv element, without ``--`` (§13.3 as
+    amended); ``session_env`` as for :func:`spawn_args`."""
+    return ["resume", name, "--json", *session_env_args(session_env), "--", line]
 
 
 def reap_args(name: str) -> List[str]:
@@ -6401,7 +6438,8 @@ class _Dispatch:
 
     def __init__(self, ledger: Ledger, state: RunState, recon: ReconcileResult, readings: Readings,
                  now: datetime, paths: RunPaths, host: str, paused: bool,
-                 worker_dirs: Optional[Dict[str, str]]) -> None:
+                 worker_dirs: Optional[Dict[str, str]],
+                 session_env: Optional[Dict[str, str]] = None) -> None:
         self.ledger = ledger
         self.st: RunState = json.loads(json.dumps(state))
         self.recon = recon
@@ -6412,6 +6450,7 @@ class _Dispatch:
         self.host = host
         self.paused = paused
         self.worker_dirs = worker_dirs
+        self.session_env = dict(session_env or {})
         self.by_name = readings.by_name()
         self.plan = DispatchPlan()
         self.next_n = int(self.st.get("next_event_n") or 1)
@@ -6574,7 +6613,7 @@ class _Dispatch:
         if handoff:
             lead.append(EventItem(ITEM_HANDOFF, key, None, handoff))
         pe = self.build_event(key, name, VIA_SPAWN, lead + list(items), folded)
-        args = spawn_args(self.ledger, key, gen, directory, pe.line)
+        args = spawn_args(self.ledger, key, gen, directory, pe.line, self.session_env)
         taken = name in set(self.readings.amux_names) | set(self.readings.handle_names)
         now, host, stamp = self.now, self.host, self.stamp
         parked = list((old or {}).get("parked") or [])
@@ -6625,10 +6664,11 @@ class _Dispatch:
                 self.commit_only(f"spawn {name} refused: name in use", refuse)
                 return
             args = spawn_args(self.ledger, key, int(rec.get("gen") or 1), rec.get("dir") or
-                              session_dir_for(self.ledger, key, self.worker_dirs), line)
+                              session_dir_for(self.ledger, key, self.worker_dirs), line, self.session_env)
             effect = Effect(EFFECT_SPAWN, key, name, args=tuple(args), event=event)
         else:
-            effect = Effect(EFFECT_RESUME, key, name, args=tuple(resume_args(name, line)), event=event)
+            effect = Effect(EFFECT_RESUME, key, name, args=tuple(resume_args(name, line, self.session_env)),
+                            event=event)
 
         def mutate(st: RunState) -> None:
             r = (st.get("sessions") or {}).get(key)
@@ -6677,7 +6717,8 @@ class _Dispatch:
             r["last_event"] = pe.event
             entry["sends"] = [stamp]
         self.add(DispatchOp(label=f"resume {name} with {pe.event}", mutate=mutate,
-                            effect=Effect(EFFECT_RESUME, key, name, args=tuple(resume_args(name, pe.line)),
+                            effect=Effect(EFFECT_RESUME, key, name,
+                                          args=tuple(resume_args(name, pe.line, self.session_env)),
                                           event=pe.event),
                             files={pe.path: pe.text}, on_result=_launch_result(key, pe.event, VIA_RESUME)))
         self.sent.add(key)
@@ -7087,7 +7128,7 @@ def plan_dispatch(ledger: Ledger, state: RunState, recon: ReconcileResult, readi
                   now: datetime, *, paths: RunPaths, selection: Optional[Selection] = None,
                   check_outcomes: Iterable[CheckOutcome] = (), items: Iterable[EventItem] = (),
                   worker_dirs: Optional[Dict[str, str]] = None, host: Optional[str] = None,
-                  paused: bool = False) -> DispatchPlan:
+                  paused: bool = False, session_env: Optional[Dict[str, str]] = None) -> DispatchPlan:
     """Tick step 6–7 (§23): every event, send, launch, key, reap and ping of this pass, as ops.
 
     ``state`` is the reconciled state (``recon.state``, after checks and
@@ -7098,10 +7139,12 @@ def plan_dispatch(ledger: Ledger, state: RunState, recon: ReconcileResult, readi
     They merge into at most one event per session (§9.1, D2 step 6); every item
     is committed into an event this pass whatever the policy decides, since the
     reconcile emits some of them only once. ``paused``: events are written, no
-    effect is planned ("starts nothing", §18).
+    effect is planned ("starts nothing", §18). ``session_env``: the environment
+    snapshot (§21.2), passed to every spawn and resume as ``--session-env`` (50-14).
     """
     now = require_aware(now)
-    d = _Dispatch(ledger, state, recon, readings, now, paths, host or socket.gethostname(), paused, worker_dirs)
+    d = _Dispatch(ledger, state, recon, readings, now, paths, host or socket.gethostname(), paused, worker_dirs,
+                  session_env)
     all_items: List[EventItem] = []
     all_items += step_due_items(ledger, state, selection, worker_dirs)
     all_items += check_failed_items(ledger, check_outcomes)
@@ -8082,18 +8125,19 @@ class Notifier:
     def prefix(self, text: str) -> str:
         return f"[epic-driver {self.epic}] {text}"
 
-    def _call(self, text: str, ack: bool) -> Dict[str, Any]:
-        """``World.notify`` in a daemon thread joined with ``NOTIFY_TIMEOUT_S`` (the relay client has no
-        wall-clock limit of its own). On timeout the notify counts as failed and the pass goes on.
+    def _bounded(self, fn: Callable[[], Dict[str, Any]], on_timeout: Dict[str, Any]) -> Dict[str, Any]:
+        """``fn`` (a relay call through ``World``) in a daemon thread joined with ``NOTIFY_TIMEOUT_S`` (the
+        relay client has no wall-clock limit of its own). On timeout the call counts as failed
+        (``on_timeout`` plus the error) and the pass goes on.
 
-        The abandoned thread can still finish later: the message may then be sent although it is recorded
-        as failed (a repeat then follows at the next repeat time: at worst one duplicate). It is a daemon
-        thread, so it never holds the process open."""
+        The abandoned thread can still finish later: a notify may then be sent although it is recorded
+        as failed (a repeat then follows at the next repeat time: at worst one duplicate); a withdrawal is
+        simply tried again. It is a daemon thread, so it never holds the process open."""
         box: Dict[str, Any] = {}
 
         def run() -> None:
             try:
-                box["res"] = self.world.notify(text, role=self.role, ack=ack, workspace_dir=self.workspace)
+                box["res"] = fn()
             except BaseException as exc:  # noqa: BLE001 - handed to the caller below
                 box["exc"] = exc
 
@@ -8101,12 +8145,16 @@ class Notifier:
         t.start()
         t.join(NOTIFY_TIMEOUT_S)
         if t.is_alive():
-            return {"dispatched": False, "message_id": None,
-                    "error": f"notify timed out after {NOTIFY_TIMEOUT_S:g}s (it may still complete)"}
+            return dict(on_timeout, error=f"timed out after {NOTIFY_TIMEOUT_S:g}s (it may still complete)")
         exc = box.get("exc")
         if exc is not None:
-            raise exc        # as before the thread: ``RealWorld.notify`` never raises, so this is a bug or a kill
+            raise exc        # as before the thread: ``RealWorld`` never raises here, so this is a bug or a kill
         return dict(box.get("res") or {})
+
+    def _call(self, text: str, ack: bool) -> Dict[str, Any]:
+        return self._bounded(
+            lambda: self.world.notify(text, role=self.role, ack=ack, workspace_dir=self.workspace),
+            {"dispatched": False, "message_id": None})
 
     def send(self, what: str, text: str, *, ack: bool) -> Dict[str, Any]:
         res = self._call(text, ack)
@@ -8121,6 +8169,25 @@ class Notifier:
             pass
         if not ok:
             record_notify_failure(self.state, now, what, str(res.get("error") or "not dispatched"))
+        return res
+
+    def withdraw(self, what: str, message_id: int, reason: str) -> Dict[str, Any]:
+        """Withdraw one ack-notification (``World.withdraw_notify``, 50-14), logged like a notify; a
+        failure also goes to ``state.notify_failures``."""
+        res = self._bounded(
+            lambda: self.world.withdraw_notify(message_id, reason, workspace_dir=self.workspace),
+            {"withdrawn": False, "message_id": message_id})
+        now = require_aware(self.world.now())
+        ok = bool(res.get("withdrawn"))
+        line = (f"{iso(now)} withdraw {what} message_id={message_id} withdrawn={'yes' if ok else 'no'}"
+                + (f" error={res.get('error')}" if res.get("error") else "")
+                + (f" note={res.get('note')}" if res.get("note") else "") + "\n")
+        try:
+            _append_rotating(self.paths.notify_log, line)
+        except OSError:
+            pass
+        if not ok:
+            record_notify_failure(self.state, now, f"withdraw {what}", str(res.get("error") or "not withdrawn"))
         return res
 
 
@@ -8139,6 +8206,8 @@ class AlarmPass:
     cleared: List[str] = field(default_factory=list)
     deferred: List[str] = field(default_factory=list)     # due, but the pass deadline left no time
     failed: List[str] = field(default_factory=list)       # the notify did not go out
+    withdrawn: List[str] = field(default_factory=list)    # "<key> #<message_id>" withdrawn on the relay (50-14)
+    withdraw_failed: List[str] = field(default_factory=list)
 
 
 def alarm_text(epic: str, rec: Dict[str, Any]) -> str:
@@ -8185,7 +8254,99 @@ def repeat_due_at(rec: Dict[str, Any], index_ids: Optional[set]) -> Optional[dat
 def _new_alarm(cond: AlarmCondition, now: datetime) -> Dict[str, Any]:
     return {"id": cond.id, "subject": cond.subject, "detail": cond.detail, "raised_at": iso(now),
             "last_attempt_at": None, "last_sent_at": None, "message_id": None, "ladder_until": None,
-            "cleared_at": None, "cleared_by": None, "suppressed": False, "sends": 0, "last_error": None}
+            "cleared_at": None, "cleared_by": None, "suppressed": False, "sends": 0, "last_error": None,
+            "relay_messages": []}
+
+
+def _relay_message(mid: Any, sent_at: Optional[str]) -> Optional[Dict[str, Any]]:
+    try:
+        n = int(mid)
+    except (TypeError, ValueError):
+        return None
+    return {"message_id": n, "sent_at": sent_at, "attempts": 0, "retry_at": None, "last_error": None}
+
+
+def alarm_relay_messages(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The relay messages this alarm sent that are not withdrawn yet (50-14), kept in the record.
+
+    A record written before 50-14 has no list: its one ``message_id`` is taken as still open (nothing
+    ever withdrew it), so a cleared alarm from before the fix is withdrawn on the first pass after it."""
+    msgs = rec.get("relay_messages")
+    if not isinstance(msgs, list):
+        first = _relay_message(rec.get("message_id"), rec.get("last_sent_at"))
+        msgs = [first] if first is not None else []
+        rec["relay_messages"] = msgs
+    return msgs
+
+
+def stale_relay_messages(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The messages that no longer stand for an active alarm: all of a cleared alarm's, else every one
+    but the latest (``message_id``), which a repeat superseded. Each still has a live nudge ladder
+    until it is acknowledged or withdrawn (the relay sends an ack notify ``never_expires``)."""
+    msgs = [m for m in alarm_relay_messages(rec) if isinstance(m, dict) and isinstance(m.get("message_id"), int)]
+    if rec.get("cleared_at"):
+        return msgs
+    return [m for m in msgs if m["message_id"] != rec.get("message_id")]
+
+
+def withdraw_reason(epic: str, rec: Dict[str, Any]) -> str:
+    """The text a withdrawn alarm message ends on (under "Withdrawn")."""
+    head = f"[epic-driver {epic}] ALARM {rec.get('id')} {rec.get('subject')}"
+    if rec.get("cleared_at"):
+        how = "by mark" if rec.get("cleared_by") == "mark" else "the condition is gone"
+        return f"{head} cleared at {rec.get('cleared_at')} ({how})."
+    if rec.get("message_id") is None:
+        return f"{head} was raised again; this message is from an earlier time it was active."
+    return f"{head} is still active: this message is superseded by relay #{rec.get('message_id')}."
+
+
+def withdraw_stale_messages(state: RunState, notifier: Notifier, now: datetime, *,
+                            commit: Callable[[RunState], None], out: AlarmPass,
+                            superseded_only: bool = False) -> None:
+    """§16.1 as amended by 50-14: withdraw every :func:`stale_relay_messages` entry on the relay.
+
+    ``superseded_only``: leave cleared alarms alone (a pass that did not see every condition may not act
+    on a clear) and withdraw only the messages a repeat superseded, which is safe on any pass.
+
+    The attempt (``attempts``, ``retry_at``) is committed before the call; a success removes the entry, a
+    failure keeps it for its ``retry_at`` (10 min, doubling, capped at 4 h) and ends this step for the
+    pass (the relay is likely unreachable). After ``WITHDRAW_MAX_ATTEMPTS`` the entry is given up, logged.
+    A withdrawal is idempotent: an acknowledged or already cancelled message is left as it is."""
+    now = require_aware(now)
+    for key, rec in (state.get("alarms") or {}).items():
+        if superseded_only and rec.get("cleared_at"):
+            continue
+        for m in stale_relay_messages(rec):
+            retry_at = from_iso(m.get("retry_at"))
+            if retry_at is not None and now < retry_at:
+                continue
+            if not notifier.can_send():
+                return
+            mid = int(m["message_id"])
+            attempts = int(m.get("attempts") or 0) + 1
+            m["attempts"] = attempts
+            m["retry_at"] = iso(now + timedelta(
+                seconds=min(ALARM_REPEAT_S, WITHDRAW_RETRY_BASE_S * 2 ** (attempts - 1))))
+            commit(state)
+            res = notifier.withdraw(f"alarm {key}", mid, withdraw_reason(notifier.epic, rec))
+            msgs = alarm_relay_messages(rec)
+            if res.get("withdrawn"):
+                msgs.remove(m)
+                out.withdrawn.append(f"{key} #{mid}")
+                commit(state)
+                continue
+            m["last_error"] = str(res.get("error") or "not withdrawn")[-300:]
+            out.withdraw_failed.append(f"{key} #{mid}")
+            if attempts >= WITHDRAW_MAX_ATTEMPTS:
+                msgs.remove(m)
+                try:
+                    _append_rotating(notifier.paths.notify_log,
+                                     f"{iso(now)} withdraw alarm {key} message_id={mid} given up after "
+                                     f"{attempts} attempts\n")
+                except OSError:
+                    pass
+            commit(state)
+            return
 
 
 #: Steps whose cleared alarm becomes an ``alarm_cleared`` item for the driver (§9.1: "a driver step in
@@ -8207,7 +8368,7 @@ def _alarm_cleared_item(ledger: Optional[Ledger], state: RunState, rec: Dict[str
 def run_alarms(state: RunState, conditions: Iterable[AlarmCondition], notifier: Optional[Notifier],
                now: datetime, *, commit: Callable[[RunState], None], ledger: Optional[Ledger] = None,
                span_s: int = 0, index_ids: Optional[Callable[[], Optional[set]]] = None,
-               clear: bool = True) -> AlarmPass:
+               clear: bool = True, withdraw: bool = True) -> AlarmPass:
     """Tick step 8 (§16.1): raise new conditions, repeat active ones, clear vanished ones.
 
     A raise or a repeat is ``ack=True`` (P0-8). Each notify sits between two commits: the attempt
@@ -8215,8 +8376,11 @@ def run_alarms(state: RunState, conditions: Iterable[AlarmCondition], notifier: 
     between never sends it twice. A cleared record keeps ``cleared_at``; a cleared alarm whose
     subject is a driver step in flight or halted queues an ``alarm_cleared`` item for the next
     dispatch (``state.alarm_cleared_pending``). An alarm ``mark`` cleared while its condition still
-    holds (``suppressed``) is not raised again until the condition has gone once. ``notifier`` None:
-    compute only (``--dry-run``). ``clear`` False: raise only (the crash path of the tick).
+    holds (``suppressed``) is not raised again until the condition has gone once. Last, the relay
+    messages of cleared or repeated alarms are withdrawn (:func:`withdraw_stale_messages`, 50-14), so no
+    nudge ladder outlives what it stands for. ``notifier`` None: compute only (``--dry-run``). ``clear``
+    False: raise only (a partial pass, the crash path), and withdraw only superseded messages. ``withdraw``
+    False: withdraw nothing (the crash path: the next normal pass withdraws what this one leaves).
     """
     now = require_aware(now)
     alarms = state.setdefault("alarms", {})
@@ -8250,7 +8414,9 @@ def run_alarms(state: RunState, conditions: Iterable[AlarmCondition], notifier: 
         if first:
             if rec is not None and rec.get("suppressed"):
                 continue
+            carried = alarm_relay_messages(rec) if rec is not None else []   # still to withdraw (50-14)
             rec = _new_alarm(cond, now)
+            rec["relay_messages"] = carried
             alarms[key] = rec
             out.raised.append(key)
         else:
@@ -8269,15 +8435,21 @@ def run_alarms(state: RunState, conditions: Iterable[AlarmCondition], notifier: 
         rec["sends"] = int(rec.get("sends") or 0) + 1
         if res.get("dispatched"):
             sent = require_aware(notifier.world.now())
+            msgs = alarm_relay_messages(rec)          # before message_id moves on: a legacy record's one
             rec.update(last_sent_at=iso(sent), message_id=res.get("message_id"), last_error=None,
                        ladder_until=iso(sent + timedelta(seconds=span_s)) if res.get("message_id") is not None
                        else None)
+            new = _relay_message(res.get("message_id"), iso(sent))
+            if new is not None:
+                msgs.append(new)
         else:
             rec["last_error"] = str(res.get("error") or "not dispatched")[-300:]
             out.failed.append(key)
         if not first:
             out.repeated.append(key)
         commit(state)
+    if withdraw and notifier is not None:
+        withdraw_stale_messages(state, notifier, now, commit=commit, out=out, superseded_only=not clear)
     return out
 
 
@@ -8640,7 +8812,7 @@ def tick_pass(world: World, active: Dict[str, Any], paths: RunPaths, *, environ:
     else:
         plan = plan_dispatch(ledger, s, recon, readings, now_d, paths=paths, selection=sel,
                              check_outcomes=outcomes, items=pending_items, worker_dirs=wdirs,
-                             paused=dispatch_paused)
+                             paused=dispatch_paused, session_env=snapshot)
     if dry_run:
         result.ops = [op.label + (f" [{op.effect.kind}]" if op.effect.kind != EFFECT_NONE else "")
                       for op in plan.ops]
@@ -8684,7 +8856,9 @@ def tick_pass(world: World, active: Dict[str, Any], paths: RunPaths, *, environ:
         _tick_log(paths, now, f"pass {s['tick_seq']} ok in {result.elapsed_s:.0f}s: {len(result.ops)} op(s)"
                               + (f", {len(result.skipped_ops)} left for the next pass" if result.skipped_ops else "")
                               + f", {len(result.checks)} check(s); alarms +{len(a.raised)} ~{len(a.repeated)} "
-                                f"-{len(a.cleared)}" + (f"; paused" if paused else "")
+                                f"-{len(a.cleared)}"
+                              + (f"; {len(a.withdrawn)} alarm message(s) withdrawn" if a.withdrawn else "")
+                              + (f"; paused" if paused else "")
                               + "".join(f"; {n}" for n in result.notes))
     return result
 
@@ -8716,7 +8890,7 @@ def record_tick_error(world: World, active: Dict[str, Any], paths: RunPaths, err
     if not notifier.workspace:
         notifier = None
     run_alarms(state, [AlarmCondition("tick_error", RUN_SUBJECT, error[-300:])], notifier, now,
-               commit=commit, ledger=ledger, clear=False)
+               commit=commit, ledger=ledger, clear=False, withdraw=False)
     commit(state)
 
 
@@ -9417,8 +9591,35 @@ def _enable_write_and_start(world: World, ledger: Ledger, paths: RunPaths, point
     save_state(paths.state, state)
 
 
+def withdraw_on_disable(state: RunState, notifier: Notifier) -> List[str]:
+    """``disable`` (operator decision 2026-11-27, 50-14 fix round 1): no tick will run to clear or withdraw
+    anything, so every relay message still listed is withdrawn now, an active alarm's included, through the
+    same cancel path. Returns the keys of the alarms that were still active. A failure is logged (notify.log,
+    ``notify_failures``) and keeps its entry; nothing retries it until the run is enabled again."""
+    open_keys: List[str] = []
+    now = require_aware(notifier.world.now())
+    for key, rec in sorted((state.get("alarms") or {}).items()):
+        active = not rec.get("cleared_at")
+        if active:
+            open_keys.append(key)
+        for m in [m for m in alarm_relay_messages(rec)
+                  if isinstance(m, dict) and isinstance(m.get("message_id"), int)]:
+            head = f"[epic-driver {notifier.epic}] ALARM {rec.get('id')} {rec.get('subject')}"
+            reason = (f"{head}: epic-driver was turned off at {iso(now)} with this alarm still active."
+                      if active else withdraw_reason(notifier.epic, rec))
+            m["attempts"] = int(m.get("attempts") or 0) + 1
+            res = notifier.withdraw(f"alarm {key}", int(m["message_id"]), reason)
+            if res.get("withdrawn"):
+                alarm_relay_messages(rec).remove(m)
+            else:
+                m["last_error"] = str(res.get("error") or "not withdrawn")[-300:]
+    return open_keys
+
+
 def cmd_disable(world: World, *, out: Any, err: Any) -> int:
-    """``disable``: stop and disable the timer and the inhibitor; sessions and state untouched; one notify."""
+    """``disable``: stop and disable the timer and the inhibitor; sessions and state untouched; the relay
+    messages of the run's alarms withdrawn (:func:`withdraw_on_disable`); one notify, naming the alarms that
+    were still active."""
     active = read_active()
     if active is None:
         print("epic-driver: not enabled", file=out)
@@ -9436,7 +9637,12 @@ def cmd_disable(world: World, *, out: Any, err: Any) -> int:
             notifier = Notifier(world, paths, state, workspace=str(active.get("workspace") or ""),
                                 role=active.get("notify_role"), epic=epic)
             if notifier.workspace:
-                notifier.send("heartbeat disable", notifier.prefix(f"epic-driver off for {epic}"), ack=False)
+                open_keys = withdraw_on_disable(state, notifier)
+                save_state(paths.state, state)
+                text = f"epic-driver off for {epic}"
+                if open_keys:
+                    text += f"; alarms still active: {', '.join(open_keys)}"
+                notifier.send("heartbeat disable", notifier.prefix(text), ack=False)
             save_state(paths.state, state)
     if not res.ok:
         print(f"epic-driver disable: systemctl --user disable --now failed: {_cmd_text(res)}", file=err)

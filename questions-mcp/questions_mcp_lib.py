@@ -787,14 +787,19 @@ def withdraw(
     reason: str,
     id: Optional[str] = None,  # noqa: A002 — the tool's public argument name
     message_id: Optional[int] = None,
+    *,
+    workspace_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Withdraw a question that has become moot (epic 46).
 
     Thin wrapper: the operation is ``questions_ops.withdraw``, the same function
-    ``claude-questions --withdraw`` calls.
+    ``claude-questions --withdraw`` calls.  ``workspace_dir`` is keyword-only,
+    as for :func:`notify`: ``None`` (the MCP tool's only form) resolves it per
+    call as today; the epic driver's tick names the epic workspace when it
+    withdraws a cleared alarm's notification (epic 50, task 50-14).
     """
     return qops.withdraw(
-        _resolve_workspace_dir(),
+        workspace_dir if workspace_dir is not None else _resolve_workspace_dir(),
         qid=(id or "").strip() or None,
         message_id=message_id,
         reason=reason,

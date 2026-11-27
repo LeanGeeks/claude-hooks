@@ -596,6 +596,33 @@ PINNABLE_ENV_KEYS = (
     "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS",
 )
 
+# The environment keys ``spawn``/``resume --session-env KEY=VALUE`` accept
+# (epic 50, task 50-14): the operator-environment allowlist the epic driver
+# snapshots at ``enable`` (epic-50 architecture §21.2) and hands to every
+# session it launches. They are exported in the pane (``amux --env``), so they
+# override whatever the tmux server's global environment says and whatever PATH
+# the creating client had (tmux gives a new session the PATH of the unattached
+# client that runs ``new-session``, even over ``new-session -e PATH=``). Never
+# recorded in the handle: each launch passes the caller's current values.
+# Non-secret by construction (ps-visible, like ``--pin-env``); amux-spawn also
+# refuses any key its ``is_secret_key`` flags.
+SESSION_ENV_KEYS = (
+    "PATH", "GOPATH", "GOROOT", "GOBIN", "CARGO_HOME", "RUSTUP_HOME",
+    "NVM_DIR", "NVM_BIN", "NVM_INC", "LANG", "LC_ALL", "LC_CTYPE", "EDITOR",
+    "PYENV_ROOT",
+)
+SESSION_ENV_PREFIXES = ("NVM_",)
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def session_env_key_allowed(key: str) -> bool:
+    """Is *key* one ``--session-env`` may set? (:data:`SESSION_ENV_KEYS`, or a
+    :data:`SESSION_ENV_PREFIXES` key that is a plain shell identifier)."""
+    if not isinstance(key, str) or not _ENV_NAME_RE.match(key):
+        return False
+    return key in SESSION_ENV_KEYS or key.startswith(SESSION_ENV_PREFIXES)
+
+
 # Fields added by the epic-20 migration. A legacy handle has none of them; the
 # accessors below supply the documented defaults instead of rewriting the file.
 HANDLE_FIELDS_ADDED_20_01 = (

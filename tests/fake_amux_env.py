@@ -767,7 +767,8 @@ FAKE_CLAUDE = r'''#!/usr/bin/env python3
 """Fake `claude` (task 50-01) — records argv/env, writes the transcript.
 
 The argv amux built reaches this script verbatim; it is appended (with the cwd
-and every ANTHROPIC_*/CLAUDE_* variable of the pane) to $CLAUDE_ARGV_LOG. The
+and every ANTHROPIC_*/CLAUDE_* variable of the pane, plus its PATH and GOPATH
+under "session_env", task 50-14) to $CLAUDE_ARGV_LOG. The
 session id comes from --session-id (first start) or --resume (restart), and
 the transcript is the path Claude Code would write:
 $HOME/.claude/projects/<cwd with / and . as ->/<sid>.jsonl.
@@ -791,7 +792,9 @@ if log:
     env = {k: v for k, v in os.environ.items()
            if k.startswith(("ANTHROPIC_", "CLAUDE_"))}
     with open(log, "a") as f:
-        f.write(json.dumps({"argv": argv, "cwd": cwd, "env": env}) + "\n")
+        session_env = {k: os.environ[k] for k in ("PATH", "GOPATH") if k in os.environ}
+        f.write(json.dumps({"argv": argv, "cwd": cwd, "env": env,
+                            "session_env": session_env}) + "\n")
 
 sid = None
 for i, tok in enumerate(argv[:-1]):

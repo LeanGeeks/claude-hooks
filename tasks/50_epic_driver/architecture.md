@@ -447,7 +447,9 @@ version 1:
   "limits": {"claude-opus-5-5": {"until": "2026-11-24T15:00:00Z", "source": "reset", "ladder_step": 0}},
   "alarms": {
     "delivery_deferred:E-40": {"id": "delivery_deferred", "subject": "E-40", "raised_at": "…",
-      "last_sent_at": "…", "message_id": 8812, "ladder_until": "…", "cleared_at": null, "sends": 1}
+      "last_sent_at": "…", "message_id": 8812, "ladder_until": "…", "cleared_at": null, "sends": 1,
+      "relay_messages": [{"message_id": 8812, "sent_at": "…", "attempts": 0, "retry_at": null,
+                          "last_error": null}]}
   },
   "phases": {"announced": ["M1"]},
   "notify_failures": [{"at": "…", "what": "alarm listener_down", "error": "…"}],
@@ -466,6 +468,8 @@ Rules:
   exists only between the pass that saw the question resolved and that commit (§6.2, 50-13).
 - `notify_failures` keeps the last 20. `outbox` keeps unconfirmed entries and entries awaiting a verdict; completed
   entries move to `logs/tick.log`.
+- `alarms[*].relay_messages` (50-14) lists the relay messages the alarm sent that are not withdrawn yet (§16.1); a
+  record from before 50-14 has none and reads as `[message_id]`.
 - **`mark <step> reset`**: status → `pending` (due is recomputed), `attempts` → 0, `inflight`, `last_verdict` and the
   check counters cleared, unconfirmed outbox entries for the step cancelled; sessions untouched; the step's alarms
   clear. **`mark <step> done`**: status `done` (recurring: the occurrence), `done_at` = now, `by: operator`, inflight
@@ -731,6 +735,12 @@ All from ground truth, each pass, for every session record and every handle of t
 - **`--pin-env KEY=VALUE`** (repeatable, Claude only, keys in `PINNABLE_ENV_KEYS =
   ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS")`; any other key is refused): forwarded
   to amux as `--env KEY=VALUE`.
+- **`--session-env KEY=VALUE`** (50-14; repeatable, Claude only, on `spawn` and `resume`; keys in
+  `SESSION_ENV_KEYS` (§21.2's list) or `NVM_*`, a plain shell name, never one `is_secret_key` flags; an empty value
+  allowed): forwarded to amux as `--env KEY=VALUE` after the `--pin-env` pairs, so amux exports it in the pane.
+  **Not recorded** in the handle: each launch passes the caller's current values. Needed because tmux gives a new
+  session the `PATH` of the unattached client that runs `new-session` (even over `new-session -e PATH=`), and the
+  other keys from the server's global environment.
 - **New handle fields**, added to `HANDLE_FIELDS` with a comment block like the epic-20/37 ones:
 
   | Field | Type | Written by | Meaning |
@@ -758,12 +768,14 @@ All from ground truth, each pass, for every session record and every handle of t
 `amux-spawn resume <handle> [--json] [--wait] [--timeout T] [-- "<prompt>"]`, Claude handles:
 
 1. Refuse before any lock: `--yolo`, `--profile`, `--dir`, and any pass-through flag (the handle decides model,
-   effort and profile). The Codex branch keeps its own validation unchanged.
+   effort and profile). `--session-env` (§13.1, 50-14) is accepted and validated here. The Codex branch keeps its
+   own validation and refuses `--session-env`.
 2. Under `SpawnLock`: the handle exists and is Claude; the derived state is `terminated` (tmux gone, or pane dead —
    then the dead tmux session is removed first); the transcript file exists (**refuse when missing**).
 3. Environment: export `resolve_profile(handle.profile)` if set; `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1`; remove
    `CLAUDE_CODE_CHILD_SESSION`.
-4. Command: `amux start <name> --no-attach [--env K=V …] [--model M] [--effort E] [<prompt>]` — the prompt as one
+4. Command: `amux start <name> --no-attach [--env K=V …] [--model M] [--effort E] [<prompt>]` (the `--env` pairs:
+   the handle's `pinned_env`, then the `--session-env` pairs) — the prompt as one
    trailing argv element, **without `--`** (50-01 verified: amux 0.3.0's `cmd_start` keeps a `--` in the inline args of
    an interactive Claude session and appends `--resume` after it, which would start a fresh conversation).
    `--model`/`--effort` are added **only when the persisted `CC_FLAGS` (`parent_cc_flags(name)`) lack them** and the
@@ -881,6 +893,19 @@ cleared. State: `state.alarms["<id>:<subject>"]`.
   schedule)`. (50-08 confirms against the listener code whether an acknowledged message leaves the index; if it does
   not, the span alone decides.)
 - **Clear** ⇒ the record keeps `cleared_at`; no notify, except `alarm_cleared` events to the driver (§9.1).
+- **Withdraw** (50-14) ⇒ an ack notify is a relay question that never expires, on the workspace's nudge ladder (a
+  `*` rung repeats for ever), so it keeps nudging until it is acknowledged or cancelled. The record lists its
+  messages (`relay_messages`, §8); each pass, after the raises and repeats, the tick withdraws every message that no
+  longer stands for an active alarm (all of a cleared alarm's, else every one but the latest, which a repeat
+  superseded) with `questions_mcp_lib.withdraw(reason, message_id=…, workspace_dir=<workspace>)` (the questions
+  tool's own withdrawal: the relay cancel retires the keyboard and the ladder; the chat shows "Withdrawn" and the
+  reason). The attempt is committed before the call; a failure is logged like a failed notify, retried after
+  10 min doubling to 4 h, given up after 8 attempts, and ends the step for that pass. Not on `--dry-run`, not on
+  the crash path (the next normal pass withdraws what it left), not past the pass deadline; a partial pass (one
+  that may not clear) withdraws only superseded messages. An acknowledged message is left as it is (the relay
+  reports `already_closed`). The CLI's own `stamp_mismatch` path (§17) keeps the same list and withdraws a
+  superseded message after its repeat. **`disable`** (operator, 2026-11-27) withdraws every listed message, an
+  active alarm's included, since no tick will run to do it; its one notify names the alarms still active.
 - **Notify failure** ⇒ `logs/notify.log`, `state.notify_failures`, and the `status` screen. Never retried in a loop:
   the next repeat time retries.
 
@@ -935,7 +960,8 @@ from `CLAUDE_PROJECT_DIR`/`PWD`); 50-08 adds it with a test that the MCP tool's 
 
 ### 16.5 Heartbeats (`ack=False`)
 
-- `enable` and `disable`: one line each.
+- `enable` and `disable`: one line each (`disable`'s names the alarms still active, whose messages it withdrew,
+  §16.1).
 - A phase transition: "phase E1 done; next: S0 (n steps)".
 - Nothing else. There is **no daily alive line and no flag for one** (P0-11, operator: "No daily line"). Between
   phase transitions and alarms the operator reads `epic-driver status` (`last_tick_at`, the last tick error, §20).
@@ -975,7 +1001,7 @@ Tests import the repo copies directly and set `EPIC_DRIVER_ALLOW_UNSTAMPED=1`; t
 ```
 epic-driver validate <ledger>                      lint only; exit 0/1
 epic-driver enable <ledger> [--login-days N]       §18.1; exit 0, or 3 with the failed gate
-epic-driver disable                                stop timer + inhibitor; sessions and state untouched; one notify
+epic-driver disable                                stop timer + inhibitor; sessions and state untouched; alarm messages withdrawn; one notify
 epic-driver pause [--reason TEXT] | resume         the pause file; the tick still watches and alarms, starts nothing
 epic-driver status [--json]                        §20
 epic-driver tick [--dry-run]                       one pass (the unit runs this); --dry-run computes and prints, writes nothing
@@ -1098,7 +1124,11 @@ Each tick, before any spawn:
 keys present in its environment: `PATH`, `GOPATH`, `GOROOT`, `GOBIN`, `CARGO_HOME`, `RUSTUP_HOME`, `NVM_DIR`,
 `NVM_BIN`, `NVM_INC`, every other `NVM_*`, `LANG`, `LC_ALL`, `LC_CTYPE`, `EDITOR`, `PYENV_ROOT` (*default list*, a
 constant `ENV_SNAPSHOT_KEYS` in the lib; `VIRTUAL_ENV` is left out on purpose, and nothing matching amux-spawn's
-`is_secret_key` is ever written). It is used to start the tmux server (§21.1) and as the checks' `PATH` (§7.2). `SSH_AUTH_SOCK` is
+`is_secret_key` is ever written). It is used to start the tmux server (§21.1), as the checks' `PATH` (§7.2), and
+**on every spawn and resume** as `--session-env` pairs (§13.1, 50-14): starting the server with it is not enough,
+because tmux takes a new pane's `PATH` from the creating client (amux under the tick unit, with the unit's
+`PATH`), and a server the operator started has his environment of that day, not the snapshot. The
+constant lives in `amux_spawn_lib` (`SESSION_ENV_KEYS`), so a snapshot key is always one a launch may pass. `SSH_AUTH_SOCK` is
 never snapshotted: the tick unsets it when the socket does not exist (keys have no passphrase).
 
 ## 22. Unit files and the installer feature

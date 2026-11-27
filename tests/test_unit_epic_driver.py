@@ -3543,7 +3543,7 @@ class _Disp(_Recon):
         return self.session(st, key=key, name=name, entries=entries, events=events, **kw)
 
     def tick(self, L, st, *, items=(), crash_at=None, crash_mode="after", worker_dirs=None, paused=False,
-             advance=None):
+             advance=None, session_env=None):
         """One pass: readings → reconcile → schedule → plan → execute; ``crash_at`` kills it at a commit.
 
         Returns ``(persisted state, plan, recon, commits)``; the persisted state is
@@ -3559,7 +3559,7 @@ class _Disp(_Recon):
         edl.advance_schedule(L, s, now)
         sel = edl.select(L, s, now, paused=paused)
         plan = edl.plan_dispatch(L, s, res, readings, now, paths=self.paths, selection=sel, items=items,
-                                 host="ws", paused=paused, worker_dirs=worker_dirs)
+                                 host="ws", paused=paused, worker_dirs=worker_dirs, session_env=session_env)
         commits = []
 
         def commit(x):
@@ -5638,6 +5638,8 @@ class TickWorld(DispatchWorld):
         self.busctl_moves = True
         self.notifies = []                 # dicts: text, role, ack, workspace_dir, at
         self.notify_ok = True
+        self.withdrawals = []              # dicts: message_id, reason, workspace_dir, at (50-14)
+        self.withdraw_ok = True
         self.next_mid = 9000
         self.index = set()
         self.settings = {"nudge": "1h", "sync": "commit"}
@@ -5731,6 +5733,15 @@ class TickWorld(DispatchWorld):
         if ack:
             self.index.add(str(self.next_mid))
         return {"dispatched": True, "message_id": self.next_mid}
+
+    def withdraw_notify(self, message_id, reason, *, workspace_dir):
+        self._cost("withdraw_notify")
+        self.withdrawals.append({"message_id": message_id, "reason": reason, "workspace_dir": workspace_dir,
+                                 "at": self.clock})
+        if not self.withdraw_ok:
+            return {"withdrawn": False, "message_id": message_id, "relay_cancelled": False,
+                    "error": "relay cancel failed: relay down.  Run the withdrawal again to retry."}
+        return {"withdrawn": True, "message_id": message_id, "relay_cancelled": True}
 
     def notify_index_ids(self):
         return set(self.index)
@@ -6197,6 +6208,61 @@ class TestStamps(_Tick):
             self.mismatch_at(14.1, ["amux_spawn_lib.py"])
             self.assertEqual(len(calls), 2)
 
+    # -- 50-14 fix round 1: stamp_mismatch keeps the per-alarm message list ------------------------------
+
+    def mismatch_with(self, hours, sent, withdrawn, withdraw_ok=True):
+        stamp = edl.iso(T("2026-11-24T10:00:00Z") + timedelta(hours=hours))
+
+        def notify(text, **kw):
+            sent.append(500 + len(sent) + 1)
+            return {"dispatched": True, "message_id": sent[-1]}
+
+        def withdraw(reason, *, message_id, workspace_dir):
+            withdrawn.append((message_id, reason, workspace_dir))
+            return {"withdrawn": withdraw_ok, "message_id": message_id,
+                    **({} if withdraw_ok else {"error": "relay cancel failed: relay down"})}
+        with mock.patch.object(CLI, "_now_iso", lambda: stamp):
+            return CLI.tick_stamp_mismatch("x changed", self.env, notify=notify, withdraw=withdraw,
+                                           err=io.StringIO(), mismatched=["amux_spawn_lib.py"])
+
+    def test_stamp_mismatch_repeats_withdraw_the_superseded_message(self):
+        self.enable()
+        sent, withdrawn = [], []
+        self.mismatch_with(0, sent, withdrawn)
+        self.mismatch_with(4.1, sent, withdrawn)                  # the first repeat: 502 supersedes 501
+        self.assertEqual(sent, [501, 502])
+        self.assertEqual([(w[0], w[2]) for w in withdrawn], [(501, str(self.ws))])
+        self.assertIn("superseded by relay #502", withdrawn[0][1])
+        rec = self.state()["alarms"]["stamp_mismatch:run"]
+        self.assertEqual([m["message_id"] for m in rec["relay_messages"]], [502])
+        self.assertIn("withdraw alarm stamp_mismatch:run message_id=501 withdrawn=yes", self.rp.notify_log.read_text())
+
+    def test_stamp_mismatch_messages_left_open_are_all_withdrawn_once_the_stamps_agree(self):
+        """Fails without the list: the CLI overwrote message_id, so only the last message was ever withdrawn."""
+        self.enable()
+        sent, withdrawn = [], []
+        self.mismatch_with(0, sent, withdrawn, withdraw_ok=False)
+        self.mismatch_with(4.1, sent, withdrawn, withdraw_ok=False)
+        self.assertEqual(len(withdrawn), 1)                       # tried once, failed: left for the engine
+        rec = self.state()["alarms"]["stamp_mismatch:run"]
+        self.assertEqual([m["message_id"] for m in rec["relay_messages"]], [501, 502])
+        self.world.clock = T("2026-11-24T14:30:00Z")              # past the failed attempt's retry_at
+        self.assertEqual(self.run_pass(), 0, self.last_err)       # the stamps agree again: the alarm clears
+        self.assertEqual(sorted(x["message_id"] for x in self.world.withdrawals), [501, 502])
+        self.assertEqual(self.state()["alarms"]["stamp_mismatch:run"]["relay_messages"], [])
+
+    def test_a_stamp_mismatch_raise_carries_a_cleared_records_messages(self):
+        self.enable()
+        st = self.state()
+        st["alarms"]["stamp_mismatch:run"] = {"id": "stamp_mismatch", "subject": "run", "message_id": 400,
+                                              "cleared_at": "2026-11-24T09:00:00Z"}
+        self.save(st)
+        sent, withdrawn = [], []
+        self.mismatch_with(0, sent, withdrawn)
+        self.assertEqual([w[0] for w in withdrawn], [400])         # the earlier episode's message
+        self.assertEqual([m["message_id"] for m in self.state()["alarms"]["stamp_mismatch:run"]["relay_messages"]],
+                         [501])
+
     def test_the_notify_import_closure_covers_what_questions_mcp_lib_really_imports(self):
         """Derive the project modules ``questions_mcp_lib`` imports, transitively, from its source (every
         import statement, nested ones too) and assert ``NOTIFY_IMPORT_CLOSURE`` lists them all."""
@@ -6376,6 +6442,148 @@ class TestTmuxServer(_Tick):
         self.assertEqual(self.run_pass(), 0, self.last_err)
         w = self.world
         self.assertEqual((w.spawns, w.resumes, w.sends, w.keys, w.reaps), ([], [], [], [], []))
+
+
+# -- 50-14 D-1: every launch carries the environment snapshot (§21.2) ----------------------
+
+def _session_env_pairs(args):
+    return [args[i + 1] for i, tok in enumerate(args) if tok == "--session-env"]
+
+
+SNAP = {"PATH": "/home/x/.local/bin:/usr/local/go/bin:/home/x/.cargo/bin:/usr/bin:/bin", "GOPATH": "/home/x/go",
+        "NVM_CD_FLAGS": "", "LANG": "en_US.UTF-8"}
+SNAP_PAIRS = ["GOPATH=/home/x/go", "LANG=en_US.UTF-8", "NVM_CD_FLAGS=",
+              "PATH=/home/x/.local/bin:/usr/local/go/bin:/home/x/.cargo/bin:/usr/bin:/bin"]
+
+
+class TestSessionEnvironment(_Tick):
+    """The live rig's g3..g5 ran on the unit's PATH: tmux gives a new session the PATH of the client that runs
+    `new-session` (here amux under the tick unit), so a server started with the snapshot does not help, and an
+    operator-started server's global environment is not the snapshot either. Every spawn and resume the tick
+    makes therefore passes the snapshot as `--session-env`, which amux exports in the pane."""
+
+    def test_a_spawn_into_an_existing_server_carries_the_snapshot(self):
+        self.enable()
+        edl.write_env_snapshot(self.rp, SNAP)
+        self.assertEqual(self.run_pass(), 0, self.last_err)
+        self.assertEqual(self.world.runs, [])                      # the server existed: nothing started
+        self.assertEqual(len(self.world.spawns), 1)
+        args = self.world.spawns[0]
+        self.assertEqual(_session_env_pairs(args), SNAP_PAIRS)
+        self.assertEqual(args[-3:-1], ["--detach", "--"])          # before the prompt separator
+        self.assertNotIn(f"PATH={self.env['PATH']}", _session_env_pairs(args))   # not the tick's own PATH
+
+    def test_a_spawn_into_a_server_the_tick_started_carries_it_too(self):
+        self.enable()
+        self.world.server_pid = None
+        edl.write_env_snapshot(self.rp, SNAP)
+        self.assertEqual(self.run_pass(), 0, self.last_err)
+        self.assertEqual(len(self.world.runs), 1)
+        self.assertEqual(self.world.runs[0][1]["PATH"], SNAP["PATH"])
+        self.assertEqual(_session_env_pairs(self.world.spawns[0]), SNAP_PAIRS)
+
+    def test_a_relaunch_after_a_failed_spawn_carries_it(self):
+        self.enable()
+        edl.write_env_snapshot(self.rp, SNAP)
+        self.world.spawn_error = "amux-spawn: error: amux failed to create session"
+        self.assertEqual(self.run_pass(), 0, self.last_err)
+        self.world.spawn_error = None
+        self.assertEqual(self.run_pass(advance=edl.LAUNCH_RETRY_BASE_S + 60), 0, self.last_err)
+        self.assertEqual(len(self.world.spawns), 2)
+        self.assertEqual([_session_env_pairs(a) for a in self.world.spawns], [SNAP_PAIRS, SNAP_PAIRS])
+
+    def test_without_a_snapshot_the_launch_is_as_before(self):
+        self.enable()
+        self.assertEqual(self.run_pass(), 0, self.last_err)
+        self.assertNotIn("--session-env", self.world.spawns[0])
+
+    def test_keys_amux_spawn_would_refuse_are_left_out(self):
+        self.enable()
+        edl.atomic_write_text(self.rp.env_snapshot, json.dumps({
+            "PATH": "/p", "HOME": "/h", "NVM_AUTH_HEADER": "Bearer t", "NVM_A-B": "x", "GOROOT": "/go"}))
+        self.assertEqual(self.run_pass(), 0, self.last_err)
+        self.assertEqual(_session_env_pairs(self.world.spawns[0]), ["GOROOT=/go", "PATH=/p"])
+
+
+class TestSessionEnvironmentResume(_Disp):
+    def test_a_resume_carries_the_snapshot(self):
+        L, st = self.ledger()
+        self.inflight(st, "A", event="E-3")
+        st["next_event_n"] = 4
+        self.live(st, alive=False, status="dead", last_event="E-3")
+        self.outbox(st, "E-3", confirmed_at="2026-11-24T09:00:05Z")
+        _st2, plan, _, _ = self.tick(L, st, session_env=SNAP)
+        pe = plan.events[0]
+        self.assertEqual(len(self.world.resumes), 1)
+        args = self.world.resumes[0]
+        self.assertEqual(args[:3], ["resume", "ws-t-driver-g1", "--json"])
+        self.assertEqual(_session_env_pairs(args), SNAP_PAIRS)
+        self.assertEqual(args[-2:], ["--", f"RESUME E-4: read {pe.path}"])
+
+    def test_the_forms_parse_with_amux_spawns_own_parser(self):
+        loader = SourceFileLoader("amux_spawn_cli_5014", str(_REPO / ".claude" / "bin" / "amux-spawn"))
+        cli = importlib.util.module_from_spec(importlib.util.spec_from_loader("amux_spawn_cli_5014", loader))
+        loader.exec_module(cli)
+        L, _ = self.ledger()
+        spawn = edl.spawn_args(L, "driver", 1, str(self.ws), "EVENT E-1: read /p", SNAP)
+        before, prompt = cli._split_prompt(spawn[1:])
+        ns, claude_flags = cli.build_parser().parse_known_args(["spawn", *before])
+        self.assertEqual(ns.session_env, SNAP_PAIRS)
+        self.assertEqual(cli.parse_session_env(ns.session_env), {k: SNAP[k] for k in sorted(SNAP)})
+        self.assertEqual(claude_flags, ["--model=claude-opus-5-5", "--effort=high"])
+        self.assertEqual(prompt, "EVENT E-1: read /p")
+        resume = edl.resume_args("n", "RESUME E-4: read /e", SNAP)
+        before, prompt = cli._split_prompt(resume[1:])
+        ns, rest = cli.build_parser().parse_known_args(["resume", *before])
+        self.assertEqual((ns.handle, ns.json, ns.session_env, rest, prompt),
+                         ("n", True, SNAP_PAIRS, [], "RESUME E-4: read /e"))
+
+    def test_the_snapshot_allowlist_is_amux_spawns(self):
+        self.assertIs(edl.ENV_SNAPSHOT_KEYS, edl.asl.SESSION_ENV_KEYS)
+        self.assertIs(edl.ENV_SNAPSHOT_PREFIXES, edl.asl.SESSION_ENV_PREFIXES)
+        environ = {k: f"/{k.lower()}" for k in edl.ENV_SNAPSHOT_KEYS}
+        environ.update({"NVM_RC_VERSION": "", "HOME": "/h", "SSH_AUTH_SOCK": "/s", "VIRTUAL_ENV": "/v"})
+        snap = edl.env_snapshot(environ)
+        self.assertEqual(sorted(snap), sorted(list(edl.ENV_SNAPSHOT_KEYS) + ["NVM_RC_VERSION"]))
+        # every key a snapshot can hold is one a launch passes on
+        self.assertEqual(len(_session_env_pairs(edl.session_env_args(snap))), len(snap))
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class TestTmuxPanePathRule(unittest.TestCase):
+    """The premise of D-1, on a private tmux server: a new session's pane takes PATH from the client that runs
+    `new-session` (even over `-e PATH=`), the other keys from the server; only a shell export in the pane
+    command (amux's `--env`) sets both."""
+
+    def test_the_rule(self):
+        tmpdir = tempfile.mkdtemp(prefix="t5014-tmux-")
+        out = Path(tmpdir) / "out"
+        base = {"HOME": tmpdir, "TMUX_TMPDIR": tmpdir, "TERM": "xterm"}
+        tmux = shutil.which("tmux")
+
+        def run(env, *args):
+            subprocess.run([tmux, "-f", "/dev/null", *args], env={**base, **env}, check=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+
+        def pane(name, cmd, client_path, *extra):
+            run({"PATH": client_path, "FOO": "client"}, "new-session", "-d", "-s", name, *extra,
+                f'{cmd}; echo "$PATH|$FOO" > {out}.{name}; sleep 5')
+            deadline = time.monotonic() + 5
+            p = Path(f"{out}.{name}")
+            while time.monotonic() < deadline and not (p.is_file() and p.read_text().strip()):
+                time.sleep(0.05)
+            return p.read_text().strip()
+        try:
+            run({"PATH": "/snap/bin:/usr/bin:/bin", "FOO": "server"}, "new-session", "-d", "-s", "keep", "sleep 30")
+            self.assertEqual(pane("a", "true", "/unit/bin:/usr/bin:/bin"), "/unit/bin:/usr/bin:/bin|server")
+            self.assertEqual(pane("b", "true", "/unit/bin:/usr/bin:/bin", "-e", "PATH=/e/bin:/usr/bin:/bin"),
+                             "/unit/bin:/usr/bin:/bin|server")
+            self.assertEqual(pane("c", "export PATH=/snap/bin:/usr/bin:/bin FOO=snap", "/unit/bin:/usr/bin:/bin"),
+                             "/snap/bin:/usr/bin:/bin|snap")
+        finally:
+            subprocess.run([tmux, "kill-server"], env={**base, "PATH": "/usr/bin:/bin"},
+                           capture_output=True, timeout=10)
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 # -- the listener and the inhibitor (§12.10) ----------------------------------------------
@@ -6604,6 +6812,259 @@ class TestAlarmEngine(_Engine):
         self.world.clock = T(self.NOW) + timedelta(minutes=30)
         self.assertEqual(self.alarms([cond]).raised, ["deadline_missed:A"])   # a new occurrence missed it
         self.assertEqual(len(self.world.notifies), 2)
+
+
+# -- 50-14 D-3: a cleared or repeated alarm's relay message is withdrawn -------------------------
+#
+# An alarm notify is ack=True: on the relay a kind=question with one Acknowledge button, never_expires, on the
+# workspace's nudge ladder (the rig's "1h,4h*" repeats every 4 h for ever). Before 50-14 nothing closed it when
+# the alarm cleared: 9211, 9219, 9221 and 9224 of the live rig were never acknowledged and stayed open.
+
+class TestAlarmWithdrawal(_Engine):
+    C = edl.AlarmCondition("check_error", "A", "3 consecutive errors: exit 7")
+
+    def test_a_clear_withdraws_the_message_in_the_same_pass(self):
+        self.alarms([self.C])
+        self.assertEqual(self.st["alarms"]["check_error:A"]["relay_messages"][0]["message_id"], 9001)
+        self.world.clock = T(self.NOW) + timedelta(minutes=10)
+        res = self.alarms([])
+        self.assertEqual((res.cleared, res.withdrawn), (["check_error:A"], ["check_error:A #9001"]))
+        self.assertEqual(len(self.world.notifies), 1)                  # a withdrawal is not a notify
+        w = self.world.withdrawals
+        self.assertEqual([(x["message_id"], x["workspace_dir"]) for x in w], [(9001, str(self.ws))])
+        self.assertEqual(w[0]["reason"],
+                         "[epic-driver t] ALARM check_error A cleared at 2026-11-24T10:10:00Z (the condition is gone).")
+        rec = self.st["alarms"]["check_error:A"]
+        self.assertEqual(rec["relay_messages"], [])
+        self.assertEqual(rec["message_id"], 9001)                      # the record itself is kept
+        # invariant 5: the attempt is committed before the call
+        before = self.commits[-2]["alarms"]["check_error:A"]["relay_messages"]
+        self.assertEqual((before[0]["message_id"], before[0]["attempts"]), (9001, 1))
+        self.assertIn("withdraw alarm check_error:A message_id=9001 withdrawn=yes", self.rp.notify_log.read_text())
+        # nothing more on later passes
+        self.world.clock = T(self.NOW) + timedelta(minutes=20)
+        self.alarms([])
+        self.assertEqual(len(self.world.withdrawals), 1)
+
+    def test_an_active_alarm_keeps_its_message(self):
+        self.alarms([self.C])
+        for minutes in (10, 60, 120):
+            self.world.clock = T(self.NOW) + timedelta(minutes=minutes)
+            self.alarms([self.C])
+        self.assertEqual(self.world.withdrawals, [])
+
+    def test_a_repeat_supersedes_the_previous_message_and_the_clear_withdraws_the_last(self):
+        self.alarms([self.C], span_s=3600)
+        self.world.clock = T(self.NOW) + timedelta(hours=5)
+        res = self.alarms([self.C])
+        self.assertEqual((res.repeated, res.withdrawn), (["check_error:A"], ["check_error:A #9001"]))
+        self.assertEqual(self.world.withdrawals[0]["reason"],
+                         "[epic-driver t] ALARM check_error A is still active: this message is superseded by relay #9002.")
+        self.assertEqual([m["message_id"] for m in self.st["alarms"]["check_error:A"]["relay_messages"]], [9002])
+        self.world.clock = T(self.NOW) + timedelta(hours=6)
+        self.assertEqual(self.alarms([]).withdrawn, ["check_error:A #9002"])
+        self.assertEqual([x["message_id"] for x in self.world.withdrawals], [9001, 9002])
+
+    def test_a_failed_withdrawal_is_retried_with_backoff_then_given_up(self):
+        self.alarms([self.C])
+        self.world.withdraw_ok = False
+        t0 = T(self.NOW) + timedelta(minutes=10)
+        self.world.clock = t0
+        res = self.alarms([])
+        self.assertEqual(res.withdraw_failed, ["check_error:A #9001"])
+        m = self.st["alarms"]["check_error:A"]["relay_messages"][0]
+        self.assertEqual((m["attempts"], m["retry_at"]), (1, "2026-11-24T10:20:00Z"))
+        self.assertIn("relay down", m["last_error"])
+        self.assertEqual(self.st["notify_failures"][-1]["what"], "withdraw alarm check_error:A")
+        self.world.clock = t0 + timedelta(minutes=9)
+        self.alarms([])
+        self.assertEqual(len(self.world.withdrawals), 1)               # not before retry_at
+        waits = [10, 20, 40, 80, 160, 240, 240]                        # doubling, capped at 4 h
+        at = t0
+        for wait in waits:
+            at = at + timedelta(minutes=wait)
+            self.world.clock = at
+            self.alarms([])
+        self.assertEqual(len(self.world.withdrawals), edl.WITHDRAW_MAX_ATTEMPTS)
+        self.assertEqual(self.st["alarms"]["check_error:A"]["relay_messages"], [])     # given up
+        self.assertIn("withdraw alarm check_error:A message_id=9001 given up after 8 attempts",
+                      self.rp.notify_log.read_text())
+        self.world.clock = at + timedelta(hours=5)
+        self.alarms([])
+        self.assertEqual(len(self.world.withdrawals), edl.WITHDRAW_MAX_ATTEMPTS)
+
+    def test_the_backoff_is_capped_at_4h(self):
+        self.alarms([self.C])
+        self.st["alarms"]["check_error:A"]["relay_messages"][0]["attempts"] = 5
+        self.world.withdraw_ok = False
+        self.world.clock = T(self.NOW) + timedelta(minutes=10)
+        self.alarms([])
+        self.assertEqual(self.st["alarms"]["check_error:A"]["relay_messages"][0]["retry_at"],
+                         "2026-11-24T14:10:00Z")                       # 6th attempt: min(4 h, 320 min)
+
+    def test_a_failure_ends_the_step_for_the_pass(self):
+        self.alarms([edl.AlarmCondition("check_error", s, "x") for s in ("A", "B")])
+        self.world.withdraw_ok = False
+        self.world.clock = T(self.NOW) + timedelta(minutes=10)
+        res = self.alarms([])
+        self.assertEqual(len(res.withdraw_failed), 1)
+        self.assertEqual(len(self.world.withdrawals), 1)               # the relay is down: the rest waits
+
+    def test_a_raise_again_carries_an_unwithdrawn_message_and_withdraws_it_as_superseded(self):
+        self.alarms([self.C])
+        self.world.withdraw_ok = False
+        self.world.clock = T(self.NOW) + timedelta(minutes=10)
+        self.alarms([])                                                # clear; the withdrawal fails
+        self.world.withdraw_ok = True
+        self.world.clock = T(self.NOW) + timedelta(minutes=15)
+        res = self.alarms([self.C])                                    # back before retry_at (10:20)
+        self.assertEqual(res.raised, ["check_error:A"])
+        rec = self.st["alarms"]["check_error:A"]
+        self.assertEqual([m["message_id"] for m in rec["relay_messages"]], [9001, 9002])
+        self.world.clock = T(self.NOW) + timedelta(minutes=20)
+        self.assertEqual(self.alarms([self.C]).withdrawn, ["check_error:A #9001"])
+        self.assertEqual([m["message_id"] for m in rec["relay_messages"]], [9002])
+
+    def test_a_raise_again_whose_notify_fails_still_withdraws_the_old_message(self):
+        self.alarms([self.C])
+        self.world.clock = T(self.NOW) + timedelta(minutes=10)
+        self.world.withdraw_ok = False
+        self.alarms([])
+        self.world.withdraw_ok, self.world.notify_ok = True, False
+        self.world.clock = T(self.NOW) + timedelta(minutes=20)
+        res = self.alarms([self.C])
+        self.assertEqual((res.raised, res.failed, res.withdrawn), (["check_error:A"], ["check_error:A"],
+                                                                    ["check_error:A #9001"]))
+        self.assertEqual(self.world.withdrawals[-1]["reason"],
+                         "[epic-driver t] ALARM check_error A was raised again; this message is from an earlier "
+                         "time it was active.")
+
+    def test_a_malformed_entry_is_ignored(self):
+        self.alarms([self.C])
+        self.st["alarms"]["check_error:A"]["relay_messages"] += [{"message_id": "x"}, "junk", {}]
+        self.world.clock = T(self.NOW) + timedelta(minutes=10)
+        self.assertEqual(self.alarms([]).withdrawn, ["check_error:A #9001"])
+
+    def test_a_record_from_before_the_fix_is_withdrawn_once(self):
+        """The live rig: cleared records with a message_id and no relay_messages (e.g. 9219)."""
+        self.st["alarms"]["check_error:alarm-probe"] = {
+            "id": "check_error", "subject": "alarm-probe", "detail": "x", "raised_at": "2026-11-23T07:27:02Z",
+            "last_attempt_at": "2026-11-23T07:27:02Z", "last_sent_at": "2026-11-23T07:27:14Z", "message_id": 9219,
+            "ladder_until": "2026-11-23T12:27:14Z", "cleared_at": "2026-11-23T07:40:00Z", "cleared_by": "condition",
+            "suppressed": False, "sends": 1, "last_error": None}
+        self.st["alarms"]["listener_down:run"] = {                     # one whose send failed: nothing to withdraw
+            "id": "listener_down", "subject": "run", "message_id": None, "cleared_at": "2026-11-23T07:43:34Z"}
+        res = self.alarms([])
+        self.assertEqual(res.withdrawn, ["check_error:alarm-probe #9219"])
+        self.assertEqual(self.st["alarms"]["check_error:alarm-probe"]["relay_messages"], [])
+        self.assertEqual(self.st["alarms"]["listener_down:run"]["relay_messages"], [])
+        self.alarms([])
+        self.assertEqual(len(self.world.withdrawals), 1)
+
+    def test_a_legacy_active_record_keeps_its_message_until_a_repeat(self):
+        self.st["alarms"]["check_error:A"] = {
+            "id": "check_error", "subject": "A", "detail": "x", "raised_at": "2026-11-24T04:00:00Z",
+            "last_attempt_at": "2026-11-24T04:00:00Z", "last_sent_at": "2026-11-24T04:00:00Z", "message_id": 8800,
+            "ladder_until": "2026-11-24T05:00:00Z", "cleared_at": None, "cleared_by": None, "suppressed": False,
+            "sends": 1, "last_error": None}
+        res = self.alarms([self.C])                                    # 10:00: 4 h after the ladder: a repeat
+        self.assertEqual((res.repeated, res.withdrawn), (["check_error:A"], ["check_error:A #8800"]))
+        self.assertEqual([m["message_id"] for m in self.st["alarms"]["check_error:A"]["relay_messages"]], [9001])
+
+    def test_a_mark_clear_is_withdrawn_on_the_next_pass(self):
+        self.alarms([self.C])
+        edl.clear_alarms_by_mark(self.st, ["A"], T(self.NOW) + timedelta(minutes=5))
+        self.world.clock = T(self.NOW) + timedelta(minutes=10)
+        res = self.alarms([self.C])                                    # suppressed: not raised again
+        self.assertEqual((res.raised, res.withdrawn), ([], ["check_error:A #9001"]))
+        self.assertIn("(by mark)", self.world.withdrawals[0]["reason"])
+
+    def test_no_withdrawal_without_a_notifier_or_time_or_on_the_crash_path(self):
+        self.alarms([self.C])
+        self.world.clock = T(self.NOW) + timedelta(minutes=10)
+        self.alarms([], notifier=None)                                 # --dry-run
+        self.assertEqual(self.world.withdrawals, [])
+        self.alarms([], notifier=self.notifier(can_send=lambda: False))  # the pass deadline
+        self.assertEqual(self.world.withdrawals, [])
+        self.assertEqual(self.st["alarms"]["check_error:A"]["relay_messages"][0]["attempts"], 0)
+        edl.run_alarms(self.st, [edl.AlarmCondition("tick_error", "run", "boom")], self.notifier(),
+                       self.world.now(), commit=self.commit, ledger=self.L, clear=False)
+        self.assertEqual(self.world.withdrawals, [])
+        self.alarms([])                                                # both clear now: both withdrawn
+        self.assertEqual([x["message_id"] for x in self.world.withdrawals], [9001, 9002])
+
+
+class TestAlarmWithdrawalPartialPasses(_Engine):
+    """Fix round 1, item 3: a pass with ``clear=False`` withdraws only superseded messages; the crash path
+    (``withdraw=False``) none, and the next normal pass withdraws what it left."""
+    C = TestAlarmWithdrawal.C
+
+    def run_tick_error(self, hours, **kw):
+        self.world.clock = T(self.NOW) + timedelta(hours=hours)
+        return edl.run_alarms(self.st, [edl.AlarmCondition("tick_error", "run", "boom")], self.notifier(),
+                              self.world.now(), commit=self.commit, ledger=self.L, span_s=3600, **kw)
+
+    def test_the_crash_path_withdraws_nothing_and_the_next_normal_pass_withdraws_it_all(self):
+        self.run_tick_error(0, clear=False, withdraw=False)
+        self.run_tick_error(5, clear=False, withdraw=False)       # a repeat: 9002 supersedes 9001
+        self.assertEqual(self.world.withdrawals, [])
+        self.world.clock = T(self.NOW) + timedelta(hours=5, minutes=10)
+        res = self.alarms([])                                     # a normal pass: tick_error clears
+        self.assertEqual(sorted(res.withdrawn), ["tick_error:run #9001", "tick_error:run #9002"])
+
+    def test_a_partial_pass_withdraws_superseded_messages_but_not_a_clear(self):
+        self.alarms([self.C])                                     # 9001
+        self.run_tick_error(0, clear=False)                       # 9002, check_error:A not cleared (clear=False)
+        self.run_tick_error(5, clear=False)                       # 9003 supersedes 9002
+        self.assertEqual([x["message_id"] for x in self.world.withdrawals], [9002])
+        self.assertIsNone(self.st["alarms"]["check_error:A"]["cleared_at"])
+
+
+class TestAlarmWithdrawalTick(_Tick):
+    def test_the_tick_withdraws_a_cleared_alarm_and_logs_it(self):
+        self.enable([])
+        self.world.start_fails = {edl.LISTENER_UNIT}
+        self.world.units[edl.LISTENER_UNIT] = "inactive"
+        self.assertEqual(self.run_pass(), 0, self.last_err)
+        self.assertEqual(self.active_alarms(), ["listener_down:run"])
+        mid = self.state()["alarms"]["listener_down:run"]["message_id"]
+        self.world.start_fails = set()
+        self.assertEqual(self.run_pass(advance=600), 0, self.last_err)
+        self.assertEqual(self.active_alarms(), [])
+        self.assertEqual([x["message_id"] for x in self.world.withdrawals], [mid])
+        self.assertIn("alarms +0 ~0 -1; 1 alarm message(s) withdrawn", self.rp.tick_log.read_text())
+
+    def test_a_dry_run_withdraws_nothing(self):
+        self.enable([])
+        st = self.state()
+        st["alarms"]["check_error:x"] = {"id": "check_error", "subject": "x", "message_id": 9219,
+                                         "cleared_at": "2026-11-23T07:40:00Z"}
+        self.save(st)
+        rc, _out, err = self.cli("tick", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.world.withdrawals, [])
+
+
+class TestRealWorldWithdraw(unittest.TestCase):
+    def test_it_calls_questions_mcp_lib_withdraw_with_the_workspace(self):
+        fake = mock.Mock()
+        fake.withdraw = mock.Mock(return_value={"withdrawn": True, "message_id": 9219, "relay_cancelled": True})
+        with mock.patch.object(edl.importlib, "import_module", lambda n: fake):
+            w = edl.RealWorld(hooks_repo="/hooks")
+            res = w.withdraw_notify(9219, "cleared", workspace_dir="/ws")
+        self.assertTrue(res["withdrawn"])
+        fake.withdraw.assert_called_once_with("cleared", message_id=9219, workspace_dir="/ws")
+
+    def test_it_never_raises(self):
+        fake = mock.Mock()
+        fake.withdraw = mock.Mock(side_effect=RuntimeError("boom"))
+        with mock.patch.object(edl.importlib, "import_module", lambda n: fake):
+            res = edl.RealWorld().withdraw_notify(1, "r", workspace_dir="/ws")
+        self.assertEqual((res["withdrawn"], res["error"]), (False, "RuntimeError: boom"))
+        with mock.patch.object(edl.importlib, "import_module", side_effect=ImportError("no lib")):
+            res = edl.RealWorld().withdraw_notify(1, "r", workspace_dir="/ws")
+        self.assertFalse(res["withdrawn"])
+        self.assertIn("no lib", res["error"])
 
 
 # -- the §16.2 catalogue: every id raised and cleared through the engine --------------------
@@ -7000,6 +7461,49 @@ class TestVerbs(_Tick):
         self.assertEqual(self.run_pass(), 0)                    # a stray tick after disable does nothing
         self.assertIn("no active run", self.last_out)
         self.assertEqual(self.cli("disable")[0], 0)
+
+    def test_disable_withdraws_every_listed_alarm_message_and_names_the_open_alarms(self):
+        """Operator decision 2026-11-27 (50-14 fix round 1): no tick runs after disable, so it withdraws."""
+        self.enable([])
+        self.world.start_fails = {edl.LISTENER_UNIT}
+        self.world.units[edl.LISTENER_UNIT] = "inactive"
+        self.assertEqual(self.run_pass(), 0, self.last_err)
+        st = self.state()
+        active_mid = st["alarms"]["listener_down:run"]["message_id"]
+        st["alarms"]["check_error:x"] = {"id": "check_error", "subject": "x", "message_id": 9219,   # cleared, left
+                                         "cleared_at": "2026-11-23T07:40:00Z", "cleared_by": "condition"}
+        self.save(st)
+        self.world.withdraw_ok = True
+        rc, _out, err = self.cli("disable")
+        self.assertEqual(rc, 0, err)
+        w = self.world.withdrawals
+        self.assertEqual(sorted(x["message_id"] for x in w), sorted([active_mid, 9219]))
+        reason = next(x["reason"] for x in w if x["message_id"] == active_mid)
+        self.assertIn("ALARM listener_down run: epic-driver was turned off at", reason)
+        self.assertIn("with this alarm still active", reason)
+        beats = [n["text"] for n in self.world.notifies if not n["ack"]]
+        self.assertEqual(beats[-1], "[epic-driver t] epic-driver off for t; alarms still active: listener_down:run")
+        st = self.state()
+        self.assertEqual([st["alarms"][k]["relay_messages"] for k in ("check_error:x", "listener_down:run")], [[], []])
+        self.assertIsNone(st["alarms"]["listener_down:run"]["cleared_at"])     # still active: only withdrawn
+
+    def test_disable_keeps_a_failed_withdrawal_listed_and_logs_it(self):
+        self.enable([])
+        st = self.state()
+        st["alarms"]["orphan_session:n"] = {"id": "orphan_session", "subject": "n", "message_id": 9300,
+                                            "cleared_at": None}
+        self.save(st)
+        self.world.withdraw_ok = False
+        rc, _out, err = self.cli("disable")
+        self.assertEqual(rc, 0, err)
+        st = self.state()
+        m = st["alarms"]["orphan_session:n"]["relay_messages"][0]
+        self.assertEqual((m["message_id"], m["attempts"]), (9300, 1))
+        self.assertIn("relay down", m["last_error"])
+        self.assertEqual(st["notify_failures"][-1]["what"], "withdraw alarm orphan_session:n")
+        self.assertIn("withdraw alarm orphan_session:n message_id=9300 withdrawn=no", self.rp.notify_log.read_text())
+        self.assertEqual([n["text"] for n in self.world.notifies if not n["ack"]][-1],
+                         "[epic-driver t] epic-driver off for t; alarms still active: orphan_session:n")
 
     def test_pause_starts_nothing_but_the_tick_still_watches_and_alarms(self):
         self.enable([self.driver("A", check="true")])

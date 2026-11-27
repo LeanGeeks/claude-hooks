@@ -161,6 +161,41 @@ def parse_pin_env(pairs: list[str] | None) -> dict[str, str]:
     return pinned
 
 
+def parse_session_env(pairs: list[str] | None) -> dict[str, str]:
+    """Validate ``--session-env KEY=VALUE`` pairs into an ordered dict (epic 50, task 50-14).
+
+    An empty value is allowed (``NVM_CD_FLAGS=`` is common); the pane gets
+    ``export KEY=''``. Raises ``ValueError`` with an actionable message for a
+    pair without ``=``, a key outside
+    :func:`amux_spawn_lib.session_env_key_allowed`, a credential key
+    (:func:`is_secret_key`: the value would be visible in ``ps``), or a key
+    given twice.
+    """
+    out: dict[str, str] = {}
+    allowed = ", ".join(lib.SESSION_ENV_KEYS) + ", " + ", ".join(
+        f"{p}*" for p in lib.SESSION_ENV_PREFIXES)
+    for pair in pairs or []:
+        key, eq, value = pair.partition("=")
+        if not eq or not key:
+            raise ValueError(
+                f"--session-env expects KEY=VALUE, got {pair!r}.\n"
+                f"  Allowed keys: {allowed}"
+            )
+        if not lib.session_env_key_allowed(key):
+            raise ValueError(
+                f"--session-env cannot set {key!r}: allowed keys are {allowed}."
+            )
+        if is_secret_key(key):
+            raise ValueError(
+                f"--session-env cannot set {key!r}: it names a credential and "
+                f"the value would be visible in ps."
+            )
+        if key in out:
+            raise ValueError(f"--session-env {key} given twice")
+        out[key] = value
+    return out
+
+
 def resolve_provider(raw: str | None) -> str:
     """Validate ``--provider`` and return the canonical provider name.
 
@@ -329,11 +364,19 @@ def cmd_spawn(args: argparse.Namespace, claude_flags: list[str], prompt: str | N
                 "and cannot be used with --provider codex."
             )
             return 1
+        if getattr(args, "session_env", None):
+            _eprint(
+                "amux-spawn: error: --session-env is for Claude sessions and "
+                "cannot be used with --provider codex."
+            )
+            return 1
 
     # --pin-env (epic 50, Claude only): validated BEFORE anything is exported,
     # locked or created. Forwarded to amux as --env and recorded in the handle.
+    # --session-env (task 50-14, Claude only): the same, but never recorded.
     try:
         pin_env = parse_pin_env(getattr(args, "pin_env", None))
+        session_env = parse_session_env(getattr(args, "session_env", None))
     except ValueError as exc:
         _eprint(f"amux-spawn: error: {exc}")
         return 1
@@ -507,8 +550,11 @@ def cmd_spawn(args: argparse.Namespace, claude_flags: list[str], prompt: str | N
                 "event_log": event_log,
                 "result_path": result_path,
             }
-        elif pin_env:
-            create_kwargs = {"pin_env": pin_env}
+        else:
+            if pin_env:
+                create_kwargs["pin_env"] = pin_env
+            if session_env:
+                create_kwargs["session_env"] = session_env
         rc, detail = _amux_create_detached(
             name=chosen_name,
             abs_dir=abs_dir,
@@ -659,17 +705,20 @@ def _amux_create_detached(
     event_log: str | None = None,
     result_path: str | None = None,
     pin_env: dict[str, str] | None = None,
+    session_env: dict[str, str] | None = None,
 ) -> tuple[int, str | None]:
     """Create the session detached, through amux's PUBLIC option contract.
 
-    Claude (the epic-10 argv; ``--env`` only with ``--pin-env``, epic 50)::
+    Claude (the epic-10 argv; ``--env`` only with ``--pin-env`` or
+    ``--session-env``, epic 50)::
 
         amux exec <name> --no-attach --no-default-model --dir <dir>
              [--session-id <uuid>] [--env K=V …] [flags…] [prompt]
 
     ``--env`` is amux's transient manual override: applied last in the pane
     (over the profile's value), never persisted — which is why the Claude
-    resume re-passes it from the handle's ``pinned_env``.
+    resume re-passes it from the handle's ``pinned_env``. The ``--pin-env``
+    pairs come first, then the ``--session-env`` ones (disjoint key sets).
 
     Codex bounded worker (amux `docs/codex-provider.md` §§2–3)::
 
@@ -716,7 +765,7 @@ def _amux_create_detached(
         ]
         if session_id is not None:
             cmd += ["--session-id", session_id]
-        for key, value in (pin_env or {}).items():
+        for key, value in [*(pin_env or {}).items(), *(session_env or {}).items()]:
             cmd += ["--env", f"{key}={value}"]
         cmd += forward_flags
         if prompt is not None:
@@ -945,6 +994,13 @@ def cmd_resume(args: argparse.Namespace, forward_flags: list[str], prompt: str |
             "explicit --model=<name> (resume accepts -m/--model)."
         )
         return 1
+    if getattr(args, "session_env", None):
+        _eprint(
+            f"amux-spawn: error: --session-env is for Claude sessions, and "
+            f"'{name}' has no Claude handle (a Codex worker, or no tracked "
+            f"handle at all)."
+        )
+        return 1
     for bad in CODEX_RESUME_REJECTED_FLAGS:
         if _flag_present(forward_flags, bad):
             _eprint(
@@ -1125,8 +1181,8 @@ def cmd_resume(args: argparse.Namespace, forward_flags: list[str], prompt: str |
 # Architecture §13.3. A driven Claude session that crashed or did not survive a
 # reboot is restarted on its OWN transcript, on the spawn's model and effort:
 #
-#   1. refusals before any lock — every flag but --json/--wait/--timeout (the
-#      handle decides model, effort and profile);
+#   1. refusals before any lock — every flag but --json/--wait/--timeout and
+#      --session-env (the handle decides model, effort and profile);
 #   2. under SpawnLock: a Claude handle; terminated (tmux gone, or every pane
 #      dead — the dead tmux session is removed before the launch); the
 #      transcript exists; amux's meta.json carries the handle's session id with
@@ -1257,6 +1313,13 @@ def _cmd_resume_claude(args: argparse.Namespace, forward_flags: list[str],
     if refusal:
         _eprint(f"amux-spawn: error: {refusal}")
         return 1
+    # --session-env (task 50-14): the caller's current values for this launch;
+    # nothing in the handle carries them.
+    try:
+        session_env = parse_session_env(getattr(args, "session_env", None))
+    except ValueError as exc:
+        _eprint(f"amux-spawn: error: {exc}")
+        return 1
 
     wait_mode = bool(getattr(args, "wait", False) or getattr(args, "notify", False))
     json_out = bool(getattr(args, "json", False))
@@ -1365,8 +1428,8 @@ def _cmd_resume_claude(args: argparse.Namespace, forward_flags: list[str],
 
         baseline = _file_size(transcript) or 0
         rc, detail = _amux_start_claude(
-            name, env_pairs=pinned, model=add_model, effort=add_effort,
-            prompt=prompt,
+            name, env_pairs={**pinned, **session_env}, model=add_model,
+            effort=add_effort, prompt=prompt,
         )
         if rc != 0:
             _eprint(f"amux-spawn: error: amux failed to resume session {name}")
@@ -3479,6 +3542,13 @@ def build_parser() -> argparse.ArgumentParser:
                          "the pane (applied last, over the profile) and record "
                          "it in the handle for resume; keys: "
                          + ", ".join(lib.PINNABLE_ENV_KEYS))
+    sp.add_argument("--session-env", action="append", default=None,
+                    metavar="KEY=VALUE",
+                    help="claude only, repeatable: export an operator-environment "
+                         "var in the pane for this launch only (not recorded; "
+                         "pass it again on resume); keys: "
+                         + ", ".join(lib.SESSION_ENV_KEYS) + ", "
+                         + ", ".join(f"{p}*" for p in lib.SESSION_ENV_PREFIXES))
 
     prof = sub.add_parser("profiles", help="list available model profiles from profiles.toml")
     prof.add_argument("--json", action="store_true",
@@ -3503,8 +3573,9 @@ def build_parser() -> argparse.ArgumentParser:
             "claude: restarts a terminated session (tmux gone or pane dead) on "
             "its own transcript, with the spawn's profile, model, effort and "
             "--pin-env values from the handle; the prompt after -- is "
-            "optional. Every flag except --json/--wait/--timeout is refused "
-            "(the handle decides), as is a live session or a missing "
+            "optional. Every flag except --json/--wait/--timeout and "
+            "--session-env (the caller's operator environment for this "
+            "launch) is refused (the handle decides), as is a live session or a missing "
             "transcript. With a prompt, exit 1 if the transcript does not "
             f"grow within {int(RESUME_GROWTH_TIMEOUT_S)}s (the session is left "
             "running)."
@@ -3522,6 +3593,10 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument("--timeout", default=None,
                     help="--wait patience limit (e.g. 30s, 5m); on expiry print "
                          f"'{WAIT_TIMEOUT_MARKER}' to stdout and exit 3")
+    rs.add_argument("--session-env", action="append", default=None,
+                    metavar="KEY=VALUE",
+                    help="claude only, repeatable: as spawn's --session-env, "
+                         "for the restarted pane")
     # Defined so each gets its own actionable refusal message instead of
     # riding the pass-through flags into a doomed launch.
     rs.add_argument("--yolo", action="store_true",

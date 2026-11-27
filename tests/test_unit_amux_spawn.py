@@ -1941,6 +1941,93 @@ class TestPinEnv(unittest.TestCase):
         self.assertEqual(cli.parse_pin_env(None), {})
 
 
+class TestSessionEnv(unittest.TestCase):
+    """--session-env KEY=VALUE (task 50-14): Claude only, the snapshot allowlist, never recorded."""
+
+    def test_forwarded_as_amux_env_after_the_pins_and_not_recorded(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            ws = tmp / "myproj"
+            ws.mkdir()
+            rc, calls, _h, _ = _spawn_capturing_argv(
+                tmp, ["spawn", "--dir", str(ws),
+                      "--pin-env", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80",
+                      "--session-env", "PATH=/usr/local/go/bin:/home/u/.cargo/bin:/usr/bin:/bin",
+                      "--session-env=GOPATH=/home/u/go",
+                      "--session-env", "NVM_CD_FLAGS=",
+                      "--", "go"])
+            self.assertEqual(rc, 0)
+            handle = _handle_of(tmp, "myproj")
+            self.assertEqual(_amux_exec_call(calls), [
+                "amux", "exec", "myproj", "--no-attach", "--no-default-model",
+                "--dir", str(ws), "--session-id", handle["session_id"],
+                "--env", "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80",
+                "--env", "PATH=/usr/local/go/bin:/home/u/.cargo/bin:/usr/bin:/bin",
+                "--env", "GOPATH=/home/u/go",
+                "--env", "NVM_CD_FLAGS=",
+                "go",
+            ])
+            # The handle keeps only the pins: a session env is the caller's, per launch.
+            self.assertEqual(set(handle.keys()), set(lib.HANDLE_FIELDS))
+            self.assertEqual(handle["pinned_env"], {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "80"})
+            self.assertNotIn("/usr/local/go/bin", json.dumps(handle))
+
+    def test_without_it_the_argv_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            ws = tmp / "myproj"
+            ws.mkdir()
+            rc, calls, _h, _ = _spawn_capturing_argv(tmp, ["spawn", "--dir", str(ws), "--", "go"])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("--env", _amux_exec_call(calls))
+
+    def _refused(self, extra: list[str], needle: str):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            ws = tmp / "myproj"
+            ws.mkdir()
+            messages: list[str] = []
+            with patch.object(cli, "_eprint", side_effect=messages.append):
+                rc, calls, handles, _ = _spawn_capturing_argv(
+                    tmp, ["spawn", "--dir", str(ws), *extra, "--", "go"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(calls, [], "nothing may be created")
+            self.assertEqual(handles, [])
+            self.assertIn(needle, "\n".join(messages))
+
+    def test_a_key_outside_the_allowlist_is_refused(self):
+        self._refused(["--session-env", "ANTHROPIC_MODEL=opus"], "cannot set")
+        self._refused(["--session-env", "VIRTUAL_ENV=/v"], "cannot set")
+
+    def test_a_credential_key_is_refused(self):
+        self._refused(["--session-env", "NVM_AUTH_HEADER=Bearer x"], "credential")
+
+    def test_a_key_that_is_not_a_shell_name_is_refused(self):
+        # amux inlines `export KEY=…` into the pane's shell command: the key must be a plain name.
+        self._refused(["--session-env", "NVM_X;touch /tmp/pwn=1"], "cannot set")
+
+    def test_a_pair_without_equals_or_twice_is_refused(self):
+        self._refused(["--session-env", "PATH"], "KEY=VALUE")
+        self._refused(["--session-env", "PATH=/a", "--session-env", "PATH=/b"], "twice")
+
+    def test_codex_refused(self):
+        self._refused(["--provider", "codex", "--session-env", "PATH=/a"], "codex")
+
+    def test_parse_session_env(self):
+        self.assertEqual(cli.parse_session_env(None), {})
+        self.assertEqual(cli.parse_session_env(["PATH=/a:/b", "NVM_BIN=/n", "LANG=C.UTF-8", "EDITOR="]),
+                         {"PATH": "/a:/b", "NVM_BIN": "/n", "LANG": "C.UTF-8", "EDITOR": ""})
+        with self.assertRaisesRegex(ValueError, "expects KEY=VALUE"):
+            cli.parse_session_env(["=x"])
+
+    def test_the_allowlist_rule(self):
+        for key in lib.SESSION_ENV_KEYS + ("NVM_RC_VERSION", "NVM_CD_FLAGS"):
+            self.assertTrue(lib.session_env_key_allowed(key), key)
+        for key in ("HOME", "SSH_AUTH_SOCK", "VIRTUAL_ENV", "CLAUDE_CODE_EFFORT_LEVEL", "NVM_A-B",
+                    "NVM_ X", "", "nvm_dir"):
+            self.assertFalse(lib.session_env_key_allowed(key), key)
+
+
 class TestExpectedModel(unittest.TestCase):
     """amux_spawn_lib.expected_model_id / model_matches (architecture §13.2)."""
 
