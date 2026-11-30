@@ -354,3 +354,216 @@ For the unlisted Code Mode variant, also remove `startup_dialogs` from the ledge
 - `git log|status|reflog|for-each-ref|branch|worktree list|merge-base --is-ancestor` on the rig repos
 - `~/.claude.json` (only the `hasTrustDialogAccepted` flags for the rig paths)
 - `grep -a` for the Code Mode string in the claude binaries
+
+---
+
+## Live run 2026-11-27 (agent, authorised by the lead for this run only)
+
+Run `epic-rig50`, epic-driver installed at **8c1c4c0** (includes 50-14: `amux-spawn --session-env`, alarm withdrawal on
+clear/disable). Claude Code **2.1.332**. Times UTC; tmux/ps/journal local (+04) converted. Not done: `enable`,
+`disable`, `./install.sh`, edits to `~/.claude.json`, `~/.claude/settings.json` or `profiles.toml`.
+
+**Rig edits** (backups in `~/epic50-rig/backup-20261127/`: `ledger.yaml.orig`, `state.json.pre`, pane captures):
+- New never-trusted scratch repo `~/epic50-rig/repo2` (`main` at `d3946e0`, one commit) and its bare remote `~/epic50-rig/remote2.git`.
+- Ledger 16:44Z: `roles.driver.cap` 100000 → 40000 (forces a rotation); new steps, with no `phase` so that no phase heartbeat is sent:
+  - `path-probe` (driver; card: write `PATH`, `go version && cargo --version` into `out/path-probe.txt`; check greps both lines);
+  - `gated-step-2` with approval `RIG-A2` (check 8);
+  - `trust-worker` (worker over `repo2`; check 9).
+- check 11 fixture: `rm flags/pass; touch flags/check-error; epic-driver mark alarm-probe reset` (16:45:29Z).
+- Forced ticks were run as `env PATH=/home/anton/.local/bin:/usr/local/bin:/usr/bin:/bin epic-driver tick`
+  (the unit's `Environment=PATH`), so no forced tick could hand a pane my shell's PATH. Passes 666, 667 and 669 were timer passes (journal
+  `Starting claude-epic-driver.service` at 20:50:15 / 21:00:15 / 21:10:15 +04); 668 and 670 were forced.
+
+### A. PATH in tick-spawned panes (check 1 M2 part; 50-14 D-1). **PASS**
+
+- **Implementer, timer pass 666.**
+  - `rig50-trust-worker-rig50-implementer-trust-worker-g1` was spawned at 16:50:26Z. `ps`: pane pid 1947069 = `claude --model sonnet --effort low … --session-id 15cff4c4-…`.
+  - `/proc/1947069/environ` PATH **== `env_snapshot.json` PATH** (string-equal). It contains `/home/anton/.cargo/bin` and `/usr/local/go/bin`; LANG, LC_ALL and NVM_* are present too.
+  - The handle `~/.amux/spawn/…trust-worker….json` does not contain `PATH` (not stored, as designed).
+- **Driver g6, timer pass 667** (rotation: E-220 `rotate` to g5, `handoffs/driver-g5.md`; g6 spawned 17:00:36Z with E-222 `[handoff, step_due, approval_needed]`).
+  - pane pid 1970336: PATH **== snapshot**, with `.cargo/bin` (entry 7) and `/usr/local/go/bin` (entry 8).
+  - Contrast: g5 (pid 1128325, spawned 14:40Z before 50-14 was installed) still had `PATH=/home/anton/.local/bin:/usr/local/bin:/usr/bin:/bin`.
+- **Inside the pane** (the seeded session ran the step card). g6 transcript `494a8555-….jsonl` at 17:01:05.801Z, model `claude-sonnet-5-5`, Bash tool:
+  `{ echo "PATH=$PATH"; go version && cargo --version; echo "rc=$?"; } > ledger/out/path-probe.txt 2>&1`.
+  `~/epic50-rig/ws/plan/ledger/out/path-probe.txt` (17:01:06Z):
+  ```
+  PATH=/usr/local/cuda/bin:/home/anton/.bun/bin:…:/home/anton/.cargo/bin:/usr/local/go/bin:/home/anton/go/bin:…:/usr/bin:/sbin:/bin:…
+  go version go1.25.1 linux/amd64
+  cargo 1.96.1 (356927216 2026-06-26)
+  rc=0
+  ```
+  g6 ended `ADVANCED: path-probe; ASKED: Q-002 RIG-A2`. The `path-probe` check gave rc 0 in pass 668 (17:05:49Z), so the step is done.
+- **Driver g7**, spawned 17:15:52Z by forced thin-PATH pass 670 (a second rotation: E-224 was queued at 17:10:26Z, before the cap was restored at 17:11:29Z): pane pid 2010388 PATH **== snapshot**.
+- **Not covered:** the reboot path of check 1 (still NOT RUN). A `resume` with `--session-env` was not observed live: the one resume attempted (below) was refused before launch.
+
+### B. Check 9: worktree of a never-trusted repo. **PASS (dialog appears, alarm fires, nothing typed). D-2 answered.**
+
+- `~/.claude.json` trust before the run: the state root `/home/anton/.local/state/epic-driver` is True; `/home/anton/epic50-rig/repo2` and the worktree path have no entry.
+- Timer pass 666 (16:50:15Z) created `worktrees/rig50-trust-worker` from `repo2` `main` and spawned the implementer with E-221 `[step_due]`.
+- `tmux capture-pane -p` at 16:51:03Z (saved as `trust-worker-pane-1651Z.txt`):
+  ```
+   Accessing workspace:
+   /home/anton/.local/state/epic-driver/epic-rig50/worktrees/rig50-trust-worker
+   Quick safety check: Is this a project you created or one you trust? …
+   ❯ No, exit
+     Yes, I trust this folder
+   Enter to confirm · Esc to cancel
+  ```
+- **The alarm.** Pass 667 (17:00:15Z) raised it: `notify.log 17:00:38Z alarm startup_dialog:rig50-trust-worker-rig50-implementer-trust-worker-g1 ack=yes dispatched=yes message_id=9562`. Status detail: `Accessing workspace: / …/worktrees/rig50-trust-worker (not in startup_dialogs)`.
+  - Pass 669 (17:10Z) did not re-send it (`sends 1`). `dialog_answers: []` for the session.
+- **Nothing typed.**
+  - The pane at 17:11Z was byte-identical (blank lines aside) to the 16:51Z capture (`diff` empty, `trust-worker-pane-1711Z.txt`). An Enter would have chosen "No, exit".
+  - No trust was written for `repo2` or the worktree, and no transcript was created (the session never started).
+- **D-2 answer.** With the state root trusted, a git worktree **of an untrusted repo** under it **still shows the folder-trust
+  dialog** (Claude Code 2.1.332). Trust is taken from the worktree's main repository, consistent with docs §4 ("Inside a git repository a trusted folder above the repository root does not count").
+  - Consequence for 037: each worker repo's **main checkout** must be trusted once before `enable`. Gate 4 does not check that today; it checks the workspace and the state root only.
+- **Retirement of the stalled worker** (my scratch step; not answering the dialog, which is the operator's decision): 17:11:12Z
+  `epic-driver mark trust-worker done`, then `tmux kill-session -t amux-rig50-trust-worker-…-g1`. The alarm cleared in pass 670 (see F).
+- **New defect D-4** (below): pass 670 then tried to *resume* the killed implementer.
+
+### C. Check 8 remainder: a second question, withdrawn. **PASS**
+
+- E-219 (16:50:26Z) `[step_due, approval_needed]` for RIG-A2 was superseded by E-222 to g6. g6 asked through `mcp__questions__ask`.
+- `questions.md`: `## Q-002 — Approve RIG-A2 to run gated-step-2? (test question)  [open]`, options `1. Approve` / `2. Hold` (buttons),
+  `**Dispatched:** 2026-11-27T17:01:12Z · relay #9563`. Status showed it on `approval_question {id: RIG-A2, question: Q-002}`.
+- At 17:01:40Z: `epic-driver pause --reason …`, then
+  `claude-questions --workspace-dir ~/epic50-rig/ws --withdraw Q-002 --reason "50-12 check 8 test: …"`, rc 0:
+  ```
+  Q-002: withdrawn  [withdrawn]
+    file:    docs/questions/questions.md
+    relay:   #9563 cancelled — buttons, reminders and escalation removed
+  ```
+  - `questions.md` now reads `[withdrawn]` with `**Withdrawn:** 2026-11-27T17:01:40Z · anton (claude-questions)` and the reason.
+  - `epic-driver status`: `Q-002 RIG-A2 withdrawn`.
+- Then `gated-step-2` and `RIG-A2` were removed from the ledger (17:02Z, validated) so that the driver would not re-ask, followed by `epic-driver resume` (17:06Z).
+- The operator's Telegram view (the message shows closed/"Withdrawn") was not looked at by me. The relay confirmation is the CLI's `#9563 cancelled`.
+- Leftovers (harmless, noted): `state.json` keeps `steps.gated-step-2` (status `due`) and `approval_question {RIG-A2, Q-002}` for an approval that is no longer in the ledger.
+  `due_not_started:gated-step-2` fired at 17:00:38Z (msg 9561) before the question was even asked: the step's `due_since` is inherited from `driver-hello` done on 11-23 (O-7).
+
+### F. Check 11 remainder: withdrawal on clear, with the relay message open. **PASS (three instances)**
+
+`notify.log`:
+```
+2026-11-27T17:00:38Z alarm due_not_started:gated-step-2 ack=yes dispatched=yes message_id=9561
+2026-11-27T17:00:38Z alarm startup_dialog:rig50-trust-worker-rig50-implementer-trust-worker-g1 ack=yes dispatched=yes message_id=9562
+2026-11-27T17:05:50Z withdraw alarm due_not_started:gated-step-2 message_id=9561 withdrawn=yes
+2026-11-27T17:10:27Z alarm check_error:alarm-probe ack=yes dispatched=yes message_id=9564
+2026-11-27T17:15:53Z alarm resume_failed:rig50-trust-worker-rig50-implementer-trust-worker-g1 ack=yes dispatched=yes message_id=9565
+2026-11-27T17:15:54Z withdraw alarm check_error:alarm-probe message_id=9564 withdrawn=yes
+2026-11-27T17:15:54Z withdraw alarm startup_dialog:rig50-trust-worker-rig50-implementer-trust-worker-g1 message_id=9562 withdrawn=yes
+```
+- None of the three withdraw lines carries the "already closed on the relay" note. That note appears on all five 16:41:04Z withdrawals of the 11-23 alarms. So each message was still open on the relay when the clear withdrew it.
+- **check_error, as the runbook describes:**
+  - alarm-probe rc 3 at 17:00:26, 17:05:49 and 17:10:26Z; raised on the third (pass 669, timer), msg 9564.
+  - `rm flags/check-error; touch flags/pass` at 17:11Z. In pass 670 (forced, 17:15:31Z) the check gave rc 0, `alarms … -2; 2 alarm message(s) withdrawn`, and alarm-probe is done.
+- **due_not_started:gated-step-2** cleared when the step left the ledger (pass 668, 17:05:39Z, `-1; 1 alarm message(s) withdrawn`).
+- **startup_dialog** cleared when the pane was gone (pass 670).
+- After the clears, `state.json` `relay_messages` is `[]` for all three cleared alarms.
+- A fourth instance: `tick_error:run` (msg 9566), raised at 17:50:34Z and withdrawn at 17:51:26Z with `withdrawn=yes` (check 12 below).
+- Not looked at: the Telegram side ("Withdrawn" text on 9561/9562/9564/9566; no further nudges). One glance by the operator closes it.
+
+### D. Check 12: liveness by hand. **PASS (stale `last_tick_at` shown; a forced tick error shown; no daily line). The runbook's chmod suggestion does not surface in `status` (D-5).**
+
+- **Timer stopped:** `systemctl --user stop claude-epic-driver.timer` at **17:17:11Z** (the last pass was 670 at 17:15:31Z). No tick of any kind ran until 17:48:00Z.
+- **At 17:47:23Z** (30 min 12 s later):
+  ```
+  epic-driver rig50 · run epic-rig50 · OFF (timer inactive; inhibitor held) · not paused
+  last tick 2026-11-27T17:15:31Z (31m ago) ok · last error: none
+  ```
+  `status --json`: `last_tick_at 2026-11-27T17:15:31Z`, `last_tick_ago_s 1923`, `last_tick_error null`, `timer {active: false, next: null}`.
+  The staleness reads from "31m ago" plus "OFF (timer inactive)"; nothing in `status` flags it beyond that.
+- **Forced error 1, the runbook's suggestion (state.json unreadable).** Backup `state.json.pre-chmod`; `chmod 000 state.json`; thin-PATH `epic-driver tick` at 17:48:00Z; `chmod 600` back (sha256 prefix `c7ba2f6e6e908ad2` before and after, mode 600):
+  - tick: `TickError: cannot read …/state.json: [Errno 13] Permission denied`, rc 1. `tick.log`: `17:48:00Z pass failed: TickError: …`.
+  - `status` while unreadable: `epic-driver status: cannot read …/state.json: [Errno 13] Permission denied` (exit 0).
+  - `status` after the restore: `last tick 2026-11-27T17:15:31Z (32m ago) ok · last error: none`. `record_tick_error` reloads `state.json` and returns silently when it cannot, so **this error is never shown by `status`** (D-5).
+- **Forced error 2, recorded.**
+  - Setup: an unreadable `~/epic50-rig/ws/plan/ledger.yaml` and an unreadable `ledger.last_valid.yaml`, with backups `*.pre-chmod`, modes 664 and 600 saved.
+  - At 17:50:33Z: `chmod 000` both, then a thin-PATH tick, then the modes restored. `cmp` shows the contents unchanged.
+  - tick: rc 1, `TickError: the ledger is invalid (cannot read the ledger: [Errno 13] …/ledger.yaml) and no valid copy exists (… ledger.last_valid.yaml)`.
+  - `status` right after:
+    ```
+    epic-driver rig50 · run epic-rig50 · OFF (timer inactive; inhibitor held) · not paused
+    last tick 2026-11-27T17:50:33Z (1s ago) ERROR · last error: 2026-11-27T17:50:33Z TickError: the ledger is invalid (cannot read the ledger: [Errno 13] Permission denied: '/home/anton/epic50-rig/ws/plan/ledger.yaml') and no valid copy exists (…)
+    ALARMS … tick_error run  raised 11-27 17:50 · sends 1 · TickError: the ledger is invalid …
+    ```
+    `--json`: `last_tick_error {at: 17:50:33Z, error: "TickError: …"}`, `last_tick_ok_at 17:48:54Z`. `notify.log`: `17:50:34Z alarm tick_error:run ack=yes dispatched=yes message_id=9566`.
+  - A first attempt, a read-only `logs/checks/recurring-note.log` at 17:48:54Z (pass 671), did not fail the pass: `log_check_run` errors are swallowed. The only cost is that one check-log line was not written.
+- **Timer restarted** at 17:51:15Z (`systemctl --user start claude-epic-driver.timer`). `Persistent=true` ran the missed pass at once: pass 672 (17:51:15Z, journal `Starting … one tick` at 21:51:15 +04) `ok … alarms -1; 1 alarm message(s) withdrawn`.
+  - `notify.log`: `17:51:26Z withdraw alarm tick_error:run message_id=9566 withdrawn=yes` (no "already closed" note; a fourth instance for F).
+  - `status`: `ON (timer active, next … 22:00:00 +04) · last tick 17:51:15Z ok · last error: none`.
+- **No daily line.** `notify.log` has 25 lines in all: 5 `heartbeat` (enable plus phases P1–P4, all on 11-23), and the rest `alarm`/`withdraw`. `grep -ciE 'daily|alive'` gives 0. Nothing but alarms and withdrawals since 11-23 07:57Z. The new steps have no phase, so no phase line was sent.
+
+### E. Check 13, listed case. **NOT RUN by design (no `profiles.toml` change). Finding: on this machine the Code Mode opt-in no longer appears.**
+
+- `claude --version` gives `2.1.332 (Claude Code)`. `~/.claude/profiles.toml` line 30, in `[all-profiles]`: `#CLAUDE_CODE_EXPERIMENTAL_CODE_MODE = 1`. Every rig role uses profile `claude`.
+- **Probe** (no config change):
+  - What ran: a throwaway session on a **separate tmux socket** (`tmux -L probe50`, not the driver's server), in `~/epic50-rig/ws`: `env CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1 claude --model sonnet --effort low`. Nothing was typed; the server was killed after the capture (`codemode-probe-pane.txt`).
+  - Result: **no dialog.** The session started straight into Code Mode:
+    ```
+    ⚠ Code Mode (experimental) is on · this session can be resumed only with Code Mode on
+    ❯
+    ```
+  - Why [checked: `~/.claude.json` keys and the 2.1.332 binary]: `~/.claude.json` has `codeModeCaveatsAcceptedV1: true` and `codeModeAutoModeCaveatAcceptedV1: true`.
+    The opt-in path skips the dialog once the caveats were accepted (function `z()` next to the opt-in code).
+- **The exact change that would be needed:** uncomment line 30 (`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE = 1`). Putting it under `[profile.claude]` would scope it to that profile.
+  - Effect today: **it would not provoke the dialog.** It would silently turn Code Mode on for every session started with that profile, the lead's own included (in `[all-profiles]`: every profile).
+  - To make the dialog appear, the two `codeMode…AcceptedV1` flags in `~/.claude.json` would have to be removed as well. That is the operator's config, not touched.
+- **Ledger `match` is stale for 2.1.332 even if the dialog appeared.**
+  - The dialog is a confirm component with `hideIndexes: true, cancelFirst: true, focus: "cancel", cancelLabel: "No, start without it", armAfterMs: 500` [checked: binary]. Its options render without `1.`, as `❯ No, start without it`.
+  - The rig's `match: 'Code Mode \(experimental\)(?s:.*)❯ 1\. No, start without it'` would then **not** match, and the tick would raise `startup_dialog` ("not in startup_dialogs") instead of answering.
+  - A version-tolerant match: `'Code Mode \(experimental\)(?s:.*)❯ (?:1\. )?No, start without it'`.
+  - The 500 ms arm delay: a key sent within 500 ms of the dialog opening is ignored. The tick answers a pass after the spawn, so this should not bite. [inferred]
+- **Decision for the lead:**
+  - (a) Accept the unlisted-case evidence (the trust dialog, 11-23, and B above) plus the code reading as sufficient for check 13. Mark the listed case "not provokable on 2.1.332 with the caveats accepted".
+  - (b) Approve a test in which the operator temporarily removes the two `codeMode…AcceptedV1` flags *and* uncomments line 30, with the ledger `match` fixed first. Restore both afterwards.
+
+### New defects and observations (live run)
+
+- **D-4 (minor/moderate). `mark <step> done` leaves the step's unconfirmed worker event in the outbox, and a dead session with a pending event is resumed "at once".**
+  - Sequence: trust-worker's implementer never confirmed E-221 (dialog). At 17:11:12Z the step was marked done and the pane killed. Pass 670 then planned E-226 `[resume, step_due] steps: [trust-worker]` ("E-221 left (superseded) by E-226"), via `compute_resume_now` (dead session + unconfirmed outbox entry).
+  - amux-spawn correctly refused: `the transcript of session '…' is missing (…/15cff4c4-….jsonl). A resume without it would start an unrelated, empty conversation — refusing`.
+  - Result: alarm `resume_failed:rig50-trust-worker-rig50-implementer-trust-worker-g1` (msg 9565), **still active**, with a launch backoff that will retry the resume on later passes.
+  - `mark` clears only step-keyed alarms, and no CLI verb drops an outbox entry, so I could not retire it within my authorisation. It is a state edit for the lead: drop E-226 from `outbox` and clear `sessions["implementer:trust-worker"].launch_error`.
+  - Fix direction: `mark <step> done` (and a step done by check) should retire that step's unconfirmed worker events, and a resume should not be planned for a step that is done.
+  - Also, a step-due event to a session whose launch was never confirmed is "step_due" again on resume. With a transcript present, it would have resumed into the same dialog.
+- **O-7. `due_not_started` for a newly added approval-gated step fires on the first pass.** `due_since` comes from its `needs` (done days ago), so it fires before the driver has even asked. It is noise, not wrong.
+- **D-5 (runbook/minor). A tick error caused by an unreadable `state.json` is never shown by `status`.**
+  - `record_tick_error` reloads the state and returns silently, so the error is only in `tick.log`, the journal and the tick's stderr.
+  - Meanwhile `status` exits 0 with an error line. Once the file is readable again, it says `ok · last error: none`.
+  - Runbook fix: use the unreadable-ledger plus unreadable-last-valid method (or any failure after the state loads).
+  - Optional code fix: when the state cannot be read, `status` should say so with exit 1, and record_tick_error could log that it could not record.
+- **O-8.** A lowered `cap` plus a queued event rotated twice (g5→g6 at 16:50, g6→g7 at 17:10). The second came because the rotate was planned at 17:10:26Z, before the cap was restored. It is expected under the design; g6 is parked until the next pass reaps it.
+
+### End state of the rig (2026-11-27 ~17:55Z)
+
+- Timer **active** (next 18:00Z), inhibitor held, not paused, stamps ok (8c1c4c0), listener active.
+- `~/epic50-rig/flags/` holds only `pass`, as found at the start.
+- Ledger = the original plus three things:
+  - `cap` restored to 100000;
+  - `path-probe` (done) and `trust-worker` (done, by operator) left in place;
+  - `gated-step-2` / `RIG-A2` removed.
+  Original in `~/epic50-rig/backup-20261127/ledger.yaml.orig`.
+- Steps: all done; `recurring-note` pending (due 18:09Z) by design.
+- Sessions:
+  - `ws-rig50-driver-g7` idle (spawned by the tick at 17:15:52Z). g5 and g6 were parked, then reaped by the tick (g6 in pass 671). The trust-worker implementer was killed by me (my scratch step).
+  - No probe session left: the `tmux -L probe50` server is killed.
+- **Active alarm: `resume_failed:rig50-trust-worker-rig50-implementer-trust-worker-g1`** (msg 9565, D-4). `E-226` is queued in the outbox, and the tick will retry the resume with backoff; each retry is refused by amux-spawn.
+  - The lead can clear it with a `state.json` edit: remove `E-226` from `outbox`; set `sessions["implementer:trust-worker"].launch_error = null`, or drop that session record.
+  - Alternatively, `disable` withdraws it.
+  - **Lead, 17:56–17:57Z: retired.** The edit above alone was not enough: the next pass planned E-227 `[resume]` at once. The reason was that `steps["trust-worker"].inflight` still named the dead session, which is the real root of D-4: `mark <step> done` does not clear `inflight`. Under `tick.lock` I dropped E-226 and E-227, set `inflight = null`, `launch_error = null` and the session status to `dead`, then ran a tick. The alarm was cleared by condition at 17:57:12Z. The outbox is empty and there are no alarms.
+  - D-4 fix direction, amended: `mark <step> done` must clear the step's `inflight` and retire its unconfirmed events.
+- Left on disk:
+  - `~/epic50-rig/repo2` and `remote2.git` (`main` d3946e0, untouched);
+  - the worktree `…/worktrees/rig50-trust-worker` (branch `epic-step/rig50/trust-worker`, no commits);
+  - `out/path-probe.txt`;
+  - Q-002 `[withdrawn]` in `questions.md`.
+
+## Check 2, idle while logged in: PASS (lead, 2026-11-28)
+
+The operator stayed logged in from 11-27 to 11-28 and left the machine alone overnight. Times are local (+04).
+
+- **No-input window: 13.9 h, 11-27 22:59 → 11-28 12:55.** The source is Slack's `SET_SYSTEM_IDLE idle/active` lines in the user journal, the only input-activity record available. The next longest window was 1.4 h. logind's `IdleHint` stays `no` on this GNOME session, so it gives no evidence either way.
+- **No suspend.** The system journal has no suspend or sleep entry since 11-27 18:00, and uptime is 14 d. The `claude-epic-driver` inhibitor (`sleep:idle`, block) is still listed in `systemd-inhibit --list`.
+- **Ticks kept running.** There are 84 tick runs of `claude-epic-driver.service` inside the window, with 0 failure or error lines. No gap between ticks is longer than about 11 min after 11-27 17:10Z; the largest gaps all come before that, during the live run.
+- **Work kept running.** `recurring-note` reached occurrence 242 (last done 11-28 14:30Z), and driver `ws-rig50-driver-g7` stayed alive and is idle and ok. Status shows no alarms and no notify failures after the 11-27 16:40Z stamp mismatch.
+- **Other timers ran too.** `acdn-monterey-pull.timer` ran at 00:17, 06:17 and 12:17 as scheduled.

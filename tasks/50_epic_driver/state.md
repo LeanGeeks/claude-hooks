@@ -46,7 +46,7 @@ prompt wraps the epic's own prompts). M8's silent-stall gap is stated in brd §6
 | 50-09 | [Role prompts](./50-09-role-prompts_sonnet.md) | done | 50-06, 50-08 | |
 | 50-10 | [Docs and installation](./50-10-docs-and-installation_sonnet.md) | done | 50-08, 50-09 | P0-12 (stamps); units |
 | 50-11 | Workstation root setup (sleep lock with no login) | dropped (P0-6) | — | No file. The id is kept so 50-12 keeps its number. |
-| 50-12 | [Live verification](./50-12-live-verification_human.md) | blocked | 50-10 | **human** |
+| 50-12 | [Live verification](./50-12-live-verification_human.md) | done (signed off 2026-11-30, checks 1 and 3 deferred) | 50-10 | **human**; [sign-off](./50-12-signoff-evidence.md) |
 | 50-13 | [Fixes from the 50-12 live run (F-1..F-4)](./50-13-live-findings_opus.md) | done | 50-10 | lead brief `agents_output/50-13_live_findings_brief.md`; epic-rig50 stays live |
 | 50-14 | Fixes from the reconstructed 50-12 evidence (PATH in driven panes; withdraw cleared alarms) | done | 50-13 | `3ec1b03`; reports `agents_output/50-14_*`; evidence draft `50-12-evidence-reconstructed.md` |
 
@@ -215,3 +215,10 @@ Phase 0 decisions. They stay listed here for the reasoning.
   2026-11-27: `disable` withdraws active alarms' messages too. Two reviews PASS; suite 3286 OK, 2 skipped. Open LOWs
   (review 2): stale tick vs `disable` race (pre-existing), `disable` not bounded on relay timeouts, "superseded by
   relay #None" text on a failed re-raise notify, two doc wordings.
+- **2026-11-30 — 50-12 signed off by the operator, with checks 1 and 3 deferred.** Anton: "postpone intrusive
+  checks, and sign off; I'll initiate the checks next time when I can log out and reboot." The 11-27 live run (agent)
+  passed 8, 9, 11, 12 and the M2 PATH part of check 1; check 2 passed 11-28 (13.9 h idle, no suspend). 13 not run by
+  design (the Code Mode opt-in no longer appears). Checks 1 (reboot) and 3 (logout/login) wait for the operator's next
+  attended logout/reboot, ideally with 037 in flight. Follow-ups listed in the sign-off §4: D-2 (gate 4 should check each
+  ledger repo's main checkout; 037's four repos checked trusted by hand), D-4, D-5, 50-14 LOWs. Next: disable
+  `epic-rig50`, enable `epic-037`.

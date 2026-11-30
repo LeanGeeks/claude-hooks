@@ -3,7 +3,7 @@
 Template for the operator. Fill the Evidence and Timestamp lines as you go (paste commands, output, screenshots paths).
 Spec of the checks: [50-12-live-verification_human.md](./50-12-live-verification_human.md). Guide: `docs/epic-driver.md`.
 
-Signed off by: ______________________  Date: ______________
+Signed off by: Anton (operator; recorded by the lead)  Date: 2026-11-30 — **with checks 1 and 3 deferred**, see §4
 
 ## 0. The rig (already built; nothing is enabled)
 
@@ -303,8 +303,34 @@ It disables and removes the three units and the installed files, and leaves `~/.
 
 ## 4. Sign-off
 
-All 13 checks passed: yes / no.  Failures and follow-ups:
+All 13 checks passed: **no, signed off with deferrals** (Anton, 2026-11-30: "postpone intrusive checks, and sign off;
+I'll initiate the checks next time when I can log out and reboot"). Evidence: [50-12-evidence-reconstructed.md](./50-12-evidence-reconstructed.md)
+(reconstruction 11-27, live run 11-27, check 2 on 11-28).
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Reboot, login, no terminal | **Deferred** (operator-initiated, next attended reboot). The PATH part (M2) passed live on 11-27 after 50-14 |
+| 2 | No suspend over 8 h idle | PASS (11-28: 13.9 h no-input window, no suspend, 84 ticks) |
+| 3 | Server outlives its terminal | **Deferred** (logout/login, operator-initiated). The scope move was shown on 11-23 |
+| 4 | Attach | PASS |
+| 5 | Kill a worker's pane | PASS |
+| 6 | Forced rotate | PASS |
+| 7 | Deferred while text is in the input line | PASS |
+| 8 | Question through the relay | PASS (second question withdrawn, 11-27) |
+| 9 | Never-seen worktree | PASS (dialog shown, `startup_dialog` alarm, nothing typed). D-2: the worker repo's main checkout must be trusted |
+| 10 | Toy ledger end to end | PASS |
+| 11 | Alarms reach Telegram | PASS (withdrawal on clear, 11-27) |
+| 12 | Liveness by hand | PASS (D-5 runbook note) |
+| 13 | Startup dialog, listed case | Not run by design; the Code Mode opt-in no longer appears on this machine (2.1.332) |
 
 ```
-
+Follow-ups:
+- Checks 1 and 3: the operator runs them at the next attended logout/reboot, with a live run (037) in flight;
+  results appended to 50-12-evidence-reconstructed.md.
+- D-2: enable gate 4 checks only the workspace and the state root; it should also check each ledger repo's main
+  checkout. For 037 all four repos (acdn-workspace, activecdn-module, caddy-apps, dev-tools) were checked trusted
+  on 2026-11-30.
+- D-4: `mark <step> done` must clear the step's `inflight` and retire its unconfirmed events.
+- D-5: `status` should report an unreadable `state.json` (exit 1); runbook check 12 method fixed.
+- Open LOWs from the 50-14 review 2 (state.md 2026-11-27 entry).
 ```

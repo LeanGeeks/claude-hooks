@@ -1,6 +1,6 @@
 # 50-12 — Live verification (human)
 
-**Status:** todo · **Depends on:** 50-10 · **Owner:** human (operator present)
+**Status:** done 2026-11-30 (signed off; checks 1 and 3 deferred, see [sign-off](./50-12-signoff-evidence.md) §4) · **Depends on:** 50-10 · **Owner:** human (operator present)
 **Read first:** [brd.md](./brd.md) §6, §7 · [architecture.md](./architecture.md) §9.3, §11.3, §11.4, §12.5, §15,
 §18.1, §21, §22 (after a reboot) · [state.md](./state.md) P0-3, P0-5, P0-6, P0-11
 
