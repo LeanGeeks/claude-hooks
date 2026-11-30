@@ -4480,12 +4480,30 @@ def delivery_confirmation(entry: Dict[str, Any], reading: SessionReading) -> Opt
     if t0 is None or not event:
         return None
     prompt = prompt_with_event(reading, event, t0)
+    if prompt is None and tail_starts_after(reading, t0):
+        prompt = _prompt_with_event_in_full_transcript(reading.transcript_path, event, t0)
     if prompt is None:
         return None
     start = _first_at_or_after(_events_of(reading, "turn_start"), t0)
     if start is None:
         return None
     return {"prompt_at": prompt.get("timestamp"), "turn_start_at": start[1].get("ts")}
+
+
+def tail_starts_after(reading: SessionReading, since: float) -> bool:
+    """The bounded tail was read and is proven to begin after ``since``, so it cannot show a prompt from then."""
+    return bool(reading.transcript_path) and reading.transcript_first_at is not None \
+        and reading.transcript_first_at > since
+
+
+def _prompt_with_event_in_full_transcript(transcript_path: Optional[str], event: str,
+                                          since: float) -> Optional[Dict[str, Any]]:
+    """:func:`prompt_with_event` over the whole transcript (a worker's seed prompt is its first line)."""
+    pattern = _event_id_re(event)
+    for p in asl.user_prompt_entries_containing(transcript_path, event, since=since):
+        if pattern.search(str(p.get("text") or "")):
+            return p
+    return None
 
 
 def delivery_provably_absent(entry: Dict[str, Any], reading: SessionReading) -> bool:

@@ -1300,11 +1300,44 @@ def user_prompt_entries(transcript_path: str | None, since: Any = None) -> list[
     joins its text blocks. With ``since`` only prompts at or after that time.
     Fail-soft: ``[]`` on any problem.
     """
+    return _prompt_records(_tail_entries(transcript_path), since)
+
+
+def user_prompt_entries_containing(transcript_path: str | None, needle: str,
+                                   since: Any = None) -> list[dict[str, Any]]:
+    """Like :func:`user_prompt_entries`, over the WHOLE transcript, keeping only lines that contain ``needle``.
+
+    For a prompt older than the bounded tail: a worker's seed prompt is its first
+    line, and a busy worker's transcript outgrows the tail within one tick. The
+    file is streamed and ``needle`` is a byte pre-filter, so only matching lines
+    are parsed. Fail-soft: ``[]`` on any problem.
+    """
+    if not transcript_path or not needle:
+        return []
+    raw = needle.encode("utf-8")
+    entries: list[dict[str, Any]] = []
+    try:
+        with open(transcript_path, "rb") as f:
+            for line in f:
+                if raw not in line:
+                    continue
+                try:
+                    obj = json.loads(line.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    entries.append(obj)
+    except (OSError, ValueError):
+        return []
+    return _prompt_records(entries, since)
+
+
+def _prompt_records(entries: list[dict[str, Any]], since: Any) -> list[dict[str, Any]]:
     since_epoch = _epoch_of(since) if since is not None else None
     if since is not None and since_epoch is None:
         return []
     out: list[dict[str, Any]] = []
-    for entry in _tail_entries(transcript_path):
+    for entry in entries:
         if not _is_real_user_turn(entry):
             continue
         if since_epoch is not None:

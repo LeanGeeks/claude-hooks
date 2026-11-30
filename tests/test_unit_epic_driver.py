@@ -2167,6 +2167,36 @@ class TestDeliveryConfirmation(unittest.TestCase):
                          [ev("turn_start", "2026-11-24T09:30:07Z")])
         self.assertIsNone(edl.delivery_confirmation(entry, r))
 
+    def _seed_transcript(self, seed_text):
+        """A transcript whose seed prompt is its first line, followed by tool output (no prompts)."""
+        import json, tempfile
+        fd, path = tempfile.mkstemp(suffix=".jsonl")
+        self.addCleanup(os.unlink, path)
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps({"type": "user", "timestamp": "2026-11-24T09:30:07.200Z",
+                                "message": {"role": "user", "content": seed_text}}) + "\n")
+            for i in range(50):
+                f.write(json.dumps({"type": "user", "timestamp": "2026-11-24T09:40:00Z",
+                                    "message": {"role": "user", "content": [
+                                        {"type": "tool_result", "tool_use_id": f"t{i}", "content": "x"}]}}) + "\n")
+        return path
+
+    def test_seed_prompt_older_than_the_tail_is_found_in_the_full_transcript(self):
+        # 037 run, 11-30: workers' seed prompts fell out of the 1 MB tail before the next tick.
+        entry = {"event": "E-41", "sends": ["2026-11-24T09:30:06Z"]}
+        path = self._seed_transcript("EVENT E-41: read /x")
+        start = [ev("turn_start", "2026-11-24T09:30:07.300000+00:00")]
+        r = edl.SessionReading(name="s", prompts=[], events=start, transcript_path=path,
+                               transcript_first_at=_t("2026-11-24T09:40:00Z"))
+        conf = edl.delivery_confirmation(entry, r)
+        self.assertEqual(conf["prompt_at"], "2026-11-24T09:30:07.200Z")
+        # the tail reaches back to the send: no full scan (the tail already proves what it shows)
+        covered = edl.SessionReading(name="s", prompts=[], events=start, transcript_path=path,
+                                     transcript_first_at=_t("2026-11-24T09:30:00Z"))
+        self.assertIsNone(edl.delivery_confirmation(entry, covered))
+        # the event-id boundary holds in the full scan too
+        self.assertIsNone(edl.delivery_confirmation({"event": "E-4", "sends": ["2026-11-24T09:30:06Z"]}, r))
+
     SEND_ISO = "2026-11-24T09:30:06Z"
 
     def proven(self, prompts=(), events=(), **kw):
