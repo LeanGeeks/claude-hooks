@@ -17,7 +17,8 @@ can replay it.
 6. [CLI reference](#cli-reference)
 7. [enable / disable subcommands](#enable--disable-subcommands)
 8. [Uninstall](#uninstall)
-9. [CLAUDE_INSTALL_NO_EXTERNAL seam](#claude_install_no_external-seam)
+9. [CLAUDE_BIN](#claude_bin)
+10. [CLAUDE_INSTALL_NO_EXTERNAL seam](#claude_install_no_external-seam)
 
 ---
 
@@ -113,7 +114,28 @@ to install.
 
 **`statusline`**
 - `~/.claude/statusline/statusline.py` — status-line script
-- `~/.claude/settings.json` — `statusLine` and `subagentStatusLine` keys
+- `~/.claude/settings.json` — the `statusLine` key. `subagentStatusLine` is
+  **not** written any more: Claude Code deprecated it in favour of mods. Every
+  install deletes the key if an earlier install left it (whether or not this
+  feature is selected), and removes the old `~/.claude/statusline/subagent.py`.
+- The **`agent-rows` mod** (terminal agent-panel rows), installed with the
+  `claude` CLI, after the settings write:
+  1. `claude plugin marketplace add <checkout> --scope user` registers this
+     checkout as the marketplace `claude-hooks` (if it is already registered at
+     another path, because the checkout moved, it is removed first and re-added);
+  2. `claude plugin install agent-rows@claude-hooks --scope user`.
+
+  Both steps are skipped when already in place (state is read from
+  `claude plugin marketplace list --json` and `claude plugin list --json`), so a
+  re-run changes nothing. The mod is **not copied**: Claude Code reads
+  `plugins/agent-rows/` live from the checkout, so an edit reaches a session on
+  `/reload-plugins` or a restart, and the installed mod follows whatever the
+  checkout has checked out. If `claude` is not found, or a `claude plugin` call
+  fails, the installer warns and carries on (the summary says "not installed");
+  agent rows then stay at the engine default. Uninstalling the feature runs
+  `claude plugin uninstall agent-rows@claude-hooks --scope user` and
+  `claude plugin marketplace remove claude-hooks`. The mod belongs to this
+  feature, so `--yes` manifest replay installs it.
 
 **`permission-hooks`**
 - Hook modules copied to `~/.claude/hooks/`
@@ -442,6 +464,13 @@ tmux start, but the currently running server keeps the options active until it
 exits or they are manually reverted.
 
 ---
+
+## CLAUDE_BIN
+
+`CLAUDE_BIN` names the `claude` executable the statusline feature's plugin step
+runs (default: `claude` on `PATH`). Tests point it at a stub that logs its
+arguments. With `CLAUDE_INSTALL_NO_EXTERNAL=1` and `CLAUDE_BIN` unset the plugin
+step is skipped, so a test run can never reach the real `claude`.
 
 ## CLAUDE_INSTALL_NO_EXTERNAL seam
 

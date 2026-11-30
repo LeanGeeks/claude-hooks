@@ -42,6 +42,7 @@ TEST_MODULES = {
     "unit_installer": "test_unit_installer",
     "unit_python_compat": "test_unit_python_compat",
     "installer_migration": "test_installer_migration",
+    "installer_agent_rows": "test_installer_agent_rows",
     "unit_decision": "test_unit_decision_mapper",
     "unit_state": "test_unit_state_store",
     "unit_whitelist": "test_unit_whitelist",

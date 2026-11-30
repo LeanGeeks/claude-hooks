@@ -9,7 +9,7 @@ Read [brd.md](./brd.md) and [architecture.md](./architecture.md) first. Each tas
 |---|------|--------|------------|-------|
 | 54-01 | [The `agent-rows` mod and its marketplace entry](./54-01-agent-rows-mod_opus.md) | done | — | New runtime (the mod API); cross-row alignment. |
 | 54-02 | [Side-by-side check against `subagent.py`](./54-02-side-by-side-check_human.md) | blocked | 54-01 | **human; awaiting operator evidence** (`54-02-signoff-evidence.md`). Blocks 54-04 only; continue with 54-03 while it waits. |
-| 54-03 | [Installer: install the mod, retire the setting](./54-03-installer_sonnet.md) | todo | 54-01 | `install.sh` and installer tests only. |
+| 54-03 | [Installer: install the mod, retire the setting](./54-03-installer_sonnet.md) | done | 54-01 | `install.sh` and installer tests only. |
 | 54-04 | [Retire the Python subagent line, update the docs](./54-04-retire-python-and-docs_sonnet.md) | todo | 54-02, 54-03 | Deletes `subagent.py`. From its commit, sessions in this checkout show default agent rows until 54-05. |
 | 54-05 | [Install and live verification](./54-05-install-and-live-verification_human.md) | todo | 54-04 | **human.** h02 waits for task 52. |
 
@@ -91,3 +91,25 @@ Read [brd.md](./brd.md) and [architecture.md](./architecture.md) first. Each tas
   - **For 54-02:** a `--plugin-dir` session's mod body replaces the `subagentStatusLine` row, so compare one
     session with the flag and one without. Also watch for row flicker (two rows disagreeing on widths).
 - **2026-11-30 — 54-02 blocked**, awaiting the operator's `54-02-signoff-evidence.md`. 54-03 next.
+- **2026-11-30 — 54-01 committed** as `277aa6c` (30 files, with the epic folder and stub).
+- **2026-11-30 — 54-03 in progress.** Implementer (sonnet) spawned.
+- **2026-11-30 — 54-03 implemented.** Hooks suite 3296 → 3308 OK (skipped=2); new
+  `tests/test_installer_agent_rows.py`. Reviewer spawned.
+  - **Invariant 2 deviation (harmless).** To capture the real `--json` list shapes, the implementer ran one
+    `claude plugin marketplace add` and one `claude plugin install` against a throwaway
+    `HOME`/`CLAUDE_CONFIG_DIR` in `/tmp`, then deleted it. The manager checked the real config afterwards:
+    `~/.claude/settings.json` (mtime 11-27) and `plugins/installed_plugins.json` (11-26) are untouched;
+    `known_marketplaces.json` holds only the two official marketplaces (its 16:19 mtime is a routine
+    catalogue refresh); nothing names `agent-rows`. Later briefs forbid these commands even against a
+    scratch HOME.
+- **2026-11-30 — 54-03 done.** Review 1 PASS (4 mutations of `install.sh` all caught) with 2 LOW: the
+  marketplace same-path check was a plain string match (symlinked checkout → remove/re-add churn), and
+  unreadable `list` output was untested. The fix normalises both paths and adds 5 tests. Review 2 PASS; its
+  mutations (plain match → 3 fail; no `readlink -f` → 2 fail) were caught. Final: hooks suite 3313 OK
+  (skipped=2), agent-rows installer module 17.
+  - **Accepted LOW:** `readlink -f` is missing on macOS before 12.3. There the check falls back to the plain
+    comparison, so the only cost is the old churn with a symlinked checkout. Not fixed.
+  - The installer gained `CLAUDE_INSTALL_NO_EXTERNAL`: with it set and `CLAUDE_BIN` unset, the plugin step is
+    skipped. The other installer tests and `--dry-run` tests set it, so they never reach the real `claude`.
+  - Reports: `agents_output/54-03_{implementation,review,review_2,fix}_report*.md`.
+- **2026-11-30 — stopped before 54-04.** It waits for 54-02's sign-off from the operator.

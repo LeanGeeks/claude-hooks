@@ -28,3 +28,15 @@ Found in 54-01:
 - **The provider rule for effort behind a router** (P0-7): an agent on a Claude model through
   claude-code-router shows no effort, though the request carried one. `lastRequest.model` names the
   model that answered, which could decide this per agent instead of per session.
+
+Found in 54-03:
+
+- **A real `claude plugin` round trip in a sandbox.** `HOME=<tmp> CLAUDE_CONFIG_DIR=<tmp>/.claude claude plugin
+  marketplace add <checkout>` and `plugin install` work against a throwaway config, so a skippable
+  (needs-`claude`) installer test could check the stub's fixture shapes against the real CLI on every run,
+  catching a format change in a future Claude Code release. Left out: it adds a second place that writes
+  plugin state, and invariant 2 makes agents wary of it.
+- **`claude plugin install --marketplace <path>`** adds the marketplace and installs in one call; the
+  installer keeps two calls so a moved checkout can be detected and repaired.
+- **`install.sh --uninstall` when the mod was never installed** prints two warnings (the plugin and
+  marketplace are absent). Reading the list first, as the install path does, would make it silent.

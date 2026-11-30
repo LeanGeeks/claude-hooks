@@ -154,7 +154,7 @@ REQUIRED_HOOKS=(
 # ---------------------------------------------------------------------------
 # Feature: statusline
 # ---------------------------------------------------------------------------
-feature_statusline_title()      { echo "Statusline (+ per-subagent rows)"; }
+feature_statusline_title()      { echo "Statusline (+ per-subagent rows mod)"; }
 feature_statusline_writes()     { echo ""; }
 feature_statusline_default()    { echo "install"; }
 feature_statusline_requires()   { echo ""; }
@@ -193,15 +193,12 @@ feature_statusline_install() {
     log_info "Installed: statusline.py → $GLOBAL_STATUSLINE_DIR/statusline.py"
     STATUSLINE_INSTALLED=true
 
-    # Per-subagent status line
-    local subagent_script="$PROJECT_STATUSLINE_DIR/subagent.py"
-    if [[ -f "$subagent_script" ]]; then
-        cp "$subagent_script" "$GLOBAL_STATUSLINE_DIR/subagent.py"
-        chmod +x "$GLOBAL_STATUSLINE_DIR/subagent.py"
-        SUBAGENT_STATUSLINE_INSTALLED=true
-        log_info "Installed: subagent.py → $GLOBAL_STATUSLINE_DIR/subagent.py"
-    else
-        log_warn "subagent.py not found — agent panel rows stay at their defaults"
+    # The per-subagent rows are now the agent-rows mod (installed by
+    # _claude_plugin_step after the settings write). The old script and the
+    # subagentStatusLine key are retired: remove what earlier installs left.
+    if [[ -e "$GLOBAL_STATUSLINE_DIR/subagent.py" ]]; then
+        rm -f "$GLOBAL_STATUSLINE_DIR/subagent.py"
+        log_info "Removed retired subagent.py from $GLOBAL_STATUSLINE_DIR"
     fi
 
     # Pricing config
@@ -238,7 +235,7 @@ feature_statusline_uninstall() {
 
     # Remove artifacts
     rm -f "$GLOBAL_STATUSLINE_DIR/statusline.py"
-    rm -f "$GLOBAL_STATUSLINE_DIR/subagent.py"
+    rm -f "$GLOBAL_STATUSLINE_DIR/subagent.py"   # retired; old installs may still have it
     rm -f "$GLOBAL_STATUSLINE_DIR/pricing.default.json"
     rmdir "$GLOBAL_STATUSLINE_DIR" 2>/dev/null || true
     log_info "Removed statusline files from $GLOBAL_STATUSLINE_DIR"
@@ -255,8 +252,9 @@ feature_statusline_uninstall() {
     fi
 
     # Settings keys removed by _remove_hooks_for_feature (statusLine, subagentStatusLine)
+    # (subagentStatusLine stays listed so installs from before the mod are cleaned too.)
     UNINSTALL_SETTINGS_KEYS+=" statusLine subagentStatusLine"
-    log_info "Statusline uninstalled"
+    log_info "Statusline uninstalled (the agent-rows plugin is removed after the settings write)"
 }
 
 # ---------------------------------------------------------------------------
@@ -2769,13 +2767,11 @@ build_and_write_settings() {
         log_info "  - refreshInterval: 30"
     fi
 
-    # subagent statusline contribution
-    if [[ "${SUBAGENT_STATUSLINE_INSTALLED:-false}" == true ]]; then
-        merged=$(echo "$merged" | jq \
-            --arg cmd "python3 $GLOBAL_STATUSLINE_DIR/subagent.py" \
-            '. + {subagentStatusLine: {type: "command", command: $cmd}}')
-        log_info "SubagentStatusLine configuration merged:"
-        log_info "  - command: python3 $GLOBAL_STATUSLINE_DIR/subagent.py"
+    # subagentStatusLine is deprecated in favour of the agent-rows mod. Only the
+    # statusline feature ever wrote it, so drop it on every install, selected or not.
+    if echo "$merged" | jq -e 'has("subagentStatusLine")' >/dev/null 2>&1; then
+        merged=$(echo "$merged" | jq 'del(.subagentStatusLine)')
+        log_info "Removed deprecated settings key: subagentStatusLine (replaced by the agent-rows mod)"
     fi
 
     # Uninstall settings mutations (§4, 29-05)
@@ -2801,6 +2797,147 @@ build_and_write_settings() {
         cp "$BACKUP_FILE" "$GLOBAL_CONFIG"
         exit 1
     fi
+}
+
+# =============================================================================
+# claude plugin step — the agent-rows mod (epic 54)
+# =============================================================================
+
+# _claude_plugin_bin
+# Sets CLAUDE_PLUGIN_BIN to the claude executable to use, or returns 1 with
+# AGENT_ROWS_STATUS set. (Not a $(...) call: it must set globals and log.)
+# CLAUDE_BIN overrides PATH lookup (the test seam). With
+# CLAUDE_INSTALL_NO_EXTERNAL=1 and no CLAUDE_BIN, the real claude is never
+# called: the plugin config lives outside the files this installer owns.
+_claude_plugin_bin() {
+    if [[ -z "${CLAUDE_BIN:-}" && "${CLAUDE_INSTALL_NO_EXTERNAL:-}" == "1" ]]; then
+        log_info "[NO_EXTERNAL] claude plugin step skipped (set CLAUDE_BIN to exercise it)"
+        AGENT_ROWS_STATUS="skipped (CLAUDE_INSTALL_NO_EXTERNAL)"
+        return 1
+    fi
+    local bin="${CLAUDE_BIN:-claude}"
+    if [[ "$bin" != */* ]]; then
+        bin=$(command -v "$bin" 2>/dev/null) || bin=""
+    fi
+    if [[ -z "$bin" || ! -x "$bin" ]]; then
+        log_warn "claude CLI not found — agent rows stay at the engine default (install claude, then re-run install.sh)"
+        AGENT_ROWS_STATUS="not installed (claude CLI not found)"
+        return 1
+    fi
+    CLAUDE_PLUGIN_BIN="$bin"
+}
+
+# _claude_plugin_run <claude> <args...>
+# Runs one claude plugin command; a failure warns and returns 1, never aborts.
+_claude_plugin_run() {
+    local claude="$1"; shift
+    log_info "claude $*"
+    local out
+    if ! out=$("$claude" "$@" 2>&1 </dev/null); then
+        log_warn "claude $* failed: $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ')"
+        return 1
+    fi
+    return 0
+}
+
+# _norm_path <path> — resolved, trailing-slash-free form for comparison; falls
+# back to the slash-stripped raw string when the path no longer exists.
+_norm_path() {
+    local p="$1" r
+    while [[ "${#p}" -gt 1 && "$p" == */ ]]; do p="${p%/}"; done
+    if [[ -n "$p" ]] && r=$(readlink -f -- "$p" 2>/dev/null) && [[ -n "$r" ]]; then
+        printf '%s' "$r"
+    else
+        printf '%s' "$p"
+    fi
+}
+
+# _claude_plugin_install <claude>
+# Idempotent: adds the checkout as marketplace "claude-hooks" and installs
+# agent-rows@claude-hooks; changes nothing when both are already in place.
+_claude_plugin_install() {
+    local claude="$1" mkt_json plugins_json mkt_path
+    local ok=true
+
+    # `list --json` entries: {name, source: "directory", path, installLocation}
+    if ! mkt_json=$("$claude" plugin marketplace list --json 2>/dev/null </dev/null) \
+       || ! echo "$mkt_json" | jq -e 'type == "array"' >/dev/null 2>&1; then
+        log_warn "Could not read 'claude plugin marketplace list --json' — leaving the agent-rows mod alone"
+        AGENT_ROWS_STATUS="not installed (marketplace list failed)"
+        return 0
+    fi
+    mkt_path=$(echo "$mkt_json" | jq -r --arg n "claude-hooks" \
+        '[.[] | select(.name == $n)] | if length == 0 then "::absent::"
+         else (.[0] | if .source == "directory" then (.path // "") else "::other::" end) end')
+    if [[ "$mkt_path" != "::absent::" && "$mkt_path" != "::other::" \
+          && "$(_norm_path "$mkt_path")" == "$(_norm_path "$SCRIPT_DIR")" ]]; then
+        log_info "Marketplace claude-hooks already points at $SCRIPT_DIR"
+    else
+        if [[ "$mkt_path" != "::absent::" ]]; then
+            log_info "Marketplace claude-hooks points elsewhere ($mkt_path) — re-adding from $SCRIPT_DIR"
+            _claude_plugin_run "$claude" plugin marketplace remove claude-hooks || ok=false
+        fi
+        if [[ "$ok" == true ]]; then
+            _claude_plugin_run "$claude" plugin marketplace add "$SCRIPT_DIR" --scope user || ok=false
+        fi
+    fi
+
+    # `list --json` entries: {id: "name@marketplace", scope, enabled, ...}
+    if [[ "$ok" == true ]]; then
+        if ! plugins_json=$("$claude" plugin list --json 2>/dev/null </dev/null) \
+           || ! echo "$plugins_json" | jq -e 'type == "array"' >/dev/null 2>&1; then
+            log_warn "Could not read 'claude plugin list --json' — leaving the agent-rows mod alone"
+            ok=false
+        elif echo "$plugins_json" | jq -e '[.[] | select(.id == "agent-rows@claude-hooks" and .scope == "user")] | length > 0' >/dev/null 2>&1; then
+            log_info "Plugin agent-rows@claude-hooks already installed"
+        else
+            _claude_plugin_run "$claude" plugin install agent-rows@claude-hooks --scope user || ok=false
+        fi
+    fi
+
+    if [[ "$ok" == true ]]; then
+        AGENT_ROWS_STATUS="installed (read live from $SCRIPT_DIR/plugins/agent-rows)"
+    else
+        AGENT_ROWS_STATUS="not installed (a claude plugin call failed — see warnings)"
+    fi
+}
+
+# _claude_plugin_uninstall <claude>
+_claude_plugin_uninstall() {
+    local claude="$1" ok=true
+    _claude_plugin_run "$claude" plugin uninstall agent-rows@claude-hooks --scope user || ok=false
+    _claude_plugin_run "$claude" plugin marketplace remove claude-hooks || ok=false
+    if [[ "$ok" == true ]]; then
+        AGENT_ROWS_STATUS="removed"
+    else
+        AGENT_ROWS_STATUS="removal incomplete (a claude plugin call failed — see warnings)"
+    fi
+}
+
+# _claude_plugin_step
+# Runs after build_and_write_settings. Belongs to the statusline feature: acts
+# only when that feature was installed/updated (install) or uninstalled.
+# A failure here warns; it never fails the install or restores the settings backup.
+_claude_plugin_step() {
+    local action="${FEATURE_ACTIONS[statusline]:-skip}" state="${FEATURE_STATE[statusline]:-skipped}"
+    local want=""
+    if [[ ( "$action" == install || "$action" == update ) \
+          && "$state" == installed && "$STATUSLINE_INSTALLED" == true ]]; then
+        want=install
+    elif [[ "$action" == uninstall && "$state" != failed ]]; then
+        want=uninstall
+    else
+        return 0
+    fi
+    log_step "Agent rows mod (claude plugin)"
+    CLAUDE_PLUGIN_BIN=""
+    _claude_plugin_bin || return 0
+    if [[ "$want" == install ]]; then
+        _claude_plugin_install "$CLAUDE_PLUGIN_BIN"
+    else
+        _claude_plugin_uninstall "$CLAUDE_PLUGIN_BIN"
+    fi
+    return 0
 }
 
 # =============================================================================
@@ -3159,7 +3296,7 @@ declare -a INSTALLED_MODULES=()
 # Set by the closing import smoke test; forces a non-zero exit.
 HOOK_IMPORT_FAILED=false
 STATUSLINE_INSTALLED=false
-SUBAGENT_STATUSLINE_INSTALLED=false
+AGENT_ROWS_STATUS="not selected"   # summary text for the agent-rows mod (see _claude_plugin_step)
 COMMANDS_INSTALLED=false
 AMUX_SPAWN_INSTALLED=false
 AMUX_CODEX_STATUS="not probed"
@@ -4589,6 +4726,10 @@ done
 log_step "Merging and writing settings"
 build_and_write_settings
 
+# claude plugin calls rewrite settings.json themselves, so they run only after
+# the settings write above (never between its read and its write).
+_claude_plugin_step
+
 # The epic-driver stamps go last, after every other feature has installed (their
 # shared modules are what the stamps cover)
 _epic_driver_finalize_stamps
@@ -4625,11 +4766,7 @@ if [[ "$STATUSLINE_INSTALLED" == true ]]; then
 else
     echo "  - statusLine: not installed (missing statusline.py or feature not selected)"
 fi
-if [[ "$SUBAGENT_STATUSLINE_INSTALLED" == true ]]; then
-    echo "  - subagentStatusLine: installed and configured ($GLOBAL_STATUSLINE_DIR/subagent.py)"
-else
-    echo "  - subagentStatusLine: not installed (missing subagent.py)"
-fi
+echo "  - agent rows (mod agent-rows@claude-hooks): $AGENT_ROWS_STATUS"
 
 if [[ "$COMMANDS_INSTALLED" == true ]]; then
     echo "  - slash commands: installed ($GLOBAL_COMMANDS_DIR/) — /yolo, /yolo-off"
