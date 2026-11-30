@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS messages (
     nudge_schedule_override  TEXT,
     escalate_at              TIMESTAMP,
     escalate_to_token_hash   TEXT,
-    parent_message_id        INTEGER
+    parent_message_id        INTEGER,
+    answer_seq               INTEGER
 );
 
 CREATE INDEX IF NOT EXISTS messages_state_expiry
@@ -69,6 +70,22 @@ CREATE INDEX IF NOT EXISTS messages_answer_feed
 
 CREATE INDEX IF NOT EXISTS messages_escalation_due
     ON messages(state, escalate_at) WHERE escalate_at IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS messages_answer_seq_unique
+    ON messages(answer_seq) WHERE answer_seq IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS messages_answer_feed_seq
+    ON messages(telegram_chat_id, installation_id, answer_seq);
+
+CREATE TRIGGER IF NOT EXISTS messages_answer_seq_alloc
+AFTER UPDATE OF state ON messages
+FOR EACH ROW WHEN NEW.state = 'answered' AND NEW.answer_seq IS NULL
+BEGIN
+  UPDATE messages
+     SET answer_seq = (SELECT COALESCE(MAX(answer_seq), 0) + 1 FROM messages
+                        WHERE answer_seq IS NOT NULL)
+   WHERE id = NEW.id;
+END;
 
 CREATE TABLE IF NOT EXISTS recipients (
     telegram_chat_id  INTEGER PRIMARY KEY,
@@ -166,6 +183,40 @@ MIGRATIONS: dict[int, list[str]] = {
         # non-null escalate_at are ever scanned.
         "CREATE INDEX IF NOT EXISTS messages_escalation_due"
         " ON messages(state, escalate_at) WHERE escalate_at IS NOT NULL;",
+    ],
+    6: [
+        # Answer sequence (epic 51 D1): a monotonic, gap-tolerant number given
+        # to a message at the moment its state flips to 'answered', so the
+        # answer feed can be cursored by answer order instead of id order.
+        # Allocated only by the trigger below; no Python code assigns it.
+        "ALTER TABLE messages ADD COLUMN answer_seq INTEGER;",
+        "CREATE UNIQUE INDEX IF NOT EXISTS messages_answer_seq_unique"
+        " ON messages(answer_seq) WHERE answer_seq IS NOT NULL;",
+        "CREATE INDEX IF NOT EXISTS messages_answer_feed_seq"
+        " ON messages(telegram_chat_id, installation_id, answer_seq);",
+        # Backfill existing answered rows in (answered_at, id) order. A temp
+        # table keyed by id keeps this linear (a correlated subquery over a
+        # derived table would be O(n^2)). Created before the trigger exists,
+        # so the UPDATE below cannot fire it.
+        "CREATE TEMP TABLE _answer_seq_backfill (id INTEGER PRIMARY KEY, seq INTEGER NOT NULL);",
+        "INSERT INTO _answer_seq_backfill(id, seq)"
+        " SELECT id, ROW_NUMBER() OVER (ORDER BY answered_at, id)"
+        " FROM messages WHERE state = 'answered';",
+        "UPDATE messages SET answer_seq ="
+        " (SELECT seq FROM _answer_seq_backfill b WHERE b.id = messages.id)"
+        " WHERE state = 'answered';",
+        "DROP TABLE _answer_seq_backfill;",
+        """
+        CREATE TRIGGER IF NOT EXISTS messages_answer_seq_alloc
+        AFTER UPDATE OF state ON messages
+        FOR EACH ROW WHEN NEW.state = 'answered' AND NEW.answer_seq IS NULL
+        BEGIN
+          UPDATE messages
+             SET answer_seq = (SELECT COALESCE(MAX(answer_seq), 0) + 1 FROM messages
+                                WHERE answer_seq IS NOT NULL)
+           WHERE id = NEW.id;
+        END;
+        """,
     ],
 }
 

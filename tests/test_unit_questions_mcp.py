@@ -568,6 +568,93 @@ class TestIndexRoundTrip(QuestionsLibTestCase):
         self.assertIn("4002", idx.messages)
 
 
+class TestIndexTokenFingerprint(QuestionsLibTestCase):
+    """Epic 51 architecture §4: the entry records its feed — the fingerprint only."""
+
+    def _raw_index(self) -> str:
+        return self.index_path.read_text(encoding="utf-8")
+
+    def test_ask_records_the_token_fingerprint(self):
+        self._call_ask(title="Feed test", message_id=6001)
+        entry = qll.read_index(self.index_path).messages["6001"]
+        self.assertEqual(entry.token_fp, qll.token_fingerprint("rly_hpl_token"))
+        self.assertIsNone(entry.outcome)
+        self.assertNotIn("rly_hpl_token", self._raw_index(), "token material in the index")
+
+    def test_ask_to_another_role_records_that_roles_feed(self):
+        self._call_ask(title="Tech", role="htl", message_id=6002)
+        entry = qll.read_index(self.index_path).messages["6002"]
+        self.assertEqual(entry.token_fp, qll.token_fingerprint("rly_htl_token"))
+        self.assertNotIn("rly_htl_token", self._raw_index())
+
+    def test_notify_ack_records_the_token_fingerprint(self):
+        self._call_notify(text="Ack me", ack=True, message_id=6003)
+        entry = qll.read_index(self.index_path).messages["6003"]
+        self.assertIsNone(entry.qid)
+        self.assertEqual(entry.token_fp, qll.token_fingerprint("rly_hpl_token"))
+        self.assertNotIn("rly_hpl_token", self._raw_index())
+
+
+class TestAbsentQuestionsNothingChanges(QuestionsLibTestCase):
+    """Epic 23 invariant 9 under epic 51: no ``[questions]`` → the relay calls
+    are what they were; the fingerprint never reaches the relay."""
+
+    def setUp(self):
+        super().setUp()
+        self.ws = _WorkspaceFixture(ROLES_TOML_NO_QUESTIONS)
+        with lib._ws_lock:
+            lib._ws_cache.clear()
+
+    def _notify_capturing(self, ack: bool):
+        captured = []
+
+        def fake_send(*args, **kwargs):
+            captured.append((args, kwargs))
+            h = MagicMock()
+            h.message_id = 7001
+            h.telegram_message_id = 7001
+            return h
+
+        fake_client = MagicMock()
+        fake_client.send_message.side_effect = fake_send
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": self.ws.workspace_dir}), \
+             patch.object(roles_config, "load_bindings", return_value=_make_fake_bindings()), \
+             patch.object(lib, "_client", return_value=fake_client), \
+             patch.object(qll, "INDEX_PATH", self.index_path), \
+             patch.object(qll, "_LOCK_PATH", self.index_lock):
+            result = lib.notify(text="Hi", ack=ack)
+        return result, captured
+
+    def test_ask_sends_nothing_and_records_nothing(self):
+        result = self._call_ask()
+        self.assertIn("error", result)
+        self.assertFalse(self.index_path.exists())
+
+    def test_notify_relay_calls_are_unchanged(self):
+        for ack, kind in ((False, "notification"), (True, "question")):
+            with self.subTest(ack=ack):
+                with lib._ws_lock:
+                    lib._ws_cache.clear()
+                result, captured = self._notify_capturing(ack)
+                self.assertTrue(result["dispatched"])
+                self.assertEqual(len(captured), 1)
+                args, kwargs = captured[0]
+                self.assertEqual(args, ())
+                self.assertEqual(
+                    sorted(kwargs),
+                    ["idempotency_key", "keyboard", "kind", "reply_required", "text", "ttl_sec"],
+                )
+                self.assertEqual(kwargs["kind"], kind)
+                self.assertNotIn(qll.token_fingerprint("rly_hpl_token"), json.dumps(kwargs))
+
+    def test_notify_ack_index_entry_gains_only_the_fingerprint(self):
+        self._notify_capturing(True)
+        raw = json.loads(self.index_path.read_text(encoding="utf-8"))["messages"]["7001"]
+        self.assertEqual(
+            sorted(raw), ["anchor", "created_at", "rel_path", "role", "root", "token_fp", "workspace_id"]
+        )
+
+
 # ── Test: notify modes ────────────────────────────────────────────────────────
 
 
@@ -648,6 +735,146 @@ class TestNotify(QuestionsLibTestCase):
         self.assertFalse(result["dispatched"])
         self.assertIsNone(result["message_id"])
         self.assertIn("error", result)
+
+
+
+# ── Test: notify(workspace_dir=…) for the epic driver (epic 50, task 50-08) ──
+
+
+class TestNotifyWorkspaceDir(QuestionsLibTestCase):
+    """The keyword-only ``workspace_dir``: honoured when given; ``None`` is today's resolution."""
+
+    def _notify_capturing(self, *, env, **kwargs):
+        captured = []
+
+        def fake_send(*args, **kw):
+            captured.append(kw)
+            return _make_fake_handle(7001)
+
+        client = MagicMock()
+        client.send_message.side_effect = fake_send
+        resolved = []
+        real_resolve = lib._resolve_workspace_dir
+
+        def spy():
+            resolved.append(True)
+            return real_resolve()
+
+        with patch.dict(os.environ, env), \
+             patch.object(roles_config, "load_bindings", return_value=_make_fake_bindings()), \
+             patch.object(lib, "_client", return_value=client), \
+             patch.object(lib, "_resolve_workspace_dir", side_effect=spy), \
+             patch.object(qll, "INDEX_PATH", self.index_path), \
+             patch.object(qll, "_LOCK_PATH", self.index_lock):
+            if "CLAUDE_PROJECT_DIR" not in env:
+                os.environ.pop("CLAUDE_PROJECT_DIR", None)     # as the epic driver's CLI runs it
+            with lib._ws_lock:
+                lib._ws_cache.clear()
+            result = lib.notify(**kwargs)
+        return result, captured, resolved
+
+    def test_the_signature(self):
+        import inspect
+        params = inspect.signature(lib.notify).parameters
+        self.assertEqual(list(params), ["text", "role", "ack", "workspace_dir"])
+        self.assertEqual(params["workspace_dir"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIsNone(params["workspace_dir"].default)
+        with self.assertRaises(TypeError):
+            lib.notify("x", None, True, self.ws.workspace_dir)   # not positional
+
+    def test_workspace_dir_is_honoured(self):
+        """No CLAUDE_PROJECT_DIR (the epic driver drops it) and PWD elsewhere: the named workspace wins."""
+        elsewhere = tempfile.mkdtemp(prefix="qs-elsewhere-")
+        try:
+            result, captured, resolved = self._notify_capturing(
+                env={"PWD": elsewhere}, text="ALARM x", ack=True, workspace_dir=self.ws.workspace_dir)
+        finally:
+            shutil.rmtree(elsewhere, ignore_errors=True)
+        self.assertTrue(result["dispatched"], result)
+        self.assertEqual(resolved, [])                       # the per-call resolution was not consulted
+        self.assertIn("test-ws", captured[0]["text"])
+        self.assertEqual(captured[0]["nudge_schedule"], "4h,1d,3d,7d*")   # that workspace's ladder
+        entry = qll.read_index(self.index_path).messages["7001"]
+        self.assertEqual(entry.workspace_id, "test-ws")
+        self.assertEqual(entry.root, str(Path(self.ws.workspace_dir).resolve()))
+
+    def test_without_it_a_workspace_named_nowhere_is_refused_as_today(self):
+        elsewhere = tempfile.mkdtemp(prefix="qs-elsewhere-")
+        try:
+            result, captured, resolved = self._notify_capturing(env={"PWD": elsewhere}, text="x", ack=False)
+        finally:
+            shutil.rmtree(elsewhere, ignore_errors=True)
+        self.assertFalse(result["dispatched"])
+        self.assertIn("no role catalog", result["error"])
+        self.assertEqual(resolved, [True])
+        self.assertEqual(captured, [])
+
+    def test_the_mcp_tool_path_is_unchanged(self):
+        """server.py's tool passes no workspace_dir, and a call without it resolves exactly as before:
+        the same message, kind, ladder and index entry as naming the resolved workspace explicitly."""
+        import ast
+        tree = ast.parse((_REPO_ROOT / "questions-mcp" / "server.py").read_text(encoding="utf-8"))
+        tool = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "notify")
+        self.assertEqual([a.arg for a in tool.args.args], ["text", "role", "ack"])
+        self.assertEqual(tool.args.kwonlyargs, [])
+        call = next(n for n in ast.walk(tool) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute) and n.func.attr == "notify")
+        self.assertEqual(sorted(k.arg for k in call.keywords), ["ack", "role", "text"])
+
+        env = {"CLAUDE_PROJECT_DIR": self.ws.workspace_dir}
+        r1, c1, resolved = self._notify_capturing(env=env, text="Build done", ack=True)
+        self.assertEqual(resolved, [True])
+        e1 = qll.read_index(self.index_path).messages["7001"]
+        os.unlink(self.index_path)
+        r2, c2, _ = self._notify_capturing(env=env, text="Build done", ack=True, workspace_dir=self.ws.workspace_dir)
+        e2 = qll.read_index(self.index_path).messages["7001"]
+        self.assertEqual(r1, r2)
+        for a, b in zip(c1, c2):
+            a, b = dict(a), dict(b)
+            self.assertTrue(a.pop("idempotency_key").startswith("notify:test-ws:"))
+            b.pop("idempotency_key")
+            self.assertEqual(a, b)
+        self.assertEqual((e1.workspace_id, e1.root, e1.qid, e1.role), (e2.workspace_id, e2.root, e2.qid, e2.role))
+
+    def test_withdraw_takes_the_same_keyword(self):
+        """Task 50-14: the tick withdraws a cleared alarm's ack-notification in the epic workspace, with no
+        CLAUDE_PROJECT_DIR and PWD elsewhere."""
+        import inspect
+        params = inspect.signature(lib.withdraw).parameters
+        self.assertEqual(list(params), ["reason", "id", "message_id", "workspace_dir"])
+        self.assertEqual(params["workspace_dir"].kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertIsNone(params["workspace_dir"].default)
+        elsewhere = tempfile.mkdtemp(prefix="qs-elsewhere-")
+        try:
+            sent, _c, _r = self._notify_capturing(
+                env={"PWD": elsewhere}, text="ALARM x", ack=True, workspace_dir=self.ws.workspace_dir)
+            self.assertTrue(sent["dispatched"], sent)
+            relay = MagicMock()
+            relay.cancel_message.return_value = {"final_text_shown": "edit"}
+            resolved = []
+            with patch.dict(os.environ, {"PWD": elsewhere}), \
+                 patch.object(roles_config, "load_bindings", return_value=_make_fake_bindings()), \
+                 patch.object(lib, "_client", return_value=relay), \
+                 patch.object(lib, "_resolve_workspace_dir", side_effect=lambda: resolved.append(1)), \
+                 patch.object(qll, "INDEX_PATH", self.index_path), \
+                 patch.object(qll, "_LOCK_PATH", self.index_lock):
+                os.environ.pop("CLAUDE_PROJECT_DIR", None)
+                result = lib.withdraw("alarm cleared", message_id=7001, workspace_dir=self.ws.workspace_dir)
+        finally:
+            shutil.rmtree(elsewhere, ignore_errors=True)
+        self.assertTrue(result["withdrawn"], result)
+        self.assertTrue(result["relay_cancelled"])
+        self.assertEqual(resolved, [])
+        self.assertEqual(relay.cancel_message.call_args.args[0], 7001)
+        self.assertIn("alarm cleared", relay.cancel_message.call_args.kwargs["final_text"])
+
+    def test_the_withdraw_tool_path_is_unchanged(self):
+        import ast
+        tree = ast.parse((_REPO_ROOT / "questions-mcp" / "server.py").read_text(encoding="utf-8"))
+        tool = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "withdraw")
+        call = next(n for n in ast.walk(tool) if isinstance(n, ast.Call)
+                    and isinstance(n.func, ast.Attribute) and n.func.attr == "withdraw")
+        self.assertNotIn("workspace_dir", [k.arg for k in call.keywords])
 
 
 # ── Test: caps (brd D12) ──────────────────────────────────────────────────────

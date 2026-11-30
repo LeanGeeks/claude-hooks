@@ -76,6 +76,10 @@ class PatchMessageRequest(BaseModel):
 class AnswerResponse(BaseModel):
     state: MessageState
     answer: dict[str, Any] | None = None
+    # Set only when state == "answered" (epic 51); omitted otherwise because
+    # the route dumps with exclude_none.
+    answered_at: str | None = None
+    answer_seq: int | None = None
 
 
 class InstallationMeResponse(BaseModel):

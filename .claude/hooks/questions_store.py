@@ -187,6 +187,11 @@ class ApplyResult(str, Enum):
     #: flipped, because the entry was no longer open (withdrawn, resolved by
     #: hand, superseded …).  A success: the decision is on record (epic 46 D5).
     LATE = "late"
+    #: An answer block citing this relay message id is already in the file, so
+    #: nothing was written (invariant 3).  A success, but not a fresh apply: the
+    #: caller must not re-finalize, which would overwrite what the first apply
+    #: showed the human — a late-answer note, for one (epic 51 D5).
+    ALREADY = "already"
 
 
 class WithdrawOutcome(str, Enum):
@@ -789,6 +794,53 @@ def _sanitise_heading_field(value: str) -> str:
     (brd D3), so it renders them as parentheses.
     """
     return _sanitise_inline(value).replace("[", "(").replace("]", ")")
+
+
+_OPTIONS_HEADER = "**Options:**"
+_OPTION_ITEM_RE = re.compile(r"^(\d+)\. (.*)$")
+
+
+def _resolve_button_answer(
+    lines: Sequence[str], entry: "Entry", answer_text: str, option_idx: int | None
+) -> str:
+    """The text to record for a button answer: the full option, when provably it.
+
+    The relay reports the button label, ``"<n>. " + option[:64]`` (Telegram's
+    cap), so a long option arrives truncated.  The entry's rendered
+    ``**Options:**`` list still holds it whole.  It is used only when item
+    ``option_idx + 1`` exists **and** starts with the label's text (after the
+    ``"<n>. "`` prefix is stripped and the label is inline-sanitised the way
+    the option was when rendered): the list holds only non-empty sanitised
+    options, so an index can shift, and a mismatch must record what the human
+    saw, never a different option.  Every other case returns *answer_text*
+    unchanged.  The result goes through the same answer-block escaping as any
+    answer (invariant 11).
+    """
+    if isinstance(option_idx, bool) or not isinstance(option_idx, int) or option_idx < 0:
+        return answer_text
+    wanted = option_idx + 1
+    prefix = _OPTION_ITEM_RE.match(answer_text)
+    if prefix is None or int(prefix.group(1)) != wanted:
+        return answer_text
+    label = _sanitise_inline(prefix.group(2))
+    if not label:
+        return answer_text
+
+    body = [line.rstrip("\r") for line in lines[entry.start:entry.end]]
+    headers = [i for i, line in enumerate(body) if line.rstrip() == _OPTIONS_HEADER]
+    if not headers:
+        return answer_text
+    # The list is rendered after the body, so the last header is the real one.
+    for line in body[headers[-1] + 1:]:
+        item = _OPTION_ITEM_RE.match(line)
+        if item is None:
+            break
+        if int(item.group(1)) == wanted:
+            option = item.group(2).strip()
+            if option.startswith(label):
+                return f"{wanted}. {option}"
+            return answer_text
+    return answer_text
 
 
 def escape_answer_text(text: str, fmt: QuestionsFormat | None = None) -> list[str]:
@@ -2340,6 +2392,7 @@ class QuestionsStore:
         rel_path: str | None = None,
         role: str | None = None,
         answered_at: str | None = None,
+        option_idx: int | None = None,
     ) -> ApplyResult:
         """Write a human's answer into the entry (architecture §3.5).
 
@@ -2349,8 +2402,9 @@ class QuestionsStore:
         action (brd §9).
 
         Idempotent on *message_id*: an answer block already citing it makes the
-        call a no-op success (invariant 3).  ``not_found`` and ``conflict`` are
-        normal outcomes routed to ``pending`` by the caller, never exceptions.
+        call a no-op that returns :attr:`ApplyResult.ALREADY` (invariant 3,
+        epic 51 D5).  ``not_found`` and ``conflict`` are normal outcomes routed
+        to ``pending`` by the caller, never exceptions.
 
         **An answer flips the status only from the open word** (epic 46 D5).
         If the entry is withdrawn, or carries any other status — resolved by
@@ -2358,16 +2412,19 @@ class QuestionsStore:
         the answer is still written under the entry with a one-line note, and
         the result is :attr:`ApplyResult.LATE`.  Nothing a human said is ever
         dropped, and no status a human set is ever overwritten.
+
+        A button answer (*option_idx* given) is recorded as the full option
+        text when :func:`_resolve_button_answer` can prove which option it is
+        (epic 51 D8); :meth:`resolve_answer_text` returns what that would be.
         """
         stamp = answered_at or _utc_now()
 
         with self.lock():
             located = self._locate(qid, rel_path=rel_path, role=role, message_id=message_id)
             if located.result is not ApplyResult.APPLIED:
+                # not_found, conflict, or ALREADY: located by an existing marker.
                 return located.result
-            if located.entry is None:
-                # Located by an existing marker: already applied.
-                return ApplyResult.APPLIED
+            assert located.entry is not None
             assert located.path is not None and located.lines is not None
 
             entry = located.entry
@@ -2389,7 +2446,7 @@ class QuestionsStore:
             block = render_answer_block(
                 self.fmt,
                 qid=qid,
-                answer_text=answer_text,
+                answer_text=_resolve_button_answer(lines, entry, answer_text, option_idx),
                 answered_by=answered_by,
                 message_id=int(message_id),
                 answered_at=stamp,
@@ -2405,6 +2462,31 @@ class QuestionsStore:
             lines = _insert_before_boundary(lines, entry, block)
             self._write(located.path, "\n".join(lines))
             return ApplyResult.LATE if late else ApplyResult.APPLIED
+
+    def resolve_answer_text(
+        self,
+        qid: str,
+        answer_text: str,
+        option_idx: int | None,
+        *,
+        rel_path: str | None = None,
+        role: str | None = None,
+    ) -> str:
+        """The text :meth:`apply_answer` would record for this answer.
+
+        Read-only.  For the caller that must show the human the same text the
+        file holds (the listener's Telegram finalize) without parsing a queue
+        file itself (epic 23 invariant 5).  Anything that cannot be located
+        returns *answer_text* unchanged.
+        """
+        if option_idx is None:
+            return answer_text
+        with self.lock():
+            located = self._locate(qid, rel_path=rel_path, role=role)
+            if located.result is not ApplyResult.APPLIED:
+                return answer_text
+            assert located.entry is not None and located.lines is not None
+            return _resolve_button_answer(located.lines, located.entry, answer_text, option_idx)
 
     # ── withdrawal (epic 46 architecture §3.2) ──
 
@@ -2602,7 +2684,9 @@ class QuestionsStore:
         """Find the single entry for *qid* (contract rule 5).
 
         Zero candidates → ``not_found``; two or more → ``conflict``, in the
-        target file or across the queue set.  The store never picks.
+        target file or across the queue set.  The store never picks.  With a
+        *message_id*, a file already holding its answer marker → ``already``
+        (and no entry): only :meth:`apply_answer` passes one.
         """
         key = parse_id(self.fmt, qid)
         if key is None:
@@ -2617,7 +2701,7 @@ class QuestionsStore:
                 # Already applied — idempotent success even if the file has
                 # since grown an ambiguity (invariant 3 outranks rule 5 here:
                 # the work is provably done, so there is nothing to guess).
-                return _Located(ApplyResult.APPLIED, path, lines, None)
+                return _Located(ApplyResult.ALREADY, path, lines, None)
             for entry in parse_entries(lines, self.fmt, path):
                 if entry.key == key:
                     matches.append((path, lines, entry))

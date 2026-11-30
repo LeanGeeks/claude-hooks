@@ -652,12 +652,13 @@ def create_app(
 
             escalate_to_token_hash: str | None = None
             escalate_at_str: str | None = None
+            same_chat_escalation = False
             if body.escalate_to_token and body.escalate_after_sec:
                 token_hash_esc = hash_token(body.escalate_to_token)
 
                 def _lookup_esc_inst(th: str = token_hash_esc):
                     return conn.execute(
-                        "SELECT id FROM installations"
+                        "SELECT id, telegram_chat_id FROM installations"
                         " WHERE token_hash = ? AND revoked_at IS NULL"
                         " AND telegram_chat_id IS NOT NULL",
                         (th,),
@@ -671,17 +672,28 @@ def create_app(
                         status_code=422,
                         detail="escalation_token_not_bound",
                     )
-                escalate_to_token_hash = token_hash_esc
-                # Compute escalate_at in active time for the originating chat.
-                esc_recipient = await run_in_thread(load_recipient, conn, int(chat_id))
-                esc_windows = recipient_windows(esc_recipient)
-                esc_dt = advance_active(
-                    now,
-                    timedelta(seconds=body.escalate_after_sec),
-                    esc_recipient.tz,
-                    esc_windows,
-                )
-                escalate_at_str = esc_dt.isoformat() if esc_dt is not None else None
+                if int(esc_inst["telegram_chat_id"]) == int(chat_id):
+                    # Escalating into the chat the question is already in
+                    # only adds a second keyboard; the nudge ladder already
+                    # reminds within the chat. Store no escalation (51-02).
+                    same_chat_escalation = True
+                else:
+                    escalate_to_token_hash = token_hash_esc
+                    # Compute escalate_at in active time for the originating
+                    # chat.
+                    esc_recipient = await run_in_thread(
+                        load_recipient, conn, int(chat_id)
+                    )
+                    esc_windows = recipient_windows(esc_recipient)
+                    esc_dt = advance_active(
+                        now,
+                        timedelta(seconds=body.escalate_after_sec),
+                        esc_recipient.tz,
+                        esc_windows,
+                    )
+                    escalate_at_str = (
+                        esc_dt.isoformat() if esc_dt is not None else None
+                    )
 
             # Per-message nudge schedule: validate syntax at send time so a
             # bad spec is rejected rather than silently defaulting.
@@ -731,6 +743,13 @@ def create_app(
                     return int(cur.lastrowid)
 
             message_id = await run_in_thread(_insert)
+            if same_chat_escalation:
+                logger.info(
+                    "send: escalation target is bound to the originating chat;"
+                    " escalation not stored (message=%s, chat=%s)",
+                    message_id,
+                    chat_id,
+                )
 
             keyboard_dump = (
                 [[btn.model_dump() for btn in row] for row in body.keyboard]
@@ -1180,12 +1199,16 @@ def create_app(
         request: Request,
         after: int = 0,
         wait: int = 0,
+        after_seq: int | None = None,
         installation=Depends(require_installation),
     ) -> Response:
         """Installation-scoped feed of answered messages.
 
         Returns rows with id > ``after`` ordered by id ascending, capped at
-        500. ``after=0`` is a full replay (index recovery). Parks on the
+        500. ``after=0`` is a full replay (index recovery). When ``after_seq``
+        is given it wins: rows with answer_seq > ``after_seq`` are returned in
+        answer order, and ``after`` is ignored (epic 51: a row answered late
+        has a low id but a high answer_seq, so an id cursor would skip it). Parks on the
         installation waiter registry when no rows are ready and ``wait > 0``,
         returning 204 on timeout. Scoped to the requesting installation:
         messages from other installations sharing the same chat are excluded.
@@ -1198,8 +1221,18 @@ def create_app(
         def _fetch_answers() -> list:
             if chat_id is None:
                 return []
+            if after_seq is not None:
+                return conn.execute(
+                    "SELECT id, kind, answer_json, answered_at, answer_seq"
+                    " FROM messages"
+                    " WHERE telegram_chat_id = ? AND installation_id = ?"
+                    "   AND state = 'answered' AND answer_seq > ?"
+                    " ORDER BY answer_seq ASC"
+                    " LIMIT ?",
+                    (chat_id, installation_id, after_seq, _ANSWER_FEED_PAGE_CAP),
+                ).fetchall()
             return conn.execute(
-                "SELECT id, kind, answer_json, answered_at"
+                "SELECT id, kind, answer_json, answered_at, answer_seq"
                 " FROM messages"
                 " WHERE telegram_chat_id = ? AND state = 'answered'"
                 "   AND id > ? AND installation_id = ?"
@@ -1289,7 +1322,7 @@ def create_app(
 def _format_answer_rows(rows: list) -> list[dict[str, Any]]:
     """Convert raw message rows from the answer feed query to API dicts.
 
-    Each row carries ``{id, kind, answer_json, answered_at}``; we expand
+    Each row carries ``{id, kind, answer_json, answered_at, answer_seq}``; we expand
     ``answer_json`` into the flat fields the feed contract specifies.
     """
     result = []
@@ -1308,6 +1341,7 @@ def _format_answer_rows(rows: list) -> list[dict[str, Any]]:
                 "via": via,
                 "option_idx": option_idx,
                 "answered_at": row["answered_at"],
+                "answer_seq": row["answer_seq"],
             }
         )
     return result
@@ -1396,6 +1430,13 @@ async def _seed_next_nudge_at(
         return None
 
 
+def _iso_or_none(value: Any) -> str | None:
+    """Render a TIMESTAMP column as the string the feed already emits."""
+    if value is None:
+        return None
+    return value if isinstance(value, str) else str(value)
+
+
 def _terminal_response(row: sqlite3.Row) -> AnswerResponse | None:
     state = row["state"]
     if state == "open":
@@ -1404,6 +1445,8 @@ def _terminal_response(row: sqlite3.Row) -> AnswerResponse | None:
         return AnswerResponse(
             state="answered",
             answer=json.loads(row["answer_json"]) if row["answer_json"] else None,
+            answered_at=_iso_or_none(row["answered_at"]),
+            answer_seq=row["answer_seq"],
         )
     # expired or cancelled
     return AnswerResponse(state=state)

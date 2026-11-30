@@ -151,6 +151,53 @@ def tmux_has_session(name: str) -> bool:
     return result.returncode == 0
 
 
+def tmux_pane_dead(name: str) -> bool:
+    """True iff the live tmux session for ``name`` has only dead panes.
+
+    A session outlives its process when ``remain-on-exit`` is on: tmux keeps
+    the session with a dead pane. ``list-panes -s`` lists every pane of the
+    session; the session counts as dead only when every pane reports
+    ``pane_dead == 1``. Any error or a missing session returns False — callers
+    check :func:`tmux_has_session` first and treat "unknown" as alive (the
+    safe answer for a resume, which must never start a second process).
+    """
+    if not shutil.which("tmux"):
+        return False
+    try:
+        result = subprocess.run(
+            ["tmux", "list-panes", "-s", "-t", f"={tmux_session_name(name)}",
+             "-F", "#{pane_dead}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return False
+    if result.returncode != 0:
+        return False
+    flags = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    return bool(flags) and all(flag == "1" for flag in flags)
+
+
+def tmux_kill_session(name: str) -> None:
+    """Kill the tmux session for ``name`` (exact match), fail-soft.
+
+    Only the tmux session goes: amux's ``<name>.env`` and ``<name>.meta.json``
+    stay, unlike ``amux rm`` — a resume needs both (``CC_FLAGS`` and the
+    Claude session id).
+    """
+    if not shutil.which("tmux"):
+        return
+    try:
+        subprocess.run(
+            ["tmux", "kill-session", "-t", f"={tmux_session_name(name)}"],
+            capture_output=True,
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
 def resolve_amux_session() -> str | None:
     """Return the *current* pane's amux session name, or None.
 
@@ -488,6 +535,24 @@ PROVIDERS = (PROVIDER_CLAUDE, PROVIDER_CODEX)
 # the turn end" — the hook knows the turn ended and knows when.  Kept
 # alongside ``mtime_at_stop`` (which stays for non-breaking compatibility);
 # ``stopped_at`` is the authoritative clock once 37-02 lands.
+#
+# Epic 50 added ``profile``, ``model``, ``effort`` and ``pinned_env`` (task
+# 50-01, epic-50 architecture §13.1): what a Claude resume needs to restart a
+# driven session on the SAME model and effort (review B1). All four are written
+# by ``spawn`` only, for Claude spawns; Codex handles and legacy handles hold
+# null, and nothing rewrites an old handle to add them.
+#
+#   ``profile``     str | None   the ``--profile`` name (``~/.claude/profiles.toml``);
+#                                the resume re-exports it, because the same
+#                                ``--model fable`` means different models with
+#                                and without ``profile.claude``.
+#   ``model``       str | None   the ``--model`` value forwarded to amux, as given
+#                                (alias or id; the caller's, else the one
+#                                inherited from the parent) — never resolved.
+#   ``effort``      str | None   the ``--effort`` value forwarded to amux.
+#   ``pinned_env``  dict | None  the ``--pin-env KEY=VALUE`` pairs (keys from
+#                                :data:`PINNABLE_ENV_KEYS`), re-passed to amux as
+#                                ``--env`` on every resume.
 HANDLE_FIELDS = (
     "name",
     "provider",
@@ -509,9 +574,54 @@ HANDLE_FIELDS = (
     "permission_pending",
     "mtime_at_stop",
     "stopped_at",
+    "profile",
+    "model",
+    "effort",
+    "pinned_env",
     "created_at",
     "updated_at",
 )
+
+# Fields added by epic 50 (task 50-01). Absent from every handle written before
+# it; readers treat a missing key as null.
+HANDLE_FIELDS_ADDED_50_01 = ("profile", "model", "effort", "pinned_env")
+
+# The environment keys ``spawn --pin-env KEY=VALUE`` accepts (epic-50
+# architecture §11.6 / §13.1): the compaction knobs a driven session pins so
+# its context is not rewritten behind the driver's back. amux applies them last
+# in the pane (``amux --env``), over the profile's value. Non-secret by
+# construction — amux inlines ``--env`` on the tmux command line (ps-visible).
+PINNABLE_ENV_KEYS = (
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+    "CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS",
+)
+
+# The environment keys ``spawn``/``resume --session-env KEY=VALUE`` accept
+# (epic 50, task 50-14): the operator-environment allowlist the epic driver
+# snapshots at ``enable`` (epic-50 architecture §21.2) and hands to every
+# session it launches. They are exported in the pane (``amux --env``), so they
+# override whatever the tmux server's global environment says and whatever PATH
+# the creating client had (tmux gives a new session the PATH of the unattached
+# client that runs ``new-session``, even over ``new-session -e PATH=``). Never
+# recorded in the handle: each launch passes the caller's current values.
+# Non-secret by construction (ps-visible, like ``--pin-env``); amux-spawn also
+# refuses any key its ``is_secret_key`` flags.
+SESSION_ENV_KEYS = (
+    "PATH", "GOPATH", "GOROOT", "GOBIN", "CARGO_HOME", "RUSTUP_HOME",
+    "NVM_DIR", "NVM_BIN", "NVM_INC", "LANG", "LC_ALL", "LC_CTYPE", "EDITOR",
+    "PYENV_ROOT",
+)
+SESSION_ENV_PREFIXES = ("NVM_",)
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def session_env_key_allowed(key: str) -> bool:
+    """Is *key* one ``--session-env`` may set? (:data:`SESSION_ENV_KEYS`, or a
+    :data:`SESSION_ENV_PREFIXES` key that is a plain shell identifier)."""
+    if not isinstance(key, str) or not _ENV_NAME_RE.match(key):
+        return False
+    return key in SESSION_ENV_KEYS or key.startswith(SESSION_ENV_PREFIXES)
+
 
 # Fields added by the epic-20 migration. A legacy handle has none of them; the
 # accessors below supply the documented defaults instead of rewriting the file.
@@ -588,6 +698,8 @@ def upgrade_handle(handle: dict[str, Any]) -> dict[str, Any]:
         upgraded.setdefault(key, None)
     upgraded.setdefault("attempt", 1)
     upgraded.setdefault("stopped_at", None)
+    for key in HANDLE_FIELDS_ADDED_50_01:
+        upgraded.setdefault(key, None)
     return upgraded
 
 
@@ -668,6 +780,10 @@ def new_handle(
     result_path: str | None = None,
     process_pid: int | None = None,
     attempt: int = 1,
+    profile: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    pinned_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build a fresh handle in state ``spawning`` (architecture s6.0 + s3).
 
@@ -688,6 +804,11 @@ def new_handle(
     fake identity, so both stay ``None`` until real evidence exists. Task 20-04's
     resume path is the one writer that later fills ``session_id`` with the
     captured id (validated against ``meta.json``) and bumps ``attempt``.
+
+    Epic 50: ``profile`` / ``model`` / ``effort`` / ``pinned_env`` record what
+    a Claude resume must restore (see the :data:`HANDLE_FIELDS` comment); all
+    default to ``None``. ``pinned_env`` is copied, so the caller's dict is not
+    aliased into the handle.
     """
     now = iso_now()
     return {
@@ -711,6 +832,10 @@ def new_handle(
         "permission_pending": False,
         "mtime_at_stop": None,
         "stopped_at": None,
+        "profile": profile,
+        "model": model,
+        "effort": effort,
+        "pinned_env": dict(pinned_env) if pinned_env else None,
         "created_at": now,
         "updated_at": now,
     }
@@ -872,6 +997,32 @@ def read_codex_thread_id(name: str) -> str | None:
     return value.strip()
 
 
+#: The meta.json keys amux's Claude path uses (E4): the minted session id and
+#: whether the first start has consumed it. With ``started`` true, ``amux
+#: start`` appends ``--resume <claude_session_id>`` to the claude argv itself.
+CLAUDE_SESSION_KEY = "claude_session_id"
+CLAUDE_STARTED_KEY = "started"
+
+
+def read_claude_session_meta(name: str) -> tuple[str | None, bool]:
+    """``(claude_session_id, started)`` from amux's ``<name>.meta.json``.
+
+    Fail-soft: a missing or malformed file, or a missing/empty id, yields
+    ``(None, False)`` / ``(None, started)``. ``started`` is True only for the
+    JSON boolean ``true`` amux's ``meta_set`` writes.
+    """
+    try:
+        with open(meta_path(name)) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None, False
+    if not isinstance(data, dict):
+        return None, False
+    value = data.get(CLAUDE_SESSION_KEY)
+    sid = value.strip() if isinstance(value, str) and value.strip() else None
+    return sid, data.get(CLAUDE_STARTED_KEY) is True
+
+
 # Same shape amux's ``_is_uuid`` enforces pre-launch: a non-UUID resume id is
 # treated by Codex as a thread NAME and silently starts a brand-new thread.
 _UUID_RE = re.compile(
@@ -991,6 +1142,210 @@ def read_transcript_tail(transcript_path: str | None, max_lines: int = TRANSCRIP
         if isinstance(obj, dict):
             entries.append(obj)
     return entries
+
+
+# Bytes read from the end of a transcript by the epic-50 measurement helpers
+# (``last_assistant_entry``, ``compaction_boundaries``). Bounded so a huge
+# transcript is cheap, and in bytes (not lines) so the read stays bounded when a
+# single tool result is enormous.
+MEASURE_TAIL_BYTES = 1024 * 1024
+
+
+def _tail_entries(transcript_path: str | None, limit: int = MEASURE_TAIL_BYTES) -> list[dict[str, Any]]:
+    """Parsed JSON entries from the last ``limit`` bytes of a transcript, oldest first.
+
+    Fail-soft: ``[]`` on a missing/unreadable file; malformed lines and a
+    mid-line start are skipped.
+    """
+    if not transcript_path:
+        return []
+    try:
+        with open(transcript_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - limit))
+            chunk = f.read()
+    except (OSError, ValueError):
+        return []
+    if size > limit:
+        _, _, chunk = chunk.partition(b"\n")
+    entries: list[dict[str, Any]] = []
+    for line in chunk.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            entries.append(obj)
+    return entries
+
+
+def transcript_tail_first_epoch(transcript_path: str | None) -> float | None:
+    """Epoch of the earliest timestamped entry in the tail :func:`_tail_entries` reads, else None.
+
+    How far back a tail-based reading can see: a send older than this may have
+    been cut off by the tail limit (epic driver, delivery "provably absent").
+    """
+    stamps = [epoch_of(e.get("timestamp")) for e in _tail_entries(transcript_path)]
+    stamps = [t for t in stamps if t is not None]
+    return min(stamps) if stamps else None
+
+
+def _epoch_of(value: Any) -> float | None:
+    """Private alias kept for this module's call sites; see :func:`epoch_of`."""
+    return epoch_of(value)
+
+
+def epoch_of(value: Any) -> float | None:
+    """Epoch seconds of an ISO-8601 string, a number, or a datetime; else None.
+
+    Public: the epic driver's ``from_iso`` (``epic_driver_lib``) reads state
+    timestamps through it (architecture §17: one parser, no private imports).
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str) and value:
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def last_assistant_entry(transcript_path: str | None, since: Any = None) -> dict[str, Any] | None:
+    """The newest assistant entry as ``{timestamp, model, error, is_api_error, text}``.
+
+    With ``since`` (ISO string, epoch number or datetime) it is instead the first
+    assistant entry at or after that time (entries without a parseable timestamp
+    are skipped then). ``error`` is the entry's ``error`` field (``"rate_limit"``)
+    or None; ``is_api_error`` is its ``isApiErrorMessage``; ``text`` joins the
+    message's text blocks. Bounded tail read, fail-soft: None when nothing matches.
+    """
+    since_epoch = _epoch_of(since) if since is not None else None
+    if since is not None and since_epoch is None:
+        return None
+    chosen: dict[str, Any] | None = None
+    for entry in _tail_entries(transcript_path):
+        if entry.get("type") != "assistant":
+            continue
+        if since_epoch is not None:
+            ts = _epoch_of(entry.get("timestamp"))
+            if ts is None or ts < since_epoch:
+                continue
+            chosen = entry
+            break
+        chosen = entry
+    if chosen is None:
+        return None
+    return _summarise_assistant(chosen)
+
+
+def _summarise_assistant(entry: dict[str, Any]) -> dict[str, Any]:
+    """``{timestamp, model, error, is_api_error, text}`` of one assistant entry."""
+    message = entry.get("message")
+    message = message if isinstance(message, dict) else {}
+    text = "".join(
+        b.get("text", "") for b in _content_blocks(message)
+        if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+    )
+    error = entry.get("error")
+    return {
+        "timestamp": entry.get("timestamp"),
+        "model": message.get("model"),
+        "error": error if isinstance(error, str) and error else None,
+        "is_api_error": bool(entry.get("isApiErrorMessage")),
+        "text": text,
+    }
+
+
+def assistant_entries(transcript_path: str | None, since: Any = None) -> list[dict[str, Any]]:
+    """Every main-agent assistant entry of the bounded tail, oldest first (epic 50, 50-05).
+
+    Each is the :func:`last_assistant_entry` shape ``{timestamp, model, error,
+    is_api_error, text}``. Sidechain entries are skipped. With ``since`` only
+    entries at or after that time (entries without a parseable timestamp are
+    skipped then). Fail-soft: ``[]`` on any problem.
+    """
+    since_epoch = _epoch_of(since) if since is not None else None
+    if since is not None and since_epoch is None:
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in _tail_entries(transcript_path):
+        if entry.get("type") != "assistant" or entry.get("isSidechain") is True:
+            continue
+        if since_epoch is not None:
+            ts = _epoch_of(entry.get("timestamp"))
+            if ts is None or ts < since_epoch:
+                continue
+        out.append(_summarise_assistant(entry))
+    return out
+
+
+def user_prompt_entries(transcript_path: str | None, since: Any = None) -> list[dict[str, Any]]:
+    """Genuine user prompts of the bounded tail as ``{timestamp, text}``, oldest first (50-05).
+
+    A prompt is a real user turn (:func:`_is_real_user_turn`: not a tool result,
+    not a meta or sidechain entry, not a background-task notification); ``text``
+    joins its text blocks. With ``since`` only prompts at or after that time.
+    Fail-soft: ``[]`` on any problem.
+    """
+    since_epoch = _epoch_of(since) if since is not None else None
+    if since is not None and since_epoch is None:
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in _tail_entries(transcript_path):
+        if not _is_real_user_turn(entry):
+            continue
+        if since_epoch is not None:
+            ts = _epoch_of(entry.get("timestamp"))
+            if ts is None or ts < since_epoch:
+                continue
+        text = "\n".join(
+            str(b.get("text", "")) for b in _content_blocks(entry.get("message"))
+            if isinstance(b, dict) and b.get("type") == "text"
+        )
+        out.append({"timestamp": entry.get("timestamp"), "text": text})
+    return out
+
+
+def compaction_boundaries(transcript_path: str | None, since: Any = None) -> list[dict[str, Any]]:
+    """Compaction boundaries as ``{timestamp, trigger, pre_tokens, post_tokens}``, oldest first.
+
+    Entries ``{"type": "system", "subtype": "compact_boundary"}``; the numbers come
+    from ``compactMetadata`` (None when absent). With ``since`` only boundaries at
+    or after that time. Bounded tail read, fail-soft: ``[]`` on any problem.
+    """
+    since_epoch = _epoch_of(since) if since is not None else None
+    if since is not None and since_epoch is None:
+        return []
+    found: list[dict[str, Any]] = []
+    for entry in _tail_entries(transcript_path):
+        if entry.get("type") != "system" or entry.get("subtype") != "compact_boundary":
+            continue
+        if since_epoch is not None:
+            ts = _epoch_of(entry.get("timestamp"))
+            if ts is None or ts < since_epoch:
+                continue
+        meta = entry.get("compactMetadata")
+        meta = meta if isinstance(meta, dict) else {}
+        found.append({
+            "timestamp": entry.get("timestamp"),
+            "trigger": meta.get("trigger"),
+            "pre_tokens": meta.get("preTokens"),
+            "post_tokens": meta.get("postTokens"),
+        })
+    return found
 
 
 def _content_blocks(message: Any) -> list[Any]:
@@ -1144,9 +1499,11 @@ def detect_open_turn(transcript_path: str | None, max_lines: int = TRANSCRIPT_TA
 def inflight_foreground_tool(transcript_path: str | None, max_lines: int = TRANSCRIPT_TAIL_LINES) -> dict[str, Any] | None:
     """Return the last in-flight foreground ``tool_use`` (no matching result), or None.
 
-    Shape: ``{tool, command, tool_use_id}``. ``command`` is best-effort from the
-    tool input (Bash ``command``, file ``file_path``, else None). Reason-context
-    pairs this with the frozen transcript mtime (age) at the call site.
+    Shape: ``{tool, command, tool_use_id, timestamp}``. ``command`` is best-effort
+    from the tool input (Bash ``command``, file ``file_path``, else None).
+    ``timestamp`` is the tool_use entry's own timestamp (or None), which the epic
+    driver ages for its open-prompt rule (epic 50, 50-05). Reason-context pairs
+    this with the frozen transcript mtime (age) at the call site.
 
     Like :func:`detect_open_turn`, only entries AFTER the last main-agent
     assistant-text boundary (the last ``Stop``) are scanned.  This avoids a
@@ -1168,7 +1525,7 @@ def inflight_foreground_tool(transcript_path: str | None, max_lines: int = TRANS
         return None
 
     results: set[str] = set()
-    uses: list[dict[str, Any]] = []
+    uses: list[tuple[dict[str, Any], Any]] = []
     for entry in after:
         message = entry.get("message")
         blocks = _content_blocks(message)
@@ -1177,10 +1534,10 @@ def inflight_foreground_tool(transcript_path: str | None, max_lines: int = TRANS
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     tid = block.get("id")
                     if isinstance(tid, str) and tid:
-                        uses.append(block)
+                        uses.append((block, entry.get("timestamp")))
         results |= _collect_tool_result_ids(blocks)
 
-    for block in reversed(uses):
+    for block, timestamp in reversed(uses):
         tid = block.get("id")
         if tid in results:
             continue
@@ -1192,6 +1549,7 @@ def inflight_foreground_tool(transcript_path: str | None, max_lines: int = TRANS
             "tool": str(block.get("name", "")) or "tool",
             "command": str(command) if command is not None else None,
             "tool_use_id": tid,
+            "timestamp": timestamp if isinstance(timestamp, str) else None,
         }
     return None
 
@@ -1328,6 +1686,58 @@ def resolve_profile(name: str, path: str | Path | None = None) -> dict[str, str]
     if name not in profiles:
         raise ValueError(f"Unknown profile: {name!r}")
     return profiles[name]
+
+
+# ── Expected model (epic 50, architecture §13.2) ─────────────────────────────
+
+#: The tier aliases Claude Code resolves through ``ANTHROPIC_DEFAULT_<ALIAS>_MODEL``.
+MODEL_ALIASES = ("opus", "sonnet", "haiku", "fable")
+
+
+def _alias_base(model: str) -> str:
+    """``model`` lower-cased, without a trailing ``[...]`` context suffix."""
+    return model.strip().split("[", 1)[0].lower()
+
+
+def expected_model_id(model: str | None, profile_env: dict[str, str] | None) -> str | None:
+    """The model id a session spawned with ``--model <model>`` should report.
+
+    - an alias (``opus``, ``sonnet``, ``haiku``, ``fable``; case-insensitive,
+      optionally with a context suffix such as ``opus[1m]``) maps through ``profile_env["ANTHROPIC_DEFAULT_<ALIAS>_MODEL"]`` when the
+      profile sets it (``profile.claude`` maps ``fable`` to ``claude-opus-5-5``);
+    - an alias with no mapping returns ``None``: the harness resolves it, so
+      only a family match is possible (see :func:`model_matches`);
+    - anything else is a full model id and is returned as given;
+    - no model returns ``None``.
+    """
+    if not isinstance(model, str) or not model.strip():
+        return None
+    value = model.strip()
+    alias = _alias_base(value)
+    if alias in MODEL_ALIASES:
+        mapped = (profile_env or {}).get(f"ANTHROPIC_DEFAULT_{alias.upper()}_MODEL")
+        if isinstance(mapped, str) and mapped.strip():
+            return mapped.strip()
+        return None
+    return value
+
+
+def model_matches(expected: str | None, alias: str | None, observed: str | None) -> bool:
+    """Does the *observed* assistant model satisfy the expectation?
+
+    Exact comparison when *expected* (a full id) is known; otherwise the
+    *alias* (without a ``[...]`` context suffix) must be a substring of the
+    observed id (``opus`` in ``claude-opus-4-6``), case-insensitively. Nothing
+    observed, or nothing to compare against, is not a match.
+    """
+    if not isinstance(observed, str) or not observed.strip():
+        return False
+    seen = observed.strip()
+    if isinstance(expected, str) and expected.strip():
+        return seen == expected.strip()
+    if isinstance(alias, str) and _alias_base(alias):
+        return _alias_base(alias) in seen.lower()
+    return False
 
 
 def profile_names(path: str | Path | None = None) -> list[str]:

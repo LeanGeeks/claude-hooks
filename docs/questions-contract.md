@@ -186,9 +186,13 @@ Line by line:
 
 The answer text inside the fence:
 
-- **A button answer** is the button's label: `N. ` and the option's text **cut
-  to 64 characters** (Telegram's limit for a button).  The number is the
-  reliable part; the full text is item `N` of the entry's `**Options:**` list.
+- **A button answer** is `N. ` and the option's **full text**, taken from item
+  `N` of the entry's `**Options:**` list (since epic 51).  Only when that item
+  cannot be matched to the button the human tapped does the listener fall back
+  to the button's label: `N. ` and the option cut to 64 characters (Telegram's
+  limit for a button), so the number is the reliable part.  The rule is in
+  `docs/async-questions.md`, "The answer text".  Entries answered before epic
+  51 hold the cut label.
 - **A typed reply** is the reply's text.  It is written for a question with
   buttons too, when the human uses Telegram's Reply on the message instead of
   tapping.

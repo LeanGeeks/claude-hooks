@@ -1148,6 +1148,33 @@ async def _escalation_pass(
         target_chat_id = int(target_inst["telegram_chat_id"])
         target_inst_id = int(target_inst["id"])
 
+        if target_chat_id == int(row["telegram_chat_id"]):
+            # A copy into the same chat adds only a second keyboard (51-02).
+            # Covers rows stored before same-chat escalation was suppressed
+            # at send time. next_nudge_at is deliberately untouched.
+            def _clear_same_chat(mid: int = message_id) -> None:
+                with conn:
+                    conn.execute(
+                        "UPDATE messages SET escalate_at = NULL WHERE id = ?",
+                        (mid,),
+                    )
+
+            try:
+                await run_in_thread(_clear_same_chat)
+            except Exception:
+                logger.exception(
+                    "reaper: failed to clear same-chat escalate_at for"
+                    " message %s",
+                    message_id,
+                )
+            logger.info(
+                "reaper: escalation target for message %s is the same chat"
+                " (%s); cleared escalate_at, no copy sent",
+                message_id,
+                target_chat_id,
+            )
+            continue
+
         # Use render_body on the stored payload — never re-render from a
         # payload that may have changed since send time (task §3).
         body_text = render_body(payload_for(row), "open")

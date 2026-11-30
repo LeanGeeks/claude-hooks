@@ -243,6 +243,26 @@ def _free_text(text: str = "What colour?", **extra: object) -> dict:
     }
 
 
+def _other_chat_token(db_path) -> str:
+    """Token of a second installation bound to a different chat (an escalation
+    into the question's own chat is not stored, 51-02)."""
+    from relay_server.tokens import generate_token, hash_token
+
+    token = generate_token()
+    conn = connect(db_path)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO installations(label, token_hash, telegram_chat_id,"
+                " bound_user_id, created_at)"
+                " VALUES ('esc-target', ?, 4242, 7, datetime('now'))",
+                (hash_token(token),),
+            )
+    finally:
+        conn.close()
+    return token
+
+
 async def _create_free_text(client, seeded, **extra) -> int:
     r = await client.post(
         "/v1/messages", headers=_auth(seeded), json=_free_text(**extra)
@@ -272,7 +292,7 @@ async def test_cancel_of_question_without_buttons_closes_it_and_replies(
 ) -> None:
     mid = await _create_free_text(
         app_client, seeded, nudge_schedule="1d,3d", escalate_after_sec=3600,
-        escalate_to_token=seeded["token"],
+        escalate_to_token=_other_chat_token(db_path),
     )
     tg_id = backend.sent[-1].message_id
     before = _row(db_path, mid)
@@ -310,7 +330,7 @@ async def test_cancelled_question_without_buttons_is_not_escalated_or_nudged(
     nor the escalation pass has anything to pick up."""
     mid = await _create_free_text(
         app_client, seeded, nudge_schedule="1d,3d", escalate_after_sec=3600,
-        escalate_to_token=seeded["token"],
+        escalate_to_token=_other_chat_token(db_path),
     )
     r = await app_client.post(
         f"/v1/messages/{mid}/cancel", headers=_auth(seeded),

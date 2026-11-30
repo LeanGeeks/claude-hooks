@@ -707,6 +707,9 @@ def ask(
             qid=qid,
             role=dest.role_id,
             created_at=_utc_now(),
+            # The feed this answer will arrive on — the fingerprint, never the
+            # token (epic 51 architecture §4).
+            token_fp=qll.token_fingerprint(dest.token),
         )
         _idx_exc: Exception | None = None
         for _attempt in range(3):
@@ -784,14 +787,19 @@ def withdraw(
     reason: str,
     id: Optional[str] = None,  # noqa: A002 — the tool's public argument name
     message_id: Optional[int] = None,
+    *,
+    workspace_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Withdraw a question that has become moot (epic 46).
 
     Thin wrapper: the operation is ``questions_ops.withdraw``, the same function
-    ``claude-questions --withdraw`` calls.
+    ``claude-questions --withdraw`` calls.  ``workspace_dir`` is keyword-only,
+    as for :func:`notify`: ``None`` (the MCP tool's only form) resolves it per
+    call as today; the epic driver's tick names the epic workspace when it
+    withdraws a cleared alarm's notification (epic 50, task 50-14).
     """
     return qops.withdraw(
-        _resolve_workspace_dir(),
+        workspace_dir if workspace_dir is not None else _resolve_workspace_dir(),
         qid=(id or "").strip() or None,
         message_id=message_id,
         reason=reason,
@@ -819,6 +827,8 @@ def notify(
     text: str,
     role: Optional[str] = None,
     ack: bool = True,
+    *,
+    workspace_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Send an async notification to a human role.
 
@@ -838,6 +848,14 @@ def notify(
         When ``False``, sends as ``kind=notification`` (fire-and-forget) and
         records nothing.  Idle-session notifications are byte-identical to the
         pre-epic behaviour (invariant 9).
+    workspace_dir:
+        Keyword-only.  The workspace whose ``roles.toml`` and ``[questions]``
+        section to use.  ``None`` (the default, and the MCP tool's only form)
+        resolves it per call as today: ``CLAUDE_PROJECT_DIR`` → ``PWD`` →
+        cwd.  The epic driver's tick passes the epic workspace (epic 50,
+        architecture §16.4); note that ``roles_config.find_roles_file`` still
+        prefers ``CLAUDE_PROJECT_DIR`` when it is set, so a caller naming a
+        workspace runs without it.
 
     Returns
     -------
@@ -846,7 +864,8 @@ def notify(
         message_id  — relay message id (``None`` when ``dispatched=False``)
         error       — present only when something went wrong
     """
-    workspace_dir = _resolve_workspace_dir()
+    if workspace_dir is None:
+        workspace_dir = _resolve_workspace_dir()
     wc = _load_workspace(workspace_dir)
 
     # For notify we only need a token — [questions] section is not required.
@@ -909,6 +928,7 @@ def notify(
                 qid=None,   # ack-notification — no queue file involved
                 role=dest.role_id,
                 created_at=_utc_now(),
+                token_fp=qll.token_fingerprint(dest.token),
             )
             try:
                 qll.add_message_entry(message_id, index_entry)

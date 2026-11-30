@@ -46,11 +46,42 @@ On-disk shape (architecture.md §5):
           "token_fp": "9f2c1ab0c4d5e6f7"
         }
       ],
-      "watermarks": { "9f2c1ab0c4d5e6f7": 4192 }
+      "watermarks": { "9f2c1ab0c4d5e6f7": 4192 },
+      "seq_watermarks": { "9f2c1ab0c4d5e6f7": 1287 }
     }
 
 ``watermarks`` (23-05) is the per-feed watermark keyed by installation-token
 fingerprint; ``watermark`` mirrors the primary feed's value.  See :class:`Index`.
+
+``seq_watermarks`` (epic 51) is the per-feed **answer** cursor: the highest
+``answer_seq`` this feed has accounted for.  The relay numbers a row when it
+*becomes* answered, so this cursor follows answer order, where the id
+watermark follows question order and cannot see an old question answered
+after a newer one (the epic 51 incident).  Absent means ``0``.
+
+**The reconcile pass** (epic 51 architecture §6) is the safety net beside the
+feed, independent of either cursor.  Once after the first poll and then every
+``[questions_listen] reconcile_interval`` seconds (default 3600; ``0`` turns it
+off; any other value is at least 60), the listener takes every index entry
+with a ``qid``, no ``outcome``, no ``pending`` record and no sidecar citing it,
+and asks the relay about that one message: ``GET /v1/messages/{id}/answer?wait=0``
+on the entry's own feed (``token_fp``; an entry without one tries each feed, a
+404 meaning "another installation's", and records the feed that knew it).  An
+``answered`` row goes through the same pipeline as a feed row; ``cancelled`` /
+``expired`` are recorded with no queue write and no edit; every feed 404ing
+records ``missing``; ``open`` or a relay that cannot be reached changes nothing
+until the next pass.  Reconcile **moves no watermark** (it is not a feed), and
+its limits are those of its input: it covers **index entries only**, never a row
+the index never knew (a permission prompt, a lost index; ``--reindex`` rebuilds
+those entries first), and a lost answer waits up to one interval.
+``claude-questions --apply-relay ID [--force]`` runs the same steps for one
+message id, at once (:meth:`Listener.apply_relay`).
+
+A ``messages`` entry may also carry, all optional and omitted when unset (epic
+51 architecture §4): ``outcome`` (``applied`` | ``late`` | ``acked`` |
+``cancelled`` | ``expired`` | ``missing``) and ``closed_at``, final once written
+(from the feed, in the same locked write as the watermark advance); and ``token_fp``,
+the fingerprint (never the token) of the installation that sent the message.
 
 An entry with **no ``qid``** is an ack-notification: the listener finalises the
 Telegram message but writes nothing to any file (brd D7, invariant 10).
@@ -73,10 +104,12 @@ Public API — runtime (23-05)
 ----------------------------
 mutate_index       — read → mutate → write, the whole of it under ``flock``
 feed_watermark     — this feed's watermark (``watermarks`` is the truth)
+feed_seq_watermark — this feed's answer cursor (``seq_watermarks``, epic 51)
 ListenConfig       — the feeds to poll, plus optional ``[questions_listen]`` tuning
 load_listen_config — parse ``~/.config/claude-tg-relay/config.toml``
 listener_enabled   — the installer sub-toggle (informational; nothing gates on it)
-Listener           — the loop: poll → apply → PATCH → advance the watermark
+Listener           — the loop: poll → apply → PATCH → advance the watermark,
+                     the reconcile pass, and ``apply_relay`` (``--apply-relay``)
 resolve_target     — re-resolve a workspace **now** from the index entry (inv. 7)
 acquire_single_instance — ``flock`` on the listener lock; None when one runs
 read_status / format_status — what ``--status`` prints without the lock
@@ -93,7 +126,10 @@ import json
 import logging
 import os
 import random
+import signal
+import subprocess
 import sys
+import threading
 import tempfile
 import time
 
@@ -132,12 +168,49 @@ _LOCK_PATH = Path.home() / ".claude" / "async_questions.json.lock"
 # ── Data shapes ───────────────────────────────────────────────────────────────
 
 
+#: Seconds an ``on_applied`` hook may run before its process group is killed.
+ON_APPLIED_TIMEOUT_S = 10
+
+#: The terminal outcomes an index entry can record (epic 51 architecture §4).
+#: ``applied``/``late``/``acked`` are written by the listener's terminal
+#: writes; ``cancelled``/``expired``/``missing`` by the reconcile pass.
+ENTRY_OUTCOMES = ("applied", "late", "acked", "cancelled", "expired", "missing")
+
+
+def _opt_str(value: Any) -> str | None:
+    """An optional string field: absent, empty or ``null`` all read as ``None``."""
+    return str(value) if value else None
+
+
+def _opt_int(value: Any) -> int | None:
+    """An optional integer field: absent, ``null`` or non-numeric read as ``None``."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class IndexEntry:
     """One entry in the ``messages`` dict (keyed by relay message_id string).
 
     ``qid`` is ``None`` for ack-notifications: the listener sees a ``None``
     and finalises the Telegram message without touching any queue file.
+
+    ``outcome``, ``closed_at`` and ``token_fp`` (epic 51) are optional and
+    omitted from :meth:`to_dict` when ``None``, so an entry written before them
+    still loads, and an older reader — which ignores keys it does not know —
+    still loads an entry written with them.
+
+    * ``outcome`` — one of :data:`ENTRY_OUTCOMES`.  When a feed row settles it,
+      written in the same locked write as the watermark advance; **final once
+      written** (epic 51 invariant 4).  An entry with an outcome is never applied or finalized
+      again (``process_answer`` step 1b).
+    * ``closed_at`` — UTC ISO-8601, when the outcome was recorded.
+    * ``token_fp`` — the :func:`token_fingerprint` (never the token) of the
+      installation that sent the message, i.e. the feed its answer arrives on.
     """
 
     workspace_id: str
@@ -147,6 +220,9 @@ class IndexEntry:
     qid: str | None    # None → ack-notification only, no file write
     role: str | None   # role_id that was targeted
     created_at: str    # UTC ISO-8601
+    outcome: str | None = None
+    closed_at: str | None = None
+    token_fp: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -160,6 +236,12 @@ class IndexEntry:
             d["qid"] = self.qid
         if self.role is not None:
             d["role"] = self.role
+        if self.outcome is not None:
+            d["outcome"] = self.outcome
+        if self.closed_at is not None:
+            d["closed_at"] = self.closed_at
+        if self.token_fp is not None:
+            d["token_fp"] = self.token_fp
         return d
 
     @classmethod
@@ -172,6 +254,9 @@ class IndexEntry:
             qid=d.get("qid") or None,
             role=d.get("role") or None,
             created_at=str(d.get("created_at", "")),
+            outcome=_opt_str(d.get("outcome")),
+            closed_at=_opt_str(d.get("closed_at")),
+            token_fp=_opt_str(d.get("token_fp")),
         )
 
 
@@ -188,7 +273,9 @@ class PendingApply:
     retry pass treats a missing ``last_attempt_at`` as "due now".  ``token_fp``
     is the **fingerprint** of the installation token whose feed carried the
     answer — never the token itself — so a retry knows which relay client to
-    finalise the Telegram message with.
+    finalise the Telegram message with.  ``option_idx`` (epic 51 D8, optional)
+    is the button index the relay reported, so a retry resolves the full option
+    text as the first attempt would; absent means a text reply.
     """
 
     message_id: int
@@ -199,9 +286,10 @@ class PendingApply:
     answered_at: str = ""
     last_attempt_at: str = ""
     token_fp: str = ""
+    option_idx: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "message_id": self.message_id,
             "answer": self.answer,
             "attempts": self.attempts,
@@ -211,6 +299,10 @@ class PendingApply:
             "last_attempt_at": self.last_attempt_at,
             "token_fp": self.token_fp,
         }
+        if self.option_idx is not None:
+            # Omitted for a text reply, so its pending record is unchanged.
+            out["option_idx"] = self.option_idx
+        return out
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "PendingApply":
@@ -223,6 +315,7 @@ class PendingApply:
             answered_at=str(d.get("answered_at", "")),
             last_attempt_at=str(d.get("last_attempt_at", "")),
             token_fp=str(d.get("token_fp", "")),
+            option_idx=_opt_int(d.get("option_idx")),
         )
 
 
@@ -245,12 +338,20 @@ class Index:
     single-token case.  Read a feed's position with :func:`feed_watermark` and
     write it with :func:`set_feed_watermark`; nothing else should touch either
     field.
+
+    **The answer cursor** (epic 51).  ``seq_watermarks`` maps the same feed
+    fingerprints to the highest relay ``answer_seq`` accounted for.  Optional
+    on read (absent → ``{}``, and a missing feed → ``0``, a full replay that is
+    safe because applies are idempotent).  Read it with
+    :func:`feed_seq_watermark`, write it with :func:`set_feed_seq_watermark`.
+    It has no top-level mirror.
     """
 
     watermark: int = 0
     messages: dict[str, IndexEntry] = field(default_factory=dict)
     pending: list[PendingApply] = field(default_factory=list)
     watermarks: dict[str, int] = field(default_factory=dict)
+    seq_watermarks: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -258,6 +359,7 @@ class Index:
             "messages": {k: v.to_dict() for k, v in self.messages.items()},
             "pending": [p.to_dict() for p in self.pending],
             "watermarks": dict(self.watermarks),
+            "seq_watermarks": dict(self.seq_watermarks),
         }
 
     @classmethod
@@ -270,20 +372,25 @@ class Index:
         for p in d.get("pending", []):
             if isinstance(p, dict):
                 pending.append(PendingApply.from_dict(p))
-        watermarks: dict[str, int] = {}
-        raw_marks = d.get("watermarks", {})
-        if isinstance(raw_marks, dict):
-            for k, v in raw_marks.items():
-                try:
-                    watermarks[str(k)] = int(v)
-                except (TypeError, ValueError):
-                    continue
         return cls(
             watermark=int(d.get("watermark", 0)),
             messages=messages,
             pending=pending,
-            watermarks=watermarks,
+            watermarks=_int_map(d.get("watermarks", {})),
+            seq_watermarks=_int_map(d.get("seq_watermarks", {})),
         )
+
+
+def _int_map(raw: Any) -> dict[str, int]:
+    """A ``{fingerprint: int}`` map; a malformed value is dropped, not fatal."""
+    out: dict[str, int] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            try:
+                out[str(k)] = int(v)
+            except (TypeError, ValueError):
+                continue
+    return out
 
 
 # ── Lock + atomic I/O ─────────────────────────────────────────────────────────
@@ -415,14 +522,29 @@ def _utc_now() -> str:
 #
 # The properties that make it correct, all load-bearing:
 #
-#   * **Invariant 2** — the watermark advances only after a *terminal* outcome
+#   * **Invariant 2** — the watermarks (both: the id watermark and, epic 51,
+#     the ``answer_seq`` cursor) advance only after a *terminal* outcome
 #     (applied, or moved to ``pending``), never on a bare read.  The advance and
-#     the terminal record are one atomic index write (:meth:`Listener._terminal`),
-#     so a crash cannot leave one without the other.
+#     the terminal record — the ``pending`` change and the entry's ``outcome`` —
+#     are one atomic index write (:meth:`Listener._terminal`), so a crash cannot
+#     leave one without the other.
 #   * **Invariant 3** — applies are idempotent on relay message id.  A crash
-#     between apply and PATCH replays; ``questions_store`` sees its own
-#     ``<!-- answer:N -->`` marker and reports ``applied`` without inserting
-#     a second block.
+#     between apply and the terminal write replays; ``questions_store`` sees its
+#     own ``<!-- answer:N -->`` marker and reports ``already`` without inserting
+#     a second block.  ``already`` is success with **no finalize** (epic 51 D5):
+#     a re-finalize would overwrite what the first one showed the human.  A
+#     crash before the first finalize therefore leaves the ✅ edit undone; the
+#     relay's cleanup sweep still clears the ``#unanswered`` tag.
+#   * **The answer cursor** (epic 51) — every poll sends both cursors,
+#     ``after=<id watermark>&after_seq=<seq watermark or 0>``.  A v6 relay pages
+#     by ``answer_seq`` (answer order) and every row carries it; an older relay
+#     ignores ``after_seq``, pages by id as before, and its rows carry none, so
+#     the seq watermark stays 0 and the id watermark does the work.  The mode is
+#     read per page from the rows themselves.  Rollout in either order holds.
+#   * **Reconcile** (epic 51 §6) — an hourly, per-entry look at the relay row
+#     of every open index entry, through the same apply pipeline with
+#     ``advance_watermarks=False``: it moves neither cursor.  See the module
+#     docstring for its selection and its limits.
 #   * **Invariant 7** — the workspace path is re-resolved **now**, at apply time,
 #     from the index entry's anchor mode (:func:`resolve_target`).  The path
 #     captured at ask time may be a worktree that has since been deleted.
@@ -470,6 +592,13 @@ LONG_POLL_SECONDS = 25
 
 #: Pending-apply attempts before the sidecar fallback (architecture §7).
 DEFAULT_MAX_ATTEMPTS = 10
+
+#: The reconcile pass (epic 51 architecture §6): how often, in seconds, every
+#: open index entry is checked against its relay row.  ``0`` disables it; any
+#: other value is raised to :data:`MIN_RECONCILE_INTERVAL_S`, because each pass
+#: costs one relay call per open entry.
+DEFAULT_RECONCILE_INTERVAL_S = 3600
+MIN_RECONCILE_INTERVAL_S = 60
 
 #: Pending retry backoff: 60 s doubling to hourly.
 PENDING_BACKOFF_BASE_S = 60.0
@@ -598,6 +727,17 @@ def set_feed_watermark(
         index.watermark = int(index.watermarks.get(fingerprint, index.watermark))
 
 
+def feed_seq_watermark(index: Index, fingerprint: str) -> int:
+    """This feed's answer cursor (epic 51).  Absent means 0: a full replay."""
+    return int(index.seq_watermarks.get(fingerprint, 0))
+
+
+def set_feed_seq_watermark(index: Index, fingerprint: str, value: int) -> None:
+    """Advance this feed's answer cursor; monotonic, like the id watermark."""
+    if value > int(index.seq_watermarks.get(fingerprint, 0)):
+        index.seq_watermarks[fingerprint] = int(value)
+
+
 def mutate_index(
     mutator: Callable[[Index], None],
     *,
@@ -646,6 +786,11 @@ class ListenConfig:
     tokens: tuple[str, ...] = ()
     poll_seconds: int = LONG_POLL_SECONDS
     max_attempts: int = DEFAULT_MAX_ATTEMPTS
+    #: Seconds between reconcile passes; ``0`` disables them (epic 51 §6).
+    reconcile_interval: int = DEFAULT_RECONCILE_INTERVAL_S
+    #: The machine-local ``on_applied`` hook: an argv list (never a shell
+    #: string), read only from this config file.  Empty = no hook (epic 51 R7).
+    on_applied: tuple[str, ...] = ()
     config_path: Path | None = None
     errors: tuple[str, ...] = ()
 
@@ -666,6 +811,8 @@ class ListenConfig:
             "config_path": str(self.config_path) if self.config_path else "",
             "poll_seconds": self.poll_seconds,
             "max_attempts": self.max_attempts,
+            "reconcile_interval": self.reconcile_interval,
+            "on_applied": bool(self.on_applied),
             "feeds": [token_fingerprint(t) for t in self.tokens],
             "errors": list(self.errors),
         }
@@ -705,8 +852,8 @@ def load_listen_config(
 
     The listener needs exactly two things from this file: a ``server_url`` and at
     least one installation token.  ``[questions_listen]`` is **optional tuning**
-    (``poll_seconds``, ``max_attempts``).  Its ``enabled`` key was the pre-epic-29
-    opt-in and is inert: the switch is the installer's ``questions-listen``
+    (``poll_seconds``, ``max_attempts``, ``reconcile_interval``).  Its
+    ``enabled`` key was the pre-epic-29 opt-in and is inert: the switch is the installer's ``questions-listen``
     sub-toggle, which decides whether systemd starts the unit at all.  A key
     that is still present is reported as a config note so nobody edits it and
     wonders why nothing changed.
@@ -758,6 +905,40 @@ def load_listen_config(
     else:
         max_attempts = max(1, int(raw_attempts))
 
+    reconcile_interval = DEFAULT_RECONCILE_INTERVAL_S
+    raw_reconcile = section.get("reconcile_interval", DEFAULT_RECONCILE_INTERVAL_S)
+    if isinstance(raw_reconcile, bool) or not isinstance(raw_reconcile, (int, float)):
+        errors.append(
+            "[questions_listen].reconcile_interval: expected a number of seconds, using default"
+        )
+    elif raw_reconcile < 0:
+        # A typo must not switch the safety net off: only 0 does that.
+        errors.append(
+            "[questions_listen].reconcile_interval: negative; 0 disables it, using default"
+        )
+    elif raw_reconcile == 0:
+        reconcile_interval = 0
+    else:
+        reconcile_interval = max(MIN_RECONCILE_INTERVAL_S, int(raw_reconcile))
+
+    on_applied: tuple[str, ...] = ()
+    if "on_applied" in section:
+        raw_hook = section["on_applied"]
+        if (
+            isinstance(raw_hook, list)
+            and raw_hook
+            and all(isinstance(a, str) and a for a in raw_hook)
+        ):
+            on_applied = tuple(raw_hook)
+        else:
+            # A string would invite shell interpolation; it is refused, not run.
+            msg = (
+                "[questions_listen].on_applied: expected a non-empty list of "
+                "argument strings (an argv, never a shell string); hook disabled"
+            )
+            errors.append(msg)
+            logger.warning(msg)
+
     # Bindings are parsed by their owning module, never re-parsed here.
     bindings = roles_config.load_bindings(path)
     errors.extend(bindings.errors)
@@ -788,6 +969,8 @@ def load_listen_config(
         tokens=tuple(tokens),
         poll_seconds=poll_seconds,
         max_attempts=max_attempts,
+        reconcile_interval=reconcile_interval,
+        on_applied=on_applied,
         config_path=path,
         errors=tuple(errors),
     )
@@ -898,16 +1081,38 @@ class Feed:
     backoff_s: float = NET_BACKOFF_BASE_S
     next_poll_at: float = 0.0
     client: Any = None
+    #: How the relay paged the last non-empty page: :data:`CURSOR_SEQ` (a v6
+    #: relay — rows carry ``answer_seq``) or :data:`CURSOR_ID` (an older relay).
+    #: Empty until a page with rows arrives.  Diagnostic only.
+    cursor: str = ""
 
-    def public(self, watermark: int) -> dict[str, Any]:
+    def public(self, watermark: int, seq_watermark: int = 0) -> dict[str, Any]:
         """The status-file view — fingerprint only, never token material."""
         return {
             "fingerprint": self.fingerprint,
             "state": self.state,
             "watermark": watermark,
+            "seq_watermark": seq_watermark,
+            "cursor": self.cursor,
             "last_error": self.last_error,
             "last_poll_at": self.last_poll_at,
         }
+
+
+#: :attr:`Feed.cursor` values.
+CURSOR_SEQ = "answer_seq"
+CURSOR_ID = "id"
+
+
+def _row_answer_seq(row: dict[str, Any]) -> int | None:
+    """The row's ``answer_seq``, or ``None`` when absent (an older relay)."""
+    value = row.get("answer_seq")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 # ── The listener ──────────────────────────────────────────────────────────────
@@ -948,6 +1153,9 @@ class Listener:
         self._clock = clock or time.time
         self._sleep = sleeper or time.sleep
         self._rng = rng or random.Random()
+        #: Reaper threads of the ``on_applied`` hooks this listener started.
+        self._hook_threads: list[threading.Thread] = []
+        self._hook_threads_lock = threading.Lock()
 
         self.primary_fingerprint = config.primary_fingerprint
         self.feeds: list[Feed] = [
@@ -962,6 +1170,10 @@ class Listener:
         self.sync_pending: list[dict[str, Any]] = []
         self._sync_checked: dict[tuple[str, str], float] = {}
         self._sync_warned: dict[tuple[str, str], float] = {}
+        #: The reconcile pass (epic 51 §6): when the next one is due (``None``
+        #: → after the first poll) and what the last one did.
+        self._next_reconcile_at: float | None = None
+        self.last_reconcile: dict[str, Any] | None = None
 
     # ── clocks ──
 
@@ -1064,6 +1276,10 @@ class Listener:
             self.poll_feed(feed, wait)
             polled += 1
 
+        # After the poll: the first pass runs once the feed has had its say,
+        # so reconcile only ever finds what the feed did not deliver.
+        self.maybe_reconcile()
+
         # After the poll, so a debt this very cycle created is already visible
         # in ``--status`` (its first retry waits out the interval).
         self.retry_sync_pending()
@@ -1071,10 +1287,21 @@ class Listener:
         return polled
 
     def poll_feed(self, feed: Feed, wait: int) -> list[dict[str, Any]]:
-        """``GET /v1/answers?after=<watermark>&wait=N`` and process what came back."""
-        after = feed_watermark(read_index(self.index_path), feed.fingerprint)
+        """``GET /v1/answers?after=<id wm>&after_seq=<seq wm>&wait=N``, then process.
+
+        Both cursors, always (epic 51 D3): a v6 relay honours ``after_seq`` and
+        ignores ``after``; an older one ignores ``after_seq``.  Sending
+        ``after_seq`` alone would make an old relay replay its first page on
+        every poll.  Whether the page is in answer order is read from the rows
+        (``answer_seq`` present), not assumed.
+        """
+        index = read_index(self.index_path)
+        after = feed_watermark(index, feed.fingerprint)
+        after_seq = feed_seq_watermark(index, feed.fingerprint)
         try:
-            rows = self.client_for(feed).get_answers(after=after, wait=wait)
+            rows = self.client_for(feed).get_answers(
+                after=after, after_seq=after_seq, wait=wait
+            )
         except RelayError as exc:
             self._note_feed_error(feed, exc, getattr(exc, "status_code", None))
             return []
@@ -1088,10 +1315,15 @@ class Listener:
         feed.next_poll_at = self._now()
         feed.last_poll_at = self._now_iso()
 
-        rows = rows or []
+        rows = [row for row in (rows or []) if isinstance(row, dict)]
+        if rows:
+            feed.cursor = (
+                CURSOR_SEQ
+                if any(_row_answer_seq(row) is not None for row in rows)
+                else CURSOR_ID
+            )
         for row in rows:
-            if isinstance(row, dict):
-                self.process_answer(feed, row)
+            self.process_answer(feed, row)
         return rows
 
     def _note_feed_error(self, feed: Feed, exc: BaseException, status: int | None) -> None:
@@ -1117,10 +1349,30 @@ class Listener:
 
     # ── per-answer pipeline (task §3, steps 1-6) ──
 
-    def process_answer(self, feed: Feed, row: dict[str, Any]) -> str:
+    def process_answer(
+        self,
+        feed: Feed,
+        row: dict[str, Any],
+        *,
+        advance_watermarks: bool = True,
+        force: bool = False,
+    ) -> str:
         """Apply one answer row.  Returns the outcome for tests and logging.
 
-        One of ``skipped`` (not ours), ``acked``, ``applied`` or ``pending``.
+        One of ``skipped`` (not ours), ``already`` (on record before this row:
+        the entry has an outcome, or the queue file already cites the message —
+        nothing applied, nothing finalized), ``acked``, ``applied`` or
+        ``pending``.
+
+        A row from the feed advances the watermarks in its terminal write.  A
+        row built from the per-id endpoint (the reconcile pass and
+        ``--apply-relay``, :meth:`answer_row`) passes
+        ``advance_watermarks=False``: it is not a feed, so it moves neither
+        cursor (epic 51 invariant 5); the outcome and the pending record are
+        written exactly as for a feed row.  ``force`` (``--apply-relay
+        --force`` only) skips step 1b, so an entry with an outcome is processed
+        again; the store's idempotence (``already``) keeps that from writing a
+        second answer block, and a recorded outcome is never replaced.
         """
         try:
             message_id = int(row.get("id") or 0)
@@ -1131,6 +1383,8 @@ class Listener:
 
         answer_text = str(row.get("answer_text") or "")
         answered_at = str(row.get("answered_at") or "") or self._now_iso()
+        answer_seq = _row_answer_seq(row)
+        option_idx = _opt_int(row.get("option_idx"))
 
         # ── step 1: index lookup ──
         entry = read_index(self.index_path).messages.get(str(message_id))
@@ -1141,32 +1395,157 @@ class Listener:
             # nothing to retry, so it is skipped and the watermark moves past it.
             # Nothing is deleted, nothing is marked applied.
             logger.debug("answer %s has no index entry; not ours", message_id)
-            self._advance_only(feed, message_id)
+            if advance_watermarks:
+                self._advance_only(feed, message_id, answer_seq)
             return "skipped"
+
+        # ── step 1b: an outcome is final (epic 51 invariant 4) ──
+        if entry.outcome is not None and not force:
+            # A replay (the after_seq=0 migration, a reset cursor) or a row the
+            # reconcile pass already settled: no apply, no finalize, only the
+            # watermarks move.
+            logger.debug(
+                "answer %s already on record (%s); skipped", message_id, entry.outcome
+            )
+            if advance_watermarks:
+                self._advance_only(feed, message_id, answer_seq)
+            return "already"
 
         # ── step 2: no qid → ack-notification, finalize only (brd D7) ──
         if entry.qid is None:
             self._finalize(feed, message_id, answer_text, entry)
-            self._advance_only(feed, message_id)
+            self._advance_only(
+                feed,
+                message_id,
+                answer_seq,
+                outcome="acked",
+                advance_watermarks=advance_watermarks,
+            )
             return "acked"
 
         # ── steps 3 + 4: re-resolve now, then apply ──
-        error, late = self._apply(entry, message_id, answer_text, answered_at)
+        error, late, already, written = self._apply(
+            entry, message_id, answer_text, answered_at, option_idx
+        )
 
-        # ── step 5: finalize the Telegram message ──
-        if error is None:
-            self._finalize(feed, message_id, answer_text, entry, late=late)
+        # ── step 5: finalize the Telegram message (never for ``already``) ──
+        if error is None and not already:
+            self._finalize(feed, message_id, written, entry, late=late)
             self._record_applied(entry, message_id)
 
-        # ── step 6: terminal record + watermark, one atomic write ──
+        # ── step 6: terminal record + outcome + watermarks, one atomic write ──
+        outcome: str | None = None
+        if error is None:
+            outcome = "late" if late else "applied"
         self._terminal(
             feed,
             message_id=message_id,
+            answer_seq=answer_seq,
             error=error,
+            outcome=outcome,
             answer=answer_text,
             answered_at=answered_at,
+            option_idx=option_idx,
+            advance_watermarks=advance_watermarks,
         )
-        return "pending" if error is not None else "applied"
+        if error is not None:
+            return "pending"
+        if not already:
+            # After the terminal locked write, outside every lock.
+            self._run_on_applied(entry, message_id)
+        return "already" if already else "applied"
+
+    def _run_on_applied(self, entry: IndexEntry, message_id: int) -> None:
+        """Fire the operator's ``on_applied`` argv hook; never raises, never waits.
+
+        The argv comes only from the listener's own machine-local config
+        (:attr:`ListenConfig.on_applied`) and is run without a shell.  The
+        qid, queue-file path, relay id and workspace id travel as environment
+        variables, never in argv.  The child gets its own session; a daemon
+        thread reaps it, and kills its whole process group once
+        :data:`ON_APPLIED_TIMEOUT_S` passes, so a hung hook costs the loop
+        nothing.  Its exit status is only logged (epic 51 R7; amends epic 23
+        invariant 8).
+        """
+        argv = self.config.on_applied
+        if not argv:
+            return
+        env = dict(os.environ)
+        env.update(
+            QUESTIONS_QID=entry.qid or "",
+            QUESTIONS_REL_PATH=entry.rel_path or "",
+            QUESTIONS_RELAY_ID=str(message_id),
+            QUESTIONS_WORKSPACE_ID=entry.workspace_id or "",
+        )
+        try:
+            proc = subprocess.Popen(
+                list(argv),
+                shell=False,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception as exc:  # noqa: BLE001 — a hook never fails an apply
+            logger.warning("on_applied hook for relay #%s not started: %s", message_id, exc)
+            return
+        try:
+            thread = threading.Thread(
+                target=self._reap_hook,
+                args=(proc, message_id),
+                name=f"on-applied-{message_id}",
+                daemon=True,
+            )
+            thread.start()
+            with self._hook_threads_lock:
+                self._hook_threads = [t for t in self._hook_threads if t.is_alive()]
+                self._hook_threads.append(thread)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("on_applied hook for relay #%s not reaped: %s", message_id, exc)
+
+    def wait_for_hooks(self, timeout: float | None = None) -> bool:
+        """Block until every hook this listener started has been reaped.
+
+        A short-lived owner (``claude-questions --apply-relay``) calls this
+        before it exits: the reaper threads are daemons, so without the wait
+        a hung hook would outlive the process with no bound.  The reapers
+        kill an over-running hook's process group at
+        :data:`ON_APPLIED_TIMEOUT_S`; the default wait is that bound plus a
+        small margin.  Returns ``True`` when nothing is left running.  The
+        long-lived listener loop never calls this.
+        """
+        if timeout is None:
+            timeout = ON_APPLIED_TIMEOUT_S + 2
+        deadline = time.monotonic() + timeout
+        with self._hook_threads_lock:
+            threads = list(self._hook_threads)
+        for thread in threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        return not any(t.is_alive() for t in threads)
+
+    @staticmethod
+    def _reap_hook(proc: "subprocess.Popen[bytes]", message_id: int) -> None:
+        try:
+            try:
+                code = proc.wait(timeout=ON_APPLIED_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                proc.wait()
+                logger.warning(
+                    "on_applied hook for relay #%s killed after %ss",
+                    message_id, ON_APPLIED_TIMEOUT_S,
+                )
+                return
+            if code != 0:
+                logger.warning("on_applied hook for relay #%s exited %s", message_id, code)
+            else:
+                logger.info("on_applied hook for relay #%s exited 0", message_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("on_applied hook reaper for relay #%s failed", message_id)
 
     def _apply(
         self,
@@ -1174,13 +1553,23 @@ class Listener:
         message_id: int,
         answer_text: str,
         answered_at: str,
-    ) -> tuple[str | None, bool]:
-        """Steps 3 + 4.  Returns ``(error, late)``.
+        option_idx: int | None = None,
+    ) -> tuple[str | None, bool, bool, str]:
+        """Steps 3 + 4.  Returns ``(error, late, already, written)``.
+
+        ``written`` is the text the store recorded: *answer_text*, or the full
+        option when *option_idx* named a button whose option the store could
+        prove (epic 51 D8).  The finalize text uses it, so the Telegram message
+        and the queue file agree; it is *answer_text* on every failure.
 
         ``error`` is ``None`` on success, else the failure reason.  ``late`` is
         True when the answer was recorded under an entry that was no longer
         open — withdrawn, or resolved by hand — and so did not change its
         status (epic 46 D5).  A late answer is a success: it is on record.
+        ``already`` is True when the store found an answer block already citing
+        this message id and wrote nothing (``ApplyResult.ALREADY``, epic 51
+        D5): a success whose caller must **not** finalize, and whose recorded
+        outcome is ``applied``.
 
         Every store call is wrapped: ``QuestionsStoreError`` (a corrupt or
         unreadable queue file — the 23-03 obligation), ``not_found`` and
@@ -1203,19 +1592,31 @@ class Listener:
         try:
             store = resolve_target(entry)
         except ResolveError as exc:
-            return f"workspace not resolvable: {exc}", False
+            return f"workspace not resolvable: {exc}", False, False, answer_text
         except qs.QuestionsStoreError as exc:
-            return f"store error while resolving: {exc}", False
+            return f"store error while resolving: {exc}", False, False, answer_text
         except OSError as exc:
-            return f"io error while resolving: {exc}", False
+            return f"io error while resolving: {exc}", False, False, answer_text
         except Exception as exc:  # noqa: BLE001 — see below
             logger.exception("unexpected error resolving message %s", message_id)
-            return f"unexpected error while resolving: {type(exc).__name__}: {exc}", False
+            return f"unexpected error while resolving: {type(exc).__name__}: {exc}", False, False, answer_text
 
-        try:
-            result, report = qg.run(
-                store,
-                lambda s: s.apply_answer(
+        written = [answer_text]
+
+        def _write(s: qs.QuestionsStore) -> qs.ApplyResult:
+            # One lock across resolve and apply (re-entrant; qg.run already holds
+            # it when sync is on), so both read the same file either way.
+            with s.lock():
+                # What the finalize will show, read the same way the apply will
+                # resolve it; the queue file is parsed only inside the store.
+                written[0] = s.resolve_answer_text(
+                    qid,
+                    answer_text,
+                    option_idx,
+                    rel_path=entry.rel_path or None,
+                    role=entry.role,
+                )
+                return s.apply_answer(
                     qid,
                     answer_text,
                     self._answered_by(entry),
@@ -1223,7 +1624,13 @@ class Listener:
                     rel_path=entry.rel_path or None,
                     role=entry.role,
                     answered_at=answered_at,
-                ),
+                    option_idx=option_idx,
+                )
+
+        try:
+            result, report = qg.run(
+                store,
+                _write,
                 summary=f"answer {qid} (relay #{message_id})",
                 network_timeout=LISTENER_GIT_TIMEOUT_S,
                 retries=LISTENER_GIT_RETRIES,
@@ -1233,9 +1640,9 @@ class Listener:
                 offline=self._sync_failed_recently((entry.workspace_id, entry.root)),
             )
         except qs.QuestionsStoreError as exc:
-            return f"store error: {exc}", False
+            return f"store error: {exc}", False, False, answer_text
         except OSError as exc:
-            return f"io error: {exc}", False
+            return f"io error: {exc}", False, False, answer_text
         except Exception as exc:  # noqa: BLE001
             # The catch-all is deliberate and loud.  This is the component whose
             # whole job is to never lose a human decision: an unforeseen error
@@ -1243,7 +1650,7 @@ class Listener:
             # entry, not the death of the resident loop.  ``logger.exception``
             # keeps the traceback in the journal, so it is surfaced, not masked.
             logger.exception("unexpected error applying message %s", message_id)
-            return f"unexpected error: {type(exc).__name__}: {exc}", False
+            return f"unexpected error: {type(exc).__name__}: {exc}", False, False, answer_text
 
         if report is not None and report.pending:
             # The answer *is* in the file; only the commit or the push is owed.
@@ -1258,19 +1665,25 @@ class Listener:
             self._sync_checked.pop((entry.workspace_id, entry.root), None)
 
         if result is qs.ApplyResult.APPLIED:
-            return None, False
+            return None, False, False, written[0]
+        if result is qs.ApplyResult.ALREADY:
+            logger.info(
+                "answer %s already on record under %s; nothing written, not re-finalized",
+                message_id, qid,
+            )
+            return None, False, True, written[0]
         if result is qs.ApplyResult.LATE:
             logger.info(
                 "answer %s recorded under %s as a late answer; the entry was no longer open",
                 message_id, qid,
             )
-            return None, True
+            return None, True, False, written[0]
         if result is qs.ApplyResult.CONFLICT:
             # Two entries claim this id in the target file.  The store refuses
             # to guess and so does this: retryable, kept in ``pending``, visible
             # in ``pending_answers``.  Never silently applied to a guess.
-            return f"conflict: more than one entry for {qid} in {entry.rel_path or '(queue set)'}", False
-        return f"not_found: no entry for {qid} in {entry.rel_path or '(queue set)'}", False
+            return f"conflict: more than one entry for {qid} in {entry.rel_path or '(queue set)'}", False, False, answer_text
+        return f"not_found: no entry for {qid} in {entry.rel_path or '(queue set)'}", False, False, answer_text
 
     @staticmethod
     def _answered_by(entry: IndexEntry) -> str:
@@ -1352,16 +1765,78 @@ class Listener:
 
     # ── index writes ──
 
-    def _advance_only(self, feed: Feed, message_id: int) -> None:
-        """Advance the watermark for an answer with no work attached to it."""
+    def _advance_watermarks(
+        self, idx: Index, feed: Feed, message_id: int, answer_seq: int | None
+    ) -> None:
+        """Both cursors, inside a caller's locked write (epic 51 invariant 5).
+
+        The id watermark always moves (to ``max(current, id)``), so a relay
+        rollback degrades to today's behaviour rather than to a full replay;
+        the seq watermark moves only for a row that carries ``answer_seq``.
+        """
+        set_feed_watermark(
+            idx,
+            feed.fingerprint,
+            message_id,
+            primary_fingerprint=self.primary_fingerprint,
+        )
+        if answer_seq is not None:
+            set_feed_seq_watermark(idx, feed.fingerprint, answer_seq)
+
+    @staticmethod
+    def _mark_entry(
+        idx: Index,
+        message_id: int,
+        *,
+        outcome: str | None,
+        closed_at: str,
+        token_fp: str,
+    ) -> None:
+        """Record an outcome and/or the carrying feed on the entry, in place.
+
+        Never overwrites: an outcome once written is final (epic 51 invariant
+        4), and a ``token_fp`` already recorded — by the MCP at creation — is the
+        authority.  A no-op when the entry is gone.
+        """
+        entry = idx.messages.get(str(message_id))
+        if entry is None:
+            return
+        if outcome is not None and entry.outcome is None:
+            entry.outcome = outcome
+            entry.closed_at = closed_at
+        if token_fp and entry.token_fp is None:
+            entry.token_fp = token_fp
+
+    def _advance_only(
+        self,
+        feed: Feed,
+        message_id: int,
+        answer_seq: int | None = None,
+        *,
+        outcome: str | None = None,
+        advance_watermarks: bool = True,
+    ) -> None:
+        """Advance the watermarks for an answer with no apply attached to it.
+
+        With *outcome* (an ack: ``acked``) the entry records it, and the feed
+        that carried it, in the same write.  Without one (not ours, or already
+        on record) nothing but the watermarks changes.  With
+        ``advance_watermarks=False`` (a row that is not from the feed) only the
+        outcome is written.
+        """
+        now_iso = self._now_iso()
 
         def _mutate(idx: Index) -> None:
-            set_feed_watermark(
-                idx,
-                feed.fingerprint,
-                message_id,
-                primary_fingerprint=self.primary_fingerprint,
-            )
+            if outcome is not None:
+                self._mark_entry(
+                    idx,
+                    message_id,
+                    outcome=outcome,
+                    closed_at=now_iso,
+                    token_fp=feed.fingerprint,
+                )
+            if advance_watermarks:
+                self._advance_watermarks(idx, feed, message_id, answer_seq)
 
         mutate_index(_mutate, path=self.index_path, lock_path=self.index_lock_path)
 
@@ -1373,17 +1848,25 @@ class Listener:
         error: str | None,
         answer: str,
         answered_at: str,
+        answer_seq: int | None = None,
+        outcome: str | None = None,
+        option_idx: int | None = None,
+        advance_watermarks: bool = True,
     ) -> None:
-        """Record the terminal outcome **and** advance the watermark, atomically.
+        """Record the terminal outcome **and** advance the watermarks, atomically.
 
-        Invariant 2 lives here.  Because the ``pending`` upsert (or removal) and
-        the watermark advance are one ``flock``-ed read-modify-write, no crash
-        can produce a watermark that has moved past an answer nothing is
-        tracking, nor a pending entry that a later replay would duplicate.
+        Invariant 2 lives here.  Because the ``pending`` upsert (or removal),
+        the entry's ``outcome`` (on success: ``applied`` or ``late``) and the
+        advance of both watermarks are one ``flock``-ed read-modify-write, no
+        crash can produce a watermark that has moved past an answer nothing is
+        tracking, an outcome without its advance, nor a pending entry that a
+        later replay would duplicate.  A failure records no outcome.  Either
+        way the entry learns the feed that carried it, if it did not know.
+        ``advance_watermarks=False`` (a row not from the feed: reconcile,
+        ``--apply-relay``) writes the same record and moves no cursor.
         """
         now_iso = self._now_iso()
         fingerprint = feed.fingerprint
-        primary = self.primary_fingerprint
 
         def _mutate(idx: Index) -> None:
             existing = next(
@@ -1398,6 +1881,7 @@ class Listener:
                 existing.last_attempt_at = now_iso
                 existing.answer = answer
                 existing.answered_at = answered_at or existing.answered_at
+                existing.option_idx = option_idx
                 existing.token_fp = fingerprint
             else:
                 idx.pending.append(
@@ -1410,11 +1894,18 @@ class Listener:
                         answered_at=answered_at,
                         last_attempt_at=now_iso,
                         token_fp=fingerprint,
+                        option_idx=option_idx,
                     )
                 )
-            set_feed_watermark(
-                idx, fingerprint, message_id, primary_fingerprint=primary
+            self._mark_entry(
+                idx,
+                message_id,
+                outcome=outcome if error is None else None,
+                closed_at=now_iso,
+                token_fp=fingerprint,
             )
+            if advance_watermarks:
+                self._advance_watermarks(idx, feed, message_id, answer_seq)
 
         mutate_index(_mutate, path=self.index_path, lock_path=self.index_lock_path)
         if error is not None:
@@ -1444,7 +1935,13 @@ class Listener:
         return now >= last + delay
 
     def retry_pending(self) -> int:
-        """Re-attempt every due ``pending`` entry.  Returns how many were applied."""
+        """Re-attempt every due ``pending`` entry.  Returns how many were applied.
+
+        A success drops the entry from ``pending`` and records its outcome in
+        the same write.  An answer the store finds already on record
+        (``already``) is dropped and recorded as ``applied`` too, but is not
+        finalized and not counted: it was not applied now.
+        """
         index = read_index(self.index_path)
         if not index.pending:
             return 0
@@ -1466,17 +1963,23 @@ class Listener:
                 )
                 continue
 
-            error, late = self._apply(
+            error, late, already, written = self._apply(
                 entry,
                 pending.message_id,
                 pending.answer,
                 pending.answered_at or self._now_iso(),
+                pending.option_idx,
             )
             if error is None:
-                self._finalize(feed, pending.message_id, pending.answer, entry, late=late)
-                self._record_applied(entry, pending.message_id)
-                self._drop_pending(pending.message_id)
-                applied += 1
+                if not already:
+                    self._finalize(feed, pending.message_id, written, entry, late=late)
+                    self._record_applied(entry, pending.message_id)
+                    applied += 1
+                self._drop_pending(
+                    pending.message_id, outcome="late" if late else "applied"
+                )
+                if not already:
+                    self._run_on_applied(entry, pending.message_id)
                 continue
 
             attempts = pending.attempts + 1
@@ -1578,9 +2081,21 @@ class Listener:
 
         mutate_index(_mutate, path=self.index_path, lock_path=self.index_lock_path)
 
-    def _drop_pending(self, message_id: int) -> None:
+    def _drop_pending(self, message_id: int, *, outcome: str | None = None) -> None:
+        """Drop *message_id* from ``pending``; with *outcome*, record it too.
+
+        One write, so a retry that succeeded can never be dropped without its
+        outcome (or recorded without being dropped).  The sidecar drop passes
+        no outcome: the answer was not applied to its entry.
+        """
+        now_iso = self._now_iso()
+
         def _mutate(idx: Index) -> None:
             idx.pending = [p for p in idx.pending if p.message_id != message_id]
+            if outcome is not None:
+                self._mark_entry(
+                    idx, message_id, outcome=outcome, closed_at=now_iso, token_fp=""
+                )
 
         mutate_index(_mutate, path=self.index_path, lock_path=self.index_lock_path)
 
@@ -1621,17 +2136,14 @@ class Listener:
         )
         header = f"# {qid} — answer recorded without its entry"
 
-        path = store.answered_dir / f"{qid}.md"
+        path = _sidecar_path(store, qid)
         try:
             with store.lock():
                 # Read and written through the store: under its lock, and never
                 # over an edit made to the file in between (task 50).
                 existing = store.read_text(path) or ""
-                if existing:
-                    for line in existing.split("\n"):
-                        m = qs.ANSWER_MARKER_RE.match(line)
-                        if m is not None and m.group(1) == str(pending.message_id):
-                            return True, ""
+                if existing and _cites_message(existing, pending.message_id):
+                    return True, ""
                 parts: list[str] = []
                 if existing:
                     parts.append(existing.rstrip("\n"))
@@ -1656,6 +2168,304 @@ class Listener:
         )
         return True, ""
 
+    def _sidecar_on_record(self, entry: IndexEntry, message_id: int) -> bool:
+        """True when this answer already sits in the entry's sidecar.
+
+        Such an answer ended in ``answered/<qid>.md`` after ``max_attempts``
+        and was dropped from ``pending`` with no outcome (the outcome
+        vocabulary has none for it), so the index alone cannot tell it from an
+        answer never seen.  The sidecar itself can.  Any doubt (the workspace
+        does not resolve, the file cannot be read) is False.
+        """
+        if not entry.qid:
+            return False
+        try:
+            path = _sidecar_path(resolve_target(entry), entry.qid)
+            if not path.is_file():
+                return False
+            return _cites_message(path.read_text(encoding="utf-8", errors="replace"), message_id)
+        except Exception:  # noqa: BLE001 — unknown is "not on record"
+            return False
+
+    # ── the reconcile pass and --apply-relay (epic 51 architecture §6, §7) ──
+
+    def maybe_reconcile(self) -> bool:
+        """Run :meth:`reconcile` when it is due.  Returns True when it ran.
+
+        Due after the first poll, then once per
+        :attr:`ListenConfig.reconcile_interval` seconds; never when that is
+        ``0``.  The next pass is scheduled before this one runs, so a pass that
+        fails is not retried at once.  Nothing escapes into the loop.
+        """
+        interval = self.config.reconcile_interval
+        if interval <= 0:
+            return False
+        now = self._now()
+        if self._next_reconcile_at is not None and now < self._next_reconcile_at:
+            return False
+        self._next_reconcile_at = now + interval
+        try:
+            self.reconcile()
+        except Exception:  # noqa: BLE001 — the safety net must not sink the loop
+            logger.exception("reconcile pass failed; the next one is in %ss", interval)
+        return True
+
+    def reconcile(self) -> dict[str, Any]:
+        """One reconcile pass over the index.  Returns (and keeps) its counts.
+
+        For every entry with a ``qid``, no ``outcome``, no ``pending`` record
+        and no sidecar citing it: one ``wait=0`` look at its relay row
+        (:meth:`settle_from_relay`).  ``probed`` counts the entries asked
+        about; ``applied`` the answers written; ``recorded`` the outcomes
+        written without an apply (``cancelled``, ``expired``, and an answer
+        the queue file already held); ``missing`` the entries no feed knows.
+        No watermark moves.
+        """
+        counts = {"probed": 0, "applied": 0, "recorded": 0, "missing": 0}
+        started = self._now_iso()
+        index = read_index(self.index_path)
+        pending_ids = {p.message_id for p in index.pending}
+        #: Feeds whose relay could not be reached during this pass: not asked
+        #: again until the next one, so an outage costs one timeout per feed.
+        down: set[str] = set()
+
+        for key, entry in sorted(index.messages.items(), key=lambda kv: _int_or_zero(kv[0])):
+            message_id = _int_or_zero(key)
+            if message_id <= 0 or not entry.qid or entry.outcome is not None:
+                continue
+            if message_id in pending_ids:
+                continue  # the retry pass owns it
+            if self._sidecar_on_record(entry, message_id):
+                continue
+            try:
+                result = self.settle_from_relay(message_id, entry, down=down)
+            except Exception:  # noqa: BLE001 — one entry never stops the pass
+                logger.exception("reconcile: relay #%s failed", message_id)
+                continue
+            if result["probed"]:
+                counts["probed"] += 1
+            outcome = result["result"]
+            if outcome == "applied":
+                counts["applied"] += 1
+            elif outcome in ("already", "cancelled", "expired"):
+                counts["recorded"] += 1
+            elif outcome == "missing":
+                counts["missing"] += 1
+
+        self.last_reconcile = {"at": started, **counts}
+        if counts["applied"] or counts["recorded"] or counts["missing"]:
+            logger.info(
+                "reconcile: probed=%d applied=%d recorded=%d missing=%d",
+                counts["probed"], counts["applied"], counts["recorded"], counts["missing"],
+            )
+        return self.last_reconcile
+
+    def settle_from_relay(
+        self,
+        message_id: int,
+        entry: IndexEntry,
+        *,
+        force: bool = False,
+        down: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Architecture §6 steps 1-3 for one index entry.  Never moves a watermark.
+
+        1. The feed: the one whose fingerprint is ``token_fp``; for an entry
+           with none, each feed in turn (the endpoint is installation-scoped,
+           so a 404 means "another installation's message").  Every feed 404ing
+           records ``missing``.
+        2. One ``GET /v1/messages/{id}/answer?wait=0``.
+        3. ``answered`` → :meth:`answer_row` → :meth:`process_answer`;
+           ``cancelled`` / ``expired`` → the outcome is recorded, with no queue
+           write and no Telegram edit (the relay rendered those itself);
+           ``open`` → nothing.  The feed learned by probing is recorded as
+           ``token_fp`` in the same write (for ``answered``, in
+           :meth:`_terminal`'s).
+
+        Returns ``{"result", "probed", "state", "feed", "error"}``.  ``result``
+        is what :meth:`process_answer` returned, or ``cancelled``, ``expired``,
+        ``open``, ``unknown`` (a state this build does not know), ``missing``,
+        or ``unreachable`` (no configured feed, or the relay could not be
+        asked: try again later).  *force* is passed to :meth:`process_answer`
+        (``--apply-relay --force``).  *down* collects the feeds whose relay was
+        unreachable, and skips them.
+        """
+        down = down if down is not None else set()
+        out: dict[str, Any] = {
+            "result": "unreachable", "probed": False, "state": "", "feed": "", "error": "",
+        }
+
+        if entry.token_fp:
+            feed = self.feed_by_fingerprint(entry.token_fp)
+            if feed is None:
+                out["error"] = (
+                    f"its installation ({entry.token_fp}) is not configured on this machine"
+                )
+                return out
+            candidates = [feed]
+        else:
+            candidates = list(self.feeds)
+        if not candidates:
+            out["error"] = "no installation token configured"
+            return out
+
+        response: dict[str, Any] | None = None
+        found: Feed | None = None
+        not_found = 0
+        errors: list[str] = []
+        for feed in candidates:
+            if feed.fingerprint in down:
+                errors.append(f"{feed.fingerprint}: relay unreachable this pass")
+                continue
+            out["probed"] = True
+            try:
+                reply = self.client_for(feed).get_answer(message_id)
+            except Exception as exc:  # noqa: BLE001 — RelayError, transport, anything
+                status = getattr(exc, "status_code", None)
+                if status == 404:
+                    not_found += 1
+                    continue
+                errors.append(f"{feed.fingerprint}: {type(exc).__name__}: {exc}")
+                if status is None:
+                    down.add(feed.fingerprint)
+                continue
+            response = reply if isinstance(reply, dict) else {}
+            found = feed
+            break
+
+        if found is None or response is None:
+            if not_found == len(candidates):
+                self._record_relay_outcome(message_id, "missing", token_fp="")
+                logger.warning(
+                    "relay #%s (%s): no configured installation knows this message; "
+                    "recorded as missing",
+                    message_id, entry.qid or "ack",
+                )
+                out["result"] = "missing"
+                return out
+            out["error"] = "; ".join(errors)
+            logger.debug("relay #%s not settled: %s", message_id, out["error"])
+            return out
+
+        state = str(response.get("state") or "")
+        out["state"] = state
+        out["feed"] = found.fingerprint
+        learned = found.fingerprint if entry.token_fp is None else ""
+
+        if state == "answered":
+            out["result"] = self.process_answer(
+                found,
+                self.answer_row(message_id, response),
+                advance_watermarks=False,
+                force=force,
+            )
+        elif state in ("cancelled", "expired"):
+            self._record_relay_outcome(message_id, state, token_fp=found.fingerprint)
+            out["result"] = state
+        else:
+            if learned:
+                self._record_relay_outcome(message_id, None, token_fp=learned)
+            out["result"] = "open" if state == "open" else "unknown"
+        return out
+
+    def answer_row(self, message_id: int, response: dict[str, Any]) -> dict[str, Any]:
+        """A feed-shaped row from a per-id ``AnswerResponse`` (§6 and §7 share it).
+
+        ``answer_text`` follows the relay's ``_format_answer_rows`` rule: the
+        button ``label``, else the reply ``text``.  ``answered_at`` falls back
+        to now for an older relay, which does not send it, as
+        :meth:`process_answer` does for a feed row without one.
+        ``answer_seq`` is carried when present; a reconcile row never moves
+        the cursor with it.
+        """
+        answer = response.get("answer")
+        if not isinstance(answer, dict):
+            answer = {}
+        row: dict[str, Any] = {
+            "id": message_id,
+            "answer_text": str(answer.get("label") or answer.get("text") or ""),
+            "via": str(answer.get("via") or ""),
+            "option_idx": answer.get("option_idx"),
+            "answered_at": str(response.get("answered_at") or "") or self._now_iso(),
+        }
+        answer_seq = _row_answer_seq(response)
+        if answer_seq is not None:
+            row["answer_seq"] = answer_seq
+        return row
+
+    def _record_relay_outcome(
+        self, message_id: int, outcome: str | None, *, token_fp: str
+    ) -> None:
+        """Record what the relay said about an entry (and/or its feed); one write.
+
+        Through :meth:`_mark_entry`, so a recorded outcome is never replaced.
+        No watermark is touched.
+        """
+        now_iso = self._now_iso()
+
+        def _mutate(idx: Index) -> None:
+            self._mark_entry(
+                idx, message_id, outcome=outcome, closed_at=now_iso, token_fp=token_fp
+            )
+
+        mutate_index(_mutate, path=self.index_path, lock_path=self.index_lock_path)
+
+    def apply_relay(self, message_id: int, *, force: bool = False) -> dict[str, Any]:
+        """``claude-questions --apply-relay ID [--force]`` (architecture §7).
+
+        :meth:`settle_from_relay` for one message id, whatever the reconcile
+        pass would have selected.  An entry that already has an outcome is
+        left alone (``result: unchanged``) unless *force*.  Safe while a
+        listener runs: the index and the queue file each take their own lock,
+        and the apply is idempotent on the message id.
+
+        Returns ``{"message_id", "found", "qid", "workspace_id", "result",
+        "outcome", "closed_at", "file", "state", "feed", "error"}``: ``result``
+        is what this call did (``not_found`` for an id with no index entry),
+        ``outcome`` the entry's recorded outcome afterwards, and ``file`` the
+        queue file that holds the answer, when it does.
+        """
+        entry = read_index(self.index_path).messages.get(str(message_id))
+        out: dict[str, Any] = {
+            "message_id": message_id,
+            "found": entry is not None,
+            "qid": entry.qid if entry else None,
+            "workspace_id": entry.workspace_id if entry else "",
+            "result": "",
+            "outcome": entry.outcome if entry else None,
+            "closed_at": entry.closed_at if entry else None,
+            "file": "",
+            "state": "",
+            "feed": "",
+            "error": "",
+        }
+        if entry is None:
+            out["result"] = "not_found"
+            out["error"] = f"relay #{message_id} has no entry in {self.index_path}"
+            return out
+        if entry.outcome is not None and not force:
+            out["result"] = "unchanged"
+            return out
+
+        settled = self.settle_from_relay(message_id, entry, force=force)
+        out.update({k: settled[k] for k in ("result", "state", "feed", "error")})
+        after = read_index(self.index_path).messages.get(str(message_id))
+        if after is not None:
+            out["outcome"] = after.outcome
+            out["closed_at"] = after.closed_at
+        if out["result"] in ("applied", "already") and entry.qid:
+            out["file"] = self._queue_file(entry)
+        return out
+
+    @staticmethod
+    def _queue_file(entry: IndexEntry) -> str:
+        """The queue file the entry's answer goes to, re-resolved now."""
+        try:
+            root = Path(resolve_target(entry).root)
+        except Exception:  # noqa: BLE001 — the recorded root is the fallback
+            root = Path(entry.root)
+        return str(root / entry.rel_path) if entry.rel_path else str(root)
+
     # ── status (task §5) ──
 
     def status_dict(self) -> dict[str, Any]:
@@ -1670,10 +2480,17 @@ class Listener:
             "cycles": self.cycles,
             "watermark": index.watermark,
             "feeds": [
-                feed.public(feed_watermark(index, feed.fingerprint))
+                feed.public(
+                    feed_watermark(index, feed.fingerprint),
+                    feed_seq_watermark(index, feed.fingerprint),
+                )
                 for feed in self.feeds
             ],
             "last_applied": self.last_applied,
+            "reconcile": {
+                "interval": self.config.reconcile_interval,
+                "last": self.last_reconcile,
+            },
             "pending_count": len(index.pending),
             "oldest_pending": (
                 {
@@ -1698,6 +2515,28 @@ class Listener:
             _atomic_write_json(self.status_path, self.status_dict())
         except Exception as exc:  # noqa: BLE001 — diagnostics never stop the loop
             logger.debug("could not write status file %s: %s", self.status_path, exc)
+
+
+def _int_or_zero(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _sidecar_path(store: qs.QuestionsStore, qid: str) -> Path:
+    """Where :meth:`Listener._sidecar` writes the answer for *qid*."""
+    return store.answered_dir / f"{qid}.md"
+
+
+def _cites_message(text: str, message_id: int) -> bool:
+    """True when *text* holds an answer block citing relay *message_id*."""
+    wanted = str(message_id)
+    for line in text.split("\n"):
+        m = qs.ANSWER_MARKER_RE.match(line)
+        if m is not None and m.group(1) == wanted:
+            return True
+    return False
 
 
 def _parse_iso(value: str) -> float | None:
@@ -1788,6 +2627,24 @@ def read_status(path: Path | None = None) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _format_reconcile(status: dict[str, Any] | None, cfg_view: dict[str, Any] | None) -> str:
+    """The ``reconcile:`` line: the interval, and the last pass and its counts."""
+    block = (status or {}).get("reconcile")
+    block = block if isinstance(block, dict) else {}
+    interval = (cfg_view or {}).get("reconcile_interval", block.get("interval"))
+    if interval == 0:
+        return "  reconcile:      off ([questions_listen] reconcile_interval = 0)"
+    head = f"  reconcile:      every {interval}s; " if interval else "  reconcile:      "
+    last = block.get("last")
+    if not isinstance(last, dict):
+        return head + "last (none yet)"
+    return head + (
+        f"last {last.get('at', '?')}"
+        f"  probed={last.get('probed', 0)} applied={last.get('applied', 0)}"
+        f" recorded={last.get('recorded', 0)} missing={last.get('missing', 0)}"
+    )
+
+
 def format_status(
     status: dict[str, Any] | None,
     index: Index,
@@ -1834,10 +2691,17 @@ def format_status(
         for feed in feeds:
             if not isinstance(feed, dict):
                 continue
+            fingerprint = str(feed.get("fingerprint", "?"))
+            seq = feed.get("seq_watermark")
+            if seq is None:
+                # A status file written before epic 51: the index still knows.
+                seq = feed_seq_watermark(index, fingerprint)
             line = (
-                f"    {feed.get('fingerprint', '?')}  {feed.get('state', '?'):<13}"
-                f" watermark={feed.get('watermark', 0)}"
+                f"    {fingerprint}  {feed.get('state', '?'):<13}"
+                f" watermark={feed.get('watermark', 0)} seq_watermark={seq}"
             )
+            if feed.get("cursor"):
+                line += f"  cursor={feed['cursor']}"
             if feed.get("last_poll_at"):
                 line += f"  last_poll={feed['last_poll_at']}"
             lines.append(line)
@@ -1845,7 +2709,11 @@ def format_status(
                 lines.append(f"      last error: {feed['last_error']}")
     elif cfg_view is not None:
         for fingerprint in cfg_view.get("feeds") or []:
-            lines.append(f"    {fingerprint}  (never polled)")
+            lines.append(
+                f"    {fingerprint}  (never polled)"
+                f" watermark={feed_watermark(index, fingerprint)}"
+                f" seq_watermark={feed_seq_watermark(index, fingerprint)}"
+            )
 
     last = (status or {}).get("last_applied")
     if isinstance(last, dict):
@@ -1857,6 +2725,8 @@ def format_status(
         )
     else:
         lines.append("  last applied:   (none)")
+
+    lines.append(_format_reconcile(status, cfg_view))
 
     for item in (status or {}).get("sync_pending") or []:
         if isinstance(item, dict):

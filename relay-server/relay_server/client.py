@@ -323,32 +323,67 @@ class RelayClient:
         self,
         after: int = 0,
         wait: int = 0,
+        after_seq: int | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch answered messages from the installation-scoped answer feed.
 
-        Returns rows with ``id > after``, ordered by id ascending, capped at
-        500 server-side. Each row: ``{id, kind, answer_text, via, option_idx,
-        answered_at}``.
+        Two cursors, by relay version:
+
+        * ``after`` (default): rows with ``id > after`` in id order. A message
+          answered after a higher-id one was already returned is NEVER
+          returned this way, so this cursor can lose answers.
+        * ``after_seq``: rows with ``answer_seq > after_seq`` in answer order.
+          Page by advancing it to the highest ``answer_seq`` seen. When given
+          it wins and ``after`` is ignored by the server. It is sent only when
+          not ``None``; an older relay ignores it and answers by ``after``,
+          and its rows carry no ``answer_seq``.
+
+        At most 500 rows per call. Each row: ``{id, kind, answer_text, via,
+        option_idx, answered_at, answer_seq}`` (``answer_seq`` absent on an
+        older relay).
 
         When ``wait > 0`` the server parks up to that many seconds if there
-        are no new rows, returning an empty list on timeout (HTTP 204). The
-        caller is responsible for advancing ``after`` between calls — set it
-        to the highest ``id`` seen so far to get only new answers.
-
-        ``after=0`` is a full replay of everything this installation has ever
-        had answered (bounded by the 500-row page cap); page by advancing
-        ``after`` to the last id returned.
+        are no new rows, returning an empty list on timeout (HTTP 204).
+        ``after=0`` (or ``after_seq=0``) is a full replay of everything this
+        installation has ever had answered, in pages of 500.
         """
+        params: dict[str, Any] = {"after": after, "wait": wait}
+        if after_seq is not None:
+            params["after_seq"] = after_seq
         resp = self._request(
             "GET",
             "/v1/answers",
-            params={"after": after, "wait": wait},
+            params=params,
             timeout=httpx.Timeout(wait + 10.0, connect=5.0),
         )
         if resp.status_code == 204:
             return []
         self._raise_for_error(resp)
         return resp.json()
+
+    def get_answer(self, message_id: int) -> dict[str, Any]:
+        """One look at a message's answer, without waiting.
+
+        ``GET /v1/messages/{id}/answer?wait=0``, a single call (not
+        ``wait_for_answer``'s loop). Returns the server's ``AnswerResponse``
+        as a dict: ``{state, answer, answered_at, answer_seq}``, the last two
+        only for ``answered`` on a v6 relay (an older relay omits them). A
+        message still open (HTTP 204) returns ``{"state": "open"}``.
+
+        Raises ``RelayError``; ``status_code == 404`` means the message does
+        not exist for this installation (it may belong to another one).
+        """
+        resp = self._request(
+            "GET",
+            f"/v1/messages/{message_id}/answer",
+            params={"wait": 0},
+            timeout=httpx.Timeout(10.0, connect=5.0),
+        )
+        if resp.status_code == 204:
+            return {"state": "open"}
+        self._raise_for_error(resp)
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
 
     def wait_for_answer(
         self,

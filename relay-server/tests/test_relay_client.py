@@ -330,6 +330,79 @@ def test_wait_for_answer_overall_timeout_returns_none() -> None:
     assert answer is None
 
 
+# ---- get_answer (one call, wait=0; epic 51) --------------------------------
+
+
+def test_get_answer_is_one_call_with_wait_zero_and_returns_the_response() -> None:
+    seen: list = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "state": "answered",
+                "answer": {"label": "1. Ship", "option_idx": 0, "via": "button"},
+                "answered_at": "2026-11-25T12:35:00Z",
+                "answer_seq": 1287,
+            },
+        )
+
+    rc = _make_client(handler)
+    try:
+        data = rc.get_answer(9279)
+    finally:
+        rc.close()
+
+    assert len(seen) == 1
+    assert seen[0].method == "GET"
+    assert seen[0].url.path == "/v1/messages/9279/answer"
+    assert dict(seen[0].url.params) == {"wait": "0"}
+    assert data == {
+        "state": "answered",
+        "answer": {"label": "1. Ship", "option_idx": 0, "via": "button"},
+        "answered_at": "2026-11-25T12:35:00Z",
+        "answer_seq": 1287,
+    }
+
+
+def test_get_answer_open_message_is_state_open_not_a_retry() -> None:
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(204)
+
+    rc = _make_client(handler)
+    try:
+        assert rc.get_answer(5) == {"state": "open"}
+    finally:
+        rc.close()
+    assert calls["n"] == 1
+
+
+def test_get_answer_terminal_states_pass_through() -> None:
+    for state in ("cancelled", "expired"):
+        rc = _make_client(lambda request, s=state: httpx.Response(200, json={"state": s}))
+        try:
+            assert rc.get_answer(5) == {"state": state}
+        finally:
+            rc.close()
+
+
+def test_get_answer_404_raises_with_the_status_code() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"detail": "message_not_found"})
+
+    rc = _make_client(handler)
+    try:
+        with pytest.raises(RelayError) as exc_info:
+            rc.get_answer(5)
+    finally:
+        rc.close()
+    assert exc_info.value.status_code == 404
+
+
 # ---- retries ---------------------------------------------------------------
 
 

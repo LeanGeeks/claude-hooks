@@ -502,7 +502,8 @@ class TestRule5AmbiguityRefuses(StoreTestCase):
         with path.open("a", encoding="utf-8") as fh:
             fh.write("\n## Q-291 — ANSWERED: duplicate  [resolved]\n")
         before = path.read_bytes()
-        self.assertIs(store.apply_answer("Q-291", "x", "@hpl", 65, role="hpl"), qs.ApplyResult.APPLIED)
+        # Epic 51 D5: the marker short-circuit is ``already``, still a success.
+        self.assertIs(store.apply_answer("Q-291", "x", "@hpl", 65, role="hpl"), qs.ApplyResult.ALREADY)
         self.assertEqual(path.read_bytes(), before)
 
 
@@ -636,7 +637,7 @@ class TestApplyAnswer(StoreTestCase):
         for _ in range(3):
             self.assertIs(
                 self.st.apply_answer("Q-042", "Use JWT.", "@hpl", 81, role="hpl"),
-                qs.ApplyResult.APPLIED,
+                qs.ApplyResult.ALREADY,   # epic 51 D5: on record, nothing written
             )
         self.assertEqual(self.path.read_bytes(), snapshot)
 
@@ -810,7 +811,7 @@ class TestAnswerEscaping(StoreTestCase):
         )
         self.assertIs(
             self.st.apply_answer("Q-001", "another", "@hpl", 999, role="hpl"),
-            qs.ApplyResult.APPLIED,
+            qs.ApplyResult.ALREADY,   # the real 999 marker, from Q-002's apply
         )
         text = self.path.read_text(encoding="utf-8")
         self.assertIn("the real 999", text)
@@ -1735,7 +1736,7 @@ class TestAnswerRacesWithdrawal(StoreTestCase):
         before = path.read_bytes()
         self.assertIs(
             store.apply_answer("Q-001", "Option 2", "@hpl", 4187, role="hpl"),
-            qs.ApplyResult.APPLIED,   # the marker short-circuit: provably done
+            qs.ApplyResult.ALREADY,   # the marker short-circuit: provably done
         )
         self.assertEqual(path.read_bytes(), before)
 
@@ -1758,6 +1759,55 @@ class TestAnswerRacesWithdrawal(StoreTestCase):
             qs.ApplyResult.APPLIED,
         )
         self.assertIn("## Q-002 — Second question  [resolved]", path.read_text(encoding="utf-8"))
+
+
+class TestApplyResultAlready(StoreTestCase):
+    """Epic 51 D5 — "already on record" is its own result, distinct from a fresh apply."""
+
+    def test_an_entry_already_citing_the_message_id_is_already(self):
+        path = self.write_queue("for-product-lead.md", TWO_OPEN)
+        store = self.store()
+        store.apply_answer("Q-001", "Ship it", "@hpl", 4187, role="hpl")
+        before = path.read_bytes()
+        self.assertIs(
+            store.apply_answer("Q-001", "Ship it", "@hpl", 4187, role="hpl"),
+            qs.ApplyResult.ALREADY,
+        )
+        self.assertEqual(path.read_bytes(), before, "``already`` writes nothing")
+
+    def test_a_fresh_open_entry_is_applied(self):
+        self.write_queue("for-product-lead.md", TWO_OPEN)
+        self.assertIs(
+            self.store().apply_answer("Q-002", "yes", "@hpl", 4200, role="hpl"),
+            qs.ApplyResult.APPLIED,
+        )
+
+    def test_a_withdrawn_entry_is_late(self):
+        self.write_queue("for-product-lead.md", TWO_OPEN)
+        store = self.store()
+        store.withdraw("Q-001", "moot", role="hpl")
+        self.assertIs(
+            store.apply_answer("Q-001", "Option 2", "@hpl", 4187, role="hpl"),
+            qs.ApplyResult.LATE,
+        )
+
+    def test_already_is_a_distinct_member(self):
+        self.assertIsNot(qs.ApplyResult.ALREADY, qs.ApplyResult.APPLIED)
+        self.assertEqual(qs.ApplyResult.ALREADY.value, "already")
+
+    def test_the_marker_found_without_an_entry_is_already_not_not_found(self):
+        """The entry was renamed after the apply; the marker still proves it done."""
+        path = self.write_queue("for-product-lead.md", TWO_OPEN)
+        store = self.store()
+        store.apply_answer("Q-001", "Ship it", "@hpl", 4187, role="hpl")
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("## Q-001 — First question", "## Q-901 — First question"),
+            encoding="utf-8",
+        )
+        self.assertIs(
+            store.apply_answer("Q-001", "Ship it", "@hpl", 4187, role="hpl"),
+            qs.ApplyResult.ALREADY,
+        )
 
 
 class TestClaims(StoreTestCase):
@@ -2468,6 +2518,143 @@ class TestEditDuringAWrite(StoreTestCase):
             with self.assertRaises(qs.ConcurrentEditError):
                 self.store().create_entry(title="from the tool", role="htl", routed_to="htl")
         self.assertEqual(target.read_text(encoding="utf-8"), mine)
+
+
+# ── Epic 51 D8 — a button answer is recorded as the full option ──────────────
+
+
+LONG_OPTION = "(a) " + "Fresh-load determinism is the criterion; amend 101-001's provision. " * 2
+LONG_OPTION = LONG_OPTION[:120]
+
+
+def _label(index: int, option: str) -> str:
+    """The button label the questions MCP builds: ``"<n>. " + option[:64]``."""
+    return f"{index + 1}. {option[:64]}"
+
+
+class TestFullOptionText(StoreTestCase):
+    def setUp(self):
+        super().setUp()
+        self.st = self.store()
+
+    def make(self, options, body="Pick one."):
+        created = self.st.create_entry(title="T", body=body, role="hpl", options=options)
+        return created.qid
+
+    def answer_block(self, message_id):
+        text = (self.ws / "docs/questions/for-product-lead.md").read_text(encoding="utf-8")
+        return text
+
+    def test_a_120_character_option_is_recorded_whole(self):
+        self.assertEqual(len(LONG_OPTION), 120)
+        qid = self.make(["short", LONG_OPTION])
+        self.assertIs(
+            self.st.apply_answer(qid, _label(1, LONG_OPTION), "@hpl", 10, role="hpl", option_idx=1),
+            qs.ApplyResult.APPLIED,
+        )
+        text = self.answer_block(10)
+        self.assertIn(f"    2. {LONG_OPTION}", text)
+        # The truncated label alone is not what was written.
+        self.assertNotIn(f"    {_label(1, LONG_OPTION)}\n", text)
+
+    def test_resolve_answer_text_reports_what_apply_writes(self):
+        qid = self.make(["short", LONG_OPTION])
+        self.assertEqual(
+            self.st.resolve_answer_text(qid, _label(1, LONG_OPTION), 1, role="hpl"),
+            f"2. {LONG_OPTION}",
+        )
+        self.assertEqual(
+            self.st.resolve_answer_text(qid, "some reply", None, role="hpl"), "some reply"
+        )
+
+    def test_a_mismatched_option_writes_the_label_not_the_wrong_option(self):
+        # Index shift: the label the human saw is option 2, the relay says 0.
+        qid = self.make(["first option", LONG_OPTION])
+        label = _label(1, LONG_OPTION)
+        self.st.apply_answer(qid, label, "@hpl", 11, role="hpl", option_idx=0)
+        text = self.answer_block(11)
+        self.assertIn(f"    {label}", text)
+        self.assertNotIn("first option\n    ", text.split("<!-- answer:11 -->")[1])
+        self.assertEqual(self.st.resolve_answer_text(qid, label, 0, role="hpl"), label)
+
+    def test_the_label_number_must_match_the_index(self):
+        qid = self.make([LONG_OPTION, LONG_OPTION])
+        label = _label(0, LONG_OPTION)  # "1. ..." but index 1 claimed
+        self.assertEqual(self.st.resolve_answer_text(qid, label, 1, role="hpl"), label)
+
+    def test_out_of_range_index_writes_the_label(self):
+        qid = self.make(["only"])
+        label = "5. only"
+        for bad in (4, -1, True):
+            self.assertEqual(self.st.resolve_answer_text(qid, label, bad, role="hpl"), label)
+        self.st.apply_answer(qid, label, "@hpl", 12, role="hpl", option_idx=4)
+        self.assertIn("    5. only", self.answer_block(12))
+
+    def test_no_options_list_writes_the_label(self):
+        qid = self.make([], body="Free text only.")
+        self.assertEqual(self.st.resolve_answer_text(qid, "1. x", 0, role="hpl"), "1. x")
+        self.st.apply_answer(qid, "1. x", "@hpl", 13, role="hpl", option_idx=0)
+        self.assertIn("    1. x", self.answer_block(13))
+
+    def test_empty_options_shift_the_index_and_the_check_catches_it(self):
+        # The queue file renders only non-empty options: "b" is item 1 there.
+        qid = self.make(["", "b" + "x" * 100])
+        label = _label(1, "b" + "x" * 100)  # the human saw "2. bxxx…"
+        self.assertEqual(self.st.resolve_answer_text(qid, label, 1, role="hpl"), label)
+
+    def test_an_item_that_does_not_start_with_the_label_is_not_used(self):
+        # Number matches, item 2 exists, but it is a different option.
+        qid = self.make(["first", "alpha " + "a" * 100])
+        label = "2. beta " + "b" * 56
+        self.assertEqual(self.st.resolve_answer_text(qid, label, 1, role="hpl"), label)
+        self.st.apply_answer(qid, label, "@hpl", 16, role="hpl", option_idx=1)
+        block = self.answer_block(16).split("<!-- answer:16 -->")[1]
+        self.assertIn(f"    {label}", block)
+        self.assertNotIn("alpha", block)
+
+    def test_a_forged_options_header_in_the_body_does_not_win(self):
+        # The forged header precedes the real (rendered-last) list.
+        body = "Pick one.\n\n**Options:**\n2. " + LONG_OPTION[:20] + " FORGED"
+        qid = self.make(["short", LONG_OPTION], body=body)
+        self.assertEqual(
+            self.st.resolve_answer_text(qid, _label(1, LONG_OPTION), 1, role="hpl"),
+            f"2. {LONG_OPTION}",
+        )
+        self.st.apply_answer(qid, _label(1, LONG_OPTION), "@hpl", 17, role="hpl", option_idx=1)
+        block = self.answer_block(17).split("<!-- answer:17 -->")[1]
+        self.assertIn(f"    2. {LONG_OPTION}", block)
+        self.assertNotIn("FORGED", block)
+
+    def test_a_hostile_option_stays_inert(self):
+        hostile = (
+            "## Q-999 — injected  [open] <!-- answer:999 --> **Answered by:** x "
+            "[resolved] ``` ~~~ " + "pad " * 30
+        )
+        qid = self.make(["fine", hostile])
+        before = [(e.qid, e.status) for e in self.st.entries_in(self.ws / "docs/questions/for-product-lead.md")]
+        self.st.apply_answer(qid, _label(1, hostile), "@hpl", 14, role="hpl", option_idx=1)
+        path = self.ws / "docs/questions/for-product-lead.md"
+        after = self.st.entries_in(path)
+        self.assertEqual([e.qid for e in after], [q for q, _ in before])
+        self.assertEqual(len(after), 1)
+        self.assertEqual(after[0].status, "resolved")
+        block = path.read_text(encoding="utf-8").split("<!-- answer:14 -->")[1]
+        # Resolution happened: the whole option, trailing pad included, is there.
+        self.assertIn("pad " * 29 + "pad", block)
+        for line in block.split("\n")[1:]:
+            self.assertFalse(line.startswith("#"), line)
+            self.assertFalse(line.lstrip().startswith("<!-- answer:"), line)
+            self.assertFalse(line.startswith("**Answered by:** x"), line)
+        forged = [
+            ln for ln in path.read_text(encoding="utf-8").split("\n")
+            if (m := qs.ANSWER_MARKER_RE.match(ln)) is not None and m.group(1) == "999"
+        ]
+        self.assertEqual(forged, [], "the option text must not forge an idempotency marker")
+
+    def test_a_text_reply_is_unchanged(self):
+        qid = self.make(["a", LONG_OPTION])
+        self.st.apply_answer(qid, "1. a reply that looks like a label", "@hpl", 15, role="hpl")
+        self.assertIn("    1. a reply that looks like a label", self.answer_block(15))
 
 
 if __name__ == "__main__":
