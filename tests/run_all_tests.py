@@ -84,6 +84,7 @@ TEST_MODULES = {
     "integration_pretool": "test_integration_pretool",
     "integration_permission": "test_integration_permission_request",
     "amux_pin": "test_amux_pin",
+    "plugin_agent_rows": "test_plugin_agent_rows",
     "integration_codex_cli": "test_integration_codex_cli",
     "integration_codex_tmux": "test_integration_codex_tmux",
 }

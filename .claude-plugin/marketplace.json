@@ -1,0 +1,6 @@
+{
+  "name": "claude-hooks",
+  "owner": { "name": "leangeeks" },
+  "description": "Mods from the claude-hooks checkout, read live from this folder",
+  "plugins": [{ "name": "agent-rows", "source": "./plugins/agent-rows" }]
+}
