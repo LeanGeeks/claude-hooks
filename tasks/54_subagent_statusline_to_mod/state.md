@@ -113,3 +113,11 @@ Read [brd.md](./brd.md) and [architecture.md](./architecture.md) first. Each tas
     skipped. The other installer tests and `--dry-run` tests set it, so they never reach the real `claude`.
   - Reports: `agents_output/54-03_{implementation,review,review_2,fix}_report*.md`.
 - **2026-11-30 — stopped before 54-04.** It waits for 54-02's sign-off from the operator.
+- **2026-11-30 — 54-02 evidence gathered by the orchestrator** at the operator's request: two `amux-spawn`
+  sessions, old rows vs `--plugin-dir`, panels captured with tmux. See `54-02-signoff-evidence.md`.
+  - Everything checked matches, or differs only as D3 intends.
+  - Open for the operator: D-1 (an agent waiting on background work shows a frozen clock; old showed `done`),
+    D-2 (`idle` before an agent's first cache write), D-3 (the engine writes an untracked
+    `plugins/agent-rows/tsconfig.json`), D-4 (a short width lag).
+  - Teammate rows and other surfaces were not checked.
+  - 54-02 stays blocked until the operator signs off.
