@@ -567,3 +567,48 @@ The operator stayed logged in from 11-27 to 11-28 and left the machine alone ove
 - **Ticks kept running.** There are 84 tick runs of `claude-epic-driver.service` inside the window, with 0 failure or error lines. No gap between ticks is longer than about 11 min after 11-27 17:10Z; the largest gaps all come before that, during the live run.
 - **Work kept running.** `recurring-note` reached occurrence 242 (last done 11-28 14:30Z), and driver `ws-rig50-driver-g7` stayed alive and is idle and ok. Status shows no alarms and no notify failures after the 11-27 16:40Z stamp mismatch.
 - **Other timers ran too.** `acdn-monterey-pull.timer` ran at 00:17, 06:17 and 12:17 as scheduled.
+
+## Checks 1 and 3, live on epic-037 (agent for the operator, 2026-12-01/02)
+
+The operator rebooted the workstation with 037 on, three workers mid-step. Times are UTC unless marked; the host
+clock is +04.
+
+### Check 1, reboot then login. **PASS except the tmux-scope item, which was not testable as written (a terminal came first); see O-1.**
+
+- Boot 20:05:44Z (`uptime -s`); login ~20:06Z (`who`, seat0 + tty2). The precondition "open no terminal" was **not**
+  kept: at 20:06:49Z the operator's terminal started `amux-emailplatform-v2-46`, and with it the tmux server
+  (pid 15761, `/proc/15761/cgroup` = `app.slice/ptyxis-spawn-fcd6d865-….scope`).
+- **Timer fired within one period.** First tick 20:10:19Z, 4.5 min after boot (`journalctl --user -u
+  claude-epic-driver.service -b`); pass 181, ok in 26 s, 3 ops. Before the reboot, the last tick was 20:00:13Z (no tick was missed).
+- **Resumed in place, same model and effort.** E-111/112/113 superseded E-110/104/107. Each pane runs `claude --model
+  opus --effort high --dangerously-skip-permissions … --resume <same session id>` in its own worktree:
+  t14 impl g5 `655eaf29…`, t8-rest impl g3 `2bfe95a1…`, t11-rest reviewer g3 `e6663de7…`. In each transcript, the last
+  assistant message before the reboot and the first after it are both `claude-opus-5-5`; no `model_mismatch`.
+- **PATH/ssh in tick-spawned panes (M2).** All three panes' `/proc/<pid>/environ` carry the snapshot PATH:
+  `go version go1.25.1`, `cargo 1.96.1` under it; `SSH_AUTH_SOCK=/run/user/1000/gcr/ssh`. With that socket and a bare
+  PATH, `ssh -o BatchMode=yes` reached h01 (`162.55.86.225`, `h01.activecdn.net`) and `monterey-ops`. 037 has no ssh
+  check step, so this was run by hand.
+- **tmux server scope: the tick raised `tmux_server` at 20:10:44Z**, which is correct per §21.1 for a server found
+  inside a terminal scope. It did not move the server; only `enable` does.
+- Alive 15 min later: (filled below).
+
+**O-1 (design gap, for the operator).** In a normal attended reboot the operator opens a terminal and amux within a
+minute of login. The first tick comes up to 10 min later, so the server lands in a terminal scope, and every
+reboot ends in a `tmux_server` alarm plus a manual `enable`. `docs/epic-driver.md` §1 says "the first tick restarts
+the tmux server in its own scope", which holds only when no terminal starts tmux first. Fix directions:
+(a) the tick moves the server itself with the same `AttachProcessesToUnit` call `enable` uses, and alarms only if
+the move fails; (b) a login-time user unit starts the server in `epic-driver-tmux.scope`, which also beats the
+terminal.
+
+**O-2 (037, not a check).** Before the reboot, 037 sat for about 20 h with 0 ops per pass (12-01 00:30Z → 20:00Z), with
+`delivery_unconfirmed` alarms on E-104, E-107 and E-110: the confirm bug (`13b50d4`, not installed). The
+`hand_confirm.py` stopgap's last log entry was 11-30 22:01Z. The reboot cleared the stall, because the resumes
+sent fresh events. At 20:14:53Z hand_confirm confirmed E-111..113.
+
+### Check 3, the server outlives its terminal. Part 1 done; logout pending.
+
+- Before: pid 15761 in `ptyxis-spawn-fcd6d865-….scope` (above).
+- 20:14:17Z `epic-driver enable …/037_image_optimization/driver/ledger.yaml` (same ledger, so gate 1 allows it;
+  run from a shell whose PATH/LANG/NVM_* equal `env_snapshot.json`). Output: "moved the tmux server (pid 15761)
+  into epic-driver-tmux.scope", "on for 037", exit 0. After: `/proc/15761/cgroup` =
+  `app.slice/epic-driver-tmux.scope`. Linger=yes.
