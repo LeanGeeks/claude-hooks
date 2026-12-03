@@ -107,7 +107,10 @@ For a step run by workers, the tick builds the worktrees and starts the implemen
   The tick delivers it to the worker as a `feedback` event. Then end `WAITING: <step> feedback queued to <role>`.
 - Which `<role>`: review feedback goes to the step's `worker.implementer` role name, read from the ledger, NEVER the role shown on a reviewer's `worker_settled` item (the queue accepts the reviewer too, so a wrong target stalls the loop silently). A reply to a worker's drafted question goes to the role that asked: the role shown on that worker's `worker_settled` item.
 - Check `epic-driver status` to see the run; it never changes anything.
-- Implementers never commit. If a worktree holds changes you do not understand, or is dirty in a way you did not expect, ask before discarding anything. A dirty worktree is discarded only after the operator said so.
+- Implementers never commit.
+- **Git is yours; never ask the operator about it** (Anton, 2026-12-03). That covers merge conflicts, commits, pushes, branches, and dirty or unexpected worktree state. Decide, act, and record what you did and why in the epic's decision log.
+- Never destroy work you do not understand. Before cleaning a worktree, move the unexpected files to `<state>/reports/<step>-stray-<event>/`, or commit them on a `keep/<step>-<event>` branch. Then clean. A path the epic's own tools write on purpose gets a `.gitignore` entry instead.
+- The hard limits of section 3 still hold: no force or destructive pushes, and never touch the operator's checkouts.
 
 ## 6. Closing a worker step
 
@@ -117,7 +120,12 @@ Only when the review has ended clean:
 2. In each step worktree, stage paths explicitly: `git -C <worktree> add -- <path> <path>`. Never `add -A` or `add .`, and never the question-queue directory. Check `git status` shows nothing unexpected.
 3. Commit on the step branch with an explicit directory: `git -C <step worktree> commit -m "<message>"`.
 4. Merge the step branch into the integration branch with `git -C <integration worktree> merge --no-ff --no-edit epic-step/<epic>/<step>`. The integration worktree is `<worktree_root>/integration/<repo name>`, on branch `epic/<epic>`: take `worktree_root` from the ledger (the epic-driver status screen does not print it; the run's `state.json` records it under `worktrees.integration.<repo name>`) and confirm with `git -C <integration worktree> rev-parse --abbrev-ref HEAD` that it says `epic/<epic>`. Never run a commit, merge or push from the operator's checkout or from the session's own directory, unless that directory IS the step or integration worktree.
-   On a merge conflict run `git -C <integration worktree> merge --abort` (the integration worktree is driver-owned), then end `HALT: merge conflict in <step>`.
+   On a merge conflict, resolve it yourself in the integration worktree, which the driver owns.
+   - Keep both sides' intent.
+   - Re-run every affected suite on the merged tree before committing.
+   - Name the resolution in the merge commit message and in the decision log.
+   - If you cannot resolve it with confidence, run `git -C <integration worktree> merge --abort`. Then queue the conflict to the step's implementer as feedback (`epic-driver queue`; the implementer rebases or reworks) and end `WAITING: <step> feedback queued to <role>`.
+   - Never ask the operator about a conflict.
 5. Get the sha with `git -C <integration worktree> rev-parse HEAD` per repo and end with `ADVANCED: <step> <sha>` (one repo) or `ADVANCED: <step> <name>=<sha>,<name>=<sha>` (several). The tick runs `merge-base --is-ancestor` on each sha against `epic/<epic>`.
 6. If a ref lock fails on commit, retry once after one second (a single `sleep 1` is allowed here). If it still fails, `HALT`.
 
