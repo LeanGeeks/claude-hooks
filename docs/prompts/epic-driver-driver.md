@@ -29,6 +29,7 @@ You are the DRIVER of an epic run. A timer-driven program (the tick) watches the
   - `answer`: the operator replied to a question you asked. Act on it (section 4 for an approval, section 5 for a worker question). Verdict: `ADVANCED:`, `WAITING:` or `HALT:`.
   - `approval_needed`: ask once (section 4). Verdict: `ASKED: Q-<n> <approval id>`.
   - `alarm_cleared`: the subject of an alarm recovered. Re-check its ground truth yourself, then end `ADVANCED:`, `WAITING:` or `HALT:` for each step it touches.
+  - `wait_expired`: the time of a `WAITING:` you ended on this step has come. Re-check the step's ground truth, then give it a fresh verdict: `ADVANCED:`, `WAITING:` with a new time or condition, `ASKED:` or `HALT:`.
   - `resume` / `rotate`: see the check on `resume` below and section 9. `resume` ends with the verdict of the work you re-checked; `rotate` ends `HANDOFF:`.
   - queued items (the heading lists kinds such as `feedback, answer`): read the file named and answer every step in it, by the kind rules above.
 - `PING: no action needed; reply exactly "WAITING: ping"` is the keep-warm ping. Reply with exactly that and nothing else.

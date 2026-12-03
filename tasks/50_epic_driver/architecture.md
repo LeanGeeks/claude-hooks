@@ -316,6 +316,12 @@ inflight ──verdict ADVANCED──► verifying ──check 0──► done  
 watch step: pending ──(needs, after, check_window)──► watching ──check 0──► done; check 2──► failed (driver event)
 ```
 
+A timed wait (`WAITING: <step> <utc_time>`) wakes the driver once: the first pass at or after the time raises a
+`wait_expired` item for the step (§9.1), which asks for a fresh verdict. The step stays `waiting` until that verdict;
+a new `WAITING` with a time arms a new wake, one with text only never wakes. A check keeps priority: the item is
+computed after the pass's checks, so a check that settled the step (rc 0 or 2) leaves nothing to wake; a check still at
+rc 1 does not hold the wake back, since the time is the driver's own and a check may pass only once the driver acts.
+
 `failed` re-enters `due` when the driver's next verdict on it is `ADVANCED` again (a retry) and counts an attempt;
 at `max_attempts` the step raises `attempts_exhausted` and is not dispatched again until `mark`.
 
@@ -464,6 +470,10 @@ Rules:
   `check.last_error` is the text of the latest check error (`cannot start: …`, `timed out after 60s`, `exit 7`) or
   `null` after a clean run (0, 1 or 2); `consecutive_errors` counts the runs that set it.
 - `inflight` is written **before** delivery and cleared by the step's verdict (D7).
+- `steps[*].wait` = `{text, until, event, at}` is written by a `WAITING` verdict (`until` = the parsed UTC time, or
+  `null` for a text wait). `woken: {event, at}` is added by the commit of the event that carries its `wait_expired`
+  item (§6.1), in the same commit as the outbox entry, so a wait wakes the driver exactly once; a record without
+  `woken` (all records from before the field) wakes on the first pass at or after `until`.
 - `questions[Q].answer_event` is the event that carried the answer (set when it commits); `answer_pending: true`
   exists only between the pass that saw the question resolved and that commit (§6.2, 50-13).
 - `notify_failures` keeps the last 20. `outbox` keeps unconfirmed entries and entries awaiting a verdict; completed
@@ -516,6 +526,7 @@ Kinds and their items:
 | `answer` | driver | question id, step or approval, the answer as written in the queue file |
 | `approval_needed` | driver | approval id, the steps it gates, its conditions (all done), the recommendation request |
 | `alarm_cleared` | driver | alarm id and subject; only for alarms whose subject is a driver step in flight or halted |
+| `wait_expired` | driver | step, card, the wait (time, text, the event and time it was set), the check's last rc if it has one; once per timed wait (§6.1) |
 | `resume` | the resumed session | the inflight marker(s), the last event, "check the last action against ground truth before continuing" |
 | `rotate` | the session being rotated | the handoff path to write; needs a `HANDOFF:` verdict |
 
@@ -1207,7 +1218,8 @@ none of them** (that is `epic-driver enable`'s job). Uninstall stops and removes
  3. Reconcile questions (§15.2).
  4. Run checks and triggers within the budget (§7). Apply results.
  5. Find due and dispatchable steps (§6.2); raise approval_needed (§15.1).
- 6. Dispatch: build at most one driver event and one per worker; for each: choose the action by §11.2;
+ 6. Dispatch (items: step_due, check_failed, approval_needed, the reconcile's, feedback, wait_expired,
+    alarm_cleared): build at most one driver event and one per worker; for each: choose the action by §11.2;
        COMMIT (event file, outbox entry, inflight markers, session record {status: spawning|resuming, name, gen})
        → side effect (spawn / resume / rotate / send) → COMMIT (result).
     Deferrals, retries (§9.3). Reap parked sessions (§11.3).

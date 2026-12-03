@@ -2430,6 +2430,7 @@ class StepState(TypedDict, total=False):
     questions: List[str]
     shas: Dict[str, str]                 # 50-05: the ADVANCED shas of a worker step ({name or "": sha})
     sha_check: Dict[str, Any]            # 50-07: {passed, status, shas, detail, at}
+    wait: Dict[str, Any]                 # {text, until, event, at[, woken: {event, at}]} (§8, §10)
 
 
 class Grant(TypedDict, total=False):
@@ -5643,6 +5644,7 @@ ITEM_CHECK_FAILED = "check_failed"
 ITEM_FEEDBACK = "feedback"
 ITEM_APPROVAL_NEEDED = "approval_needed"
 ITEM_ALARM_CLEARED = "alarm_cleared"
+ITEM_WAIT_EXPIRED = "wait_expired"
 ITEM_RESUME = "resume"
 ITEM_ROTATE = "rotate"
 #: Structural items: the role prompt (§19), the handoff of a rotation (§11.3), and a queued
@@ -5890,6 +5892,43 @@ def feedback_items(state: RunState) -> List[EventItem]:
     return out
 
 
+def wait_expired_items(ledger: Ledger, state: RunState, now: datetime) -> List[EventItem]:
+    """``wait_expired`` → the driver, once per timed wait whose time has come (§6.1, §10).
+
+    A step in ``waiting`` whose ``wait.until`` is at or before ``now`` and whose wait has not woken
+    anyone yet (no ``wait.woken``). The commit of the event that carries the item stamps
+    ``wait.woken`` (:func:`_commit_event`), so the item is raised again after a pass killed before
+    that commit and never after it; a later ``WAITING`` verdict writes a new ``wait`` and so arms a
+    new wake. A wait with no time (``until`` null) never expires. Only the driver can end a step
+    ``WAITING`` (§10: workers answer ``DONE``/``HALT``), so the item goes to the driver.
+
+    A step with a check gets the item too: this runs on the state after the pass's checks, so a check
+    that settled the step (rc 0 → done, rc 2 → failed and ``check_failed``) has already taken it out of
+    ``waiting`` and the two never both fire. A check still at rc 1 does not hold the wake back: the
+    time is the driver's own, and a check that passes only once the driver acts would otherwise wait
+    for some unrelated event (037's ``m1-sa3-h01``).
+    """
+    now = require_aware(now)
+    out: List[EventItem] = []
+    for step in ledger.steps:
+        rec = (state.get("steps") or {}).get(step.id) or {}
+        wait = rec.get("wait")
+        if rec.get("status") != WAITING or not isinstance(wait, dict) or wait.get("woken"):
+            continue
+        until = from_iso(wait.get("until"))
+        if until is None or until > now:
+            continue
+        data: Dict[str, Any] = {"card": ledger.resolve_path(step.card), "until": wait.get("until"),
+                                "text": wait.get("text"), "wait_event": wait.get("event"),
+                                "wait_at": wait.get("at")}
+        if step.check is not None:
+            check = rec.get("check") or {}
+            data["check_rc"] = check.get("last_rc")
+            data["check_at"] = check.get("last_run_at")
+        out.append(EventItem(ITEM_WAIT_EXPIRED, "driver", step.id, data))
+    return out
+
+
 # -- planned events and their text -------------------------------------------------
 
 @dataclass
@@ -5920,7 +5959,8 @@ class PlannedEvent:
 _KIND_TITLES = {
     ITEM_STEP_DUE: "step due", ITEM_CHECK_FAILED: "check failed", ITEM_WORKER_SETTLED: "worker settled",
     ITEM_REVIEW_DUE: "review due", ITEM_FEEDBACK: "feedback", ITEM_ANSWER: "answer",
-    ITEM_APPROVAL_NEEDED: "approval needed", ITEM_ALARM_CLEARED: "alarm cleared", ITEM_RESUME: "resume",
+    ITEM_APPROVAL_NEEDED: "approval needed", ITEM_ALARM_CLEARED: "alarm cleared",
+    ITEM_WAIT_EXPIRED: "wait expired", ITEM_RESUME: "resume",
     ITEM_ROTATE: "rotate", ITEM_HANDOFF: "handoff", ITEM_QUEUED: "queued",
 }
 
@@ -5989,6 +6029,16 @@ def _item_lines(i: int, item: EventItem) -> List[str]:
     if k == ITEM_ALARM_CLEARED:
         return [f"## {i}. alarm_cleared — {d.get('alarm')} {d.get('subject')}"] + (
             [f"- {d['detail']}"] if d.get("detail") else [])
+    if k == ITEM_WAIT_EXPIRED:
+        out = [f"## {i}. wait_expired — {s}", f"- Card: {d.get('card')}",
+               f"- You ended {d.get('wait_event')} with `WAITING: {s} {d.get('text')}` at {d.get('wait_at')}; "
+               f"that time ({d.get('until')}) has passed."]
+        if "check_rc" in d:
+            out.append(f"- Its check: rc {d['check_rc']} at {d.get('check_at')}." if d.get("check_at")
+                       else "- Its check has not run yet.")
+        out.append("- Look at the step's ground truth and give it a fresh verdict: `ADVANCED`, `WAITING` with a new "
+                   "time or condition, `ASKED` or `HALT`.")
+        return out
     if k == ITEM_RESUME:
         out = [f"## {i}. resume — {d.get('name')}",
                "- This session ended and was resumed in place (architecture §11.4)."]
@@ -6374,6 +6424,11 @@ def _commit_event(st: RunState, pe: PlannedEvent, now: datetime, host: str) -> D
         if isinstance(q, dict):
             q["answer_event"] = pe.event
             q.pop("answer_pending", None)
+        if it.kind == ITEM_WAIT_EXPIRED and it.step:
+            wait = (steps.get(it.step) or {}).get("wait")
+            if (isinstance(wait, dict) and wait.get("event") == it.data.get("wait_event")
+                    and wait.get("at") == it.data.get("wait_at")):
+                wait["woken"] = {"event": pe.event, "at": stamp}     # once per wait (wait_expired_items)
     if pe.raised_approvals:
         raised = st.setdefault("approval_raised", {})   # type: ignore[typeddict-unknown-key]
         for aid in pe.raised_approvals:
@@ -7153,7 +7208,8 @@ def plan_dispatch(ledger: Ledger, state: RunState, recon: ReconcileResult, readi
     ``advance_schedule``); it is not modified. Items: 50-05's (``recon.items``),
     ``step_due`` for ``selection``'s units, ``check_failed`` for the check
     outcomes, ``approval_needed`` for ``selection.approval_to_ask``, ``feedback``
-    for queue requests, and the caller's ``items`` (``alarm_cleared`` from 50-08).
+    for queue requests, ``wait_expired`` for timed waits whose time has come, and
+    the caller's ``items`` (``alarm_cleared`` from 50-08).
     They merge into at most one event per session (§9.1, D2 step 6); every item
     is committed into an event this pass whatever the policy decides, since the
     reconcile emits some of them only once. ``paused``: events are written, no
@@ -7169,6 +7225,7 @@ def plan_dispatch(ledger: Ledger, state: RunState, recon: ReconcileResult, readi
     all_items += approval_needed_items(ledger, state, selection)
     all_items += list(recon.items)
     all_items += feedback_items(state)
+    all_items += wait_expired_items(ledger, state, now)
     all_items += list(items)
     all_items = [_with_report_paths(ledger, paths, it, worker_dirs) for it in all_items]
     d.settle()

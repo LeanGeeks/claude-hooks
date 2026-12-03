@@ -4826,8 +4826,17 @@ class TestCrashSafety(_Disp):
             self_.world.reply["ws-t-driver-g1"] = "ADVANCED: A"
             return L, st
 
+        def wait_expired(self_):
+            L, st = self_.ledger()
+            st["steps"]["A"].update(status="waiting", wait={
+                "text": "2026-11-24T09:30:00Z", "until": "2026-11-24T09:30:00Z", "event": "E-0",
+                "at": "2026-11-24T09:00:00Z"})
+            self_.live(st)
+            self_.world.reply["ws-t-driver-g1"] = "ADVANCED: A"
+            return L, st
+
         return [spawn_fresh, send_into_live, retry_after_a_lost_send, resume_dead, rotation_spawn,
-                dialog_answer, dialog_refused, reminder]
+                dialog_answer, dialog_refused, reminder, wait_expired]
 
     def fresh(self, i):
         self.tmp_i = self.tmp / f"run-{i}"
@@ -4888,7 +4897,7 @@ class TestCrashSafety(_Disp):
 
     def test_the_uncrashed_scenarios_make_progress(self):
         expect = {"spawn_fresh": "verifying", "send_into_live": "verifying", "retry_after_a_lost_send": "verifying",
-                  "resume_dead": "verifying", "rotation_spawn": "verifying"}
+                  "resume_dead": "verifying", "rotation_spawn": "verifying", "wait_expired": "verifying"}
         for i, build in enumerate(self.scenarios()):
             with self.subTest(scenario=build.__name__):
                 st = self.run_scenario(100 + i, build, None, "after")
@@ -4896,6 +4905,29 @@ class TestCrashSafety(_Disp):
                     self.assertEqual(st["steps"]["A"]["status"], expect[build.__name__])
                 if build.__name__ == "dialog_refused":      # refused once, then answered once
                     self.assertEqual(len(self.world.keys), 1)
+
+    def test_a_wait_wakes_the_driver_once_whatever_commit_kills_the_pass(self):
+        build = next(b for b in self.scenarios() if b.__name__ == "wait_expired")
+        self.fresh(200)
+        L, st = build(self)
+        _, _, _, commits = self.tick(L, st)
+        i = 201
+        for k in range(1, len(commits) + 1):
+            for mode in ("after", "before"):
+                with self.subTest(commit=k, mode=mode):
+                    self.fresh(i)
+                    i += 1
+                    L, st = build(self)
+                    wakes = set()
+                    st, plan, _, _ = self.tick(L, st, crash_at=k, crash_mode=mode)
+                    wakes |= {pe.event for pe in plan.events if edl.ITEM_WAIT_EXPIRED in pe.kinds}
+                    for _ in range(3):
+                        st, plan, _, _ = self.tick(L, st, advance=600)
+                        wakes |= {pe.event for pe in plan.events if edl.ITEM_WAIT_EXPIRED in pe.kinds}
+                    landed = [ln for ln in self.world.landed if ln.startswith("EVENT ")
+                              and "wait_expired" in Path(ln.split("read ", 1)[1]).read_text()]
+                    self.assertEqual((wakes, len(landed)), ({"E-1"}, 1))
+                    self.assertEqual(st["steps"]["A"]["status"], "verifying")
 
 
 class TestDispatchContract(_Disp):
@@ -4974,6 +5006,109 @@ class TestDispatchContract(_Disp):
         self.assertEqual((ns.suffix, ns.dir, ns.yolo, ns.run_id, ns.detach, prompt),
                          ("t-driver-g1", str(self.ws), True, "epic-t", True, "EVENT E-1: read /p"))
         self.assertEqual(claude_flags, ["--model=claude-opus-5-5", "--effort=high"])
+
+
+class TestWaitExpired(_Disp):
+    """§6.1: a timed ``WAITING`` wakes the driver once (037's t11-rest waited 17 h on a stored time)."""
+
+    def waiting(self, st, sid, until, text=None, event="E-0", at="2026-11-24T09:00:00Z"):
+        rec = st["steps"][sid]
+        rec["status"] = "waiting"
+        rec["wait"] = {"text": until if text is None else text, "until": until, "event": event, "at": at}
+        return rec
+
+    def wakes(self, plan):
+        return [pe for pe in plan.events if edl.ITEM_WAIT_EXPIRED in pe.kinds]
+
+    def test_a_worker_step_with_no_check_wakes_the_driver_once(self):
+        L, st = self.worker_ledger()
+        st["steps"]["A"]["status"] = "done"
+        self.waiting(st, "W", "2026-11-24T09:35:00Z", event="E-7", at="2026-11-24T08:40:37Z")
+        self.live(st)
+        st2, plan, _, commits = self.tick(L, st)
+        self.assertEqual(len(plan.events), 1)
+        pe = plan.events[0]
+        self.assertEqual((pe.event, pe.to, pe.kinds, pe.steps), ("E-1", "driver", ["wait_expired"], ["W"]))
+        self.assertEqual(self.world.sends, [("ws-t-driver-g1", f"EVENT E-1: read {pe.path}")])
+        text = Path(pe.path).read_text()
+        self.assertIn("# E-1 — wait expired: W\n", text)
+        self.assertIn("## 1. wait_expired — W\n- Card: " + str(self.plan / "cards" / "c.md") + "\n"
+                      "- You ended E-7 with `WAITING: W 2026-11-24T09:35:00Z` at 2026-11-24T08:40:37Z; "
+                      "that time (2026-11-24T09:35:00Z) has passed.\n", text)
+        self.assertNotIn("Its check", text)
+        self.assertIn("covering every step above: W.", text)
+        # the wake is stamped in the commit that writes the outbox entry, before the send
+        before = commits[0]
+        self.assertIsNotNone(self.entry(before, "E-1"))
+        self.assertEqual(before["steps"]["W"]["wait"]["woken"], {"event": "E-1", "at": self.NOW})
+        self.assertEqual(before["steps"]["W"]["inflight"]["event"], "E-1")
+        self.assertEqual(st2["steps"]["W"]["status"], "waiting")
+        for _ in range(3):                  # the turn is still open: nothing more for the same wait
+            st2, plan, _, _ = self.tick(L, st2, advance=600)
+            self.assertEqual(self.wakes(plan), [])
+
+    def test_no_wake_before_the_time_and_never_for_a_text_wait(self):
+        L, st = self.ledger([self.step("A", role="driver"), self.step("B", role="driver")])
+        self.waiting(st, "A", "2026-11-24T10:10:00Z")
+        self.waiting(st, "B", None, text="the soak")
+        self.live(st)
+        self.assertEqual(edl.wait_expired_items(L, st, self.now()), [])
+        st2, plan, _, _ = self.tick(L, st)
+        self.assertEqual(plan.events, [])
+        st2, plan, _, _ = self.tick(L, st2, advance=600)      # 10:10, the time itself
+        self.assertEqual([(pe.kinds, pe.steps) for pe in plan.events], [(["wait_expired"], ["A"])])
+        self.assertNotIn("woken", st2["steps"]["B"]["wait"])
+
+    def test_a_fresh_timed_wait_arms_a_new_wake(self):
+        L, st = self.ledger([self.step("A", role="driver")])
+        self.waiting(st, "A", "2026-11-24T09:30:00Z")
+        self.live(st)
+        self.world.reply["ws-t-driver-g1"] = "WAITING: A 2026-11-24T10:25:00Z"
+        st2, plan, _, _ = self.tick(L, st)
+        self.assertEqual([pe.event for pe in self.wakes(plan)], ["E-1"])
+        st2, plan, _, _ = self.tick(L, st2, advance=600)      # 10:10: the reply is read, a new wait
+        wait = st2["steps"]["A"]["wait"]
+        self.assertEqual((wait["until"], wait["event"], "woken" in wait), ("2026-11-24T10:25:00Z", "E-1", False))
+        self.assertEqual(self.wakes(plan), [])
+        st2, plan, _, _ = self.tick(L, st2, advance=600)      # 10:20
+        self.assertEqual(self.wakes(plan), [])
+        st2, plan, _, _ = self.tick(L, st2, advance=600)      # 10:30
+        self.assertEqual([pe.event for pe in self.wakes(plan)], ["E-2"])
+        self.assertEqual(st2["steps"]["A"]["wait"]["woken"]["event"], "E-2")
+
+    def test_a_queued_wake_is_stamped_and_delivered_later(self):
+        L, st = self.ledger([self.step("A", role="driver")])
+        self.waiting(st, "A", "2026-11-24T09:30:00Z")
+        self.live(st)
+        st2, plan, _, _ = self.tick(L, st, paused=True)
+        self.assertEqual(self.world.sends, [])
+        self.assertEqual(self.entry(st2, "E-1")["kinds"], ["wait_expired"])
+        self.assertEqual(st2["steps"]["A"]["wait"]["woken"]["event"], "E-1")
+        st2, plan, _, _ = self.tick(L, st2, advance=600)
+        self.assertEqual(self.wakes(plan), [])
+        self.assertEqual([line for _, line in self.world.sends], [f"EVENT E-1: read {self.paths.events / 'E-1.md'}"])
+
+    def checked(self, rc):
+        """A checked step past its wait time whose check ran this pass with ``rc``."""
+        L, st = self.ledger()
+        self.waiting(st, "A", "2026-11-24T09:30:00Z")
+        self.live(st)
+        readings = edl.take_readings(L, st, self.world, self.now())
+        res = edl.reconcile(L, st, readings, self.now())
+        out = edl.apply_check_result(L, res.state, edl.CheckJob("A", edl.KIND_CHECK, "true", 60),
+                                     edl.CheckRun(rc=rc, started_at=self.now(), duration_s=0.1, output_tail="t"),
+                                     self.now())
+        return edl.plan_dispatch(L, res.state, res, readings, self.now(), paths=self.paths, check_outcomes=[out],
+                                 host="ws")
+
+    def test_a_check_that_settles_the_step_comes_first(self):
+        self.assertEqual(self.checked(0).events, [])                              # done: nothing to wake
+        self.assertEqual([pe.kinds for pe in self.checked(2).events], [["check_failed"]])   # never both
+
+    def test_a_check_still_not_passing_does_not_hold_the_wake_back(self):
+        plan = self.checked(1)
+        self.assertEqual([(pe.kinds, pe.steps) for pe in plan.events], [(["wait_expired"], ["A"])])
+        self.assertIn("- Its check: rc 1 at 2026-11-24T10:00:00Z.\n", plan.events[0].text)
 
 
 # =============================================================================
