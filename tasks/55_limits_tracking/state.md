@@ -1,0 +1,99 @@
+# Epic 55 — State & orchestration
+
+Read [brd.md](./brd.md) and [architecture.md](./architecture.md) first. Each task appends findings to
+[opportunities.md](./opportunities.md).
+
+**Numbering.** 53 is reserved by task 52 for renumbering the hand-edit fix. 54 is the agent-rows epic. This
+epic is 55.
+
+## Tasks
+
+| # | Task | Status | Depends on | Notes |
+|---|------|--------|------------|-------|
+| 55-01 | [Relay: usage store, schema v7](./55-01-relay-usage-store_sonnet.md) | done | — | `relay-server/` only. Live only after 55-06. |
+| 55-02 | [Meter sampler in the status line](./55-02-meter-sampler_sonnet.md) | todo | — | `.claude/statusline/` only. The hot path. |
+| 55-03 | [`limits_lib` + CLI: scan, push, pull, status](./55-03-scanner-push-cli_opus.md) | todo | 55-01, 55-02 | Stateful and incremental; privacy tests. |
+| 55-04 | [`claude-limits report`](./55-04-report_opus.md) | todo | 55-03 | NNLS, bootstrap, ground-truth tests. |
+| 55-05 | [Installer feature `limits` + operator guide](./55-05-installer-and-docs_sonnet.md) | todo | 55-02, 55-03, 55-04 | |
+| 55-06 | [Deploy the relay, install on h02](./55-06-deploy-and-install-h02.md) | todo | 55-01..55-05 | **Orchestrator.** The relay redeploy needs operator consent (3 users). |
+| 55-07 | [Install on the other machines](./55-07-other-machines_human.md) | todo | 55-06 | **human** (operator). Does not block the verdict. |
+
+## Phase 0 — decisions locked before any task agent
+
+brd D1–D7. They were locked by the orchestrating session on 2026-12-03 under the seed's grant ("design and
+transport are yours"):
+
+- **P0-1 — The relay is the store** (D1).
+- **P0-2 — Status-line sampling by per-session change and freshness,** with a 5-minute machine gate (D2).
+- **P0-3 — Transcripts, not hooks,** for tokens (D3).
+- **P0-4 — Raw counts on the wire; weights only in the report** (D4).
+- **P0-5 — Every estimate carries a 90 % day-block bootstrap interval and its n** (D5).
+- **P0-6 — A new feature `limits`,** requiring `statusline`, default install, added on existing machines with
+  `--yes --with limits` (D6).
+- **P0-7 — The identity rules** (D7).
+
+## Cross-task invariants
+
+1. **No number claims more than the data supports.**
+   - An estimate is never printed without its interval and n. Below the thresholds it reads "insufficient
+     data".
+   - A test that pins a fitted value without checking that its interval contains the truth is a defect.
+2. **Nothing touches the live system before 55-06.**
+   - No agent runs `./install.sh` in any form against the real `HOME`. This overrides
+     `docs/prompts/implementer.md` Step 5.
+   - No agent runs `docker` or `docker compose`, or touches the running relay or its volume.
+   - No agent contacts the real relay URL.
+   - No agent writes to `~/.claude/`, `~/.local/state/claude-limits/` or `~/.config/claude-tg-relay/`.
+   - Reading `~/.claude/projects` is allowed only for the dry runs that 55-03 and 55-04 specify: temp state
+     dir, no relay config.
+3. **The status line's output does not change,** and the eight existing statusline test files pass unchanged
+   (205 tests).
+4. **Privacy (R5, architecture §8).** Only §4's fields leave a machine. The client builds rows field by field
+   and the relay rejects extra fields. The installation token is never printed or logged.
+5. **Stdlib only on the client** (architecture §1).
+6. **Shared checkout.**
+   - Other epics may be in flight. Agents never run repo-wide git operations (`stash`, `checkout .`,
+     `reset`, `clean`).
+   - Commits go by pathspec, for this epic's files only.
+   - The untracked `tasks/28_agent_runtime_telemetry/` is not ours. Never add, move or delete it.
+7. **Nothing in `/home/anton/hyppie-flow` is edited** (the seed's rule).
+
+## Notes for the orchestrator
+
+- **`agents_output/` is git-ignored but tracked.** Reports are committed with `git add -f`; tell the committer.
+- **The committer only runs `git commit -F <file>`.** The manager writes the message file with the
+  `Co-Authored-By` trailer given in the session.
+- **Suites run in the foreground.** Tell agents not to poll a running suite with `pgrep -f run_all_tests`.
+  - Hooks: `python3 tests/run_all_tests.py` (about 5 min).
+  - Statusline: `for t in .claude/statusline/test_*.py; do python3 "$t"; done`.
+  - Relay: `cd relay-server && ./.venv/bin/python -m pytest tests -q`.
+- **Reviewer mutation testing** uses a `cp` backup and restores from it, never `git checkout`. It then confirms
+  with `git status` that the tree is as it was.
+
+## Log
+
+- **2026-12-03 — epic cut** from the hyppie-flow seed by the orchestrating session. Scoping measured brd F1–F9
+  on h02.
+- **2026-12-03 — baselines** at `ba87274`, each run in the foreground. `claude --version`: 2.1.335.
+  - Hooks: `python3 tests/run_all_tests.py` — 3342 tests, OK (skipped=4), exit 0, 305 s.
+  - Statusline: 205 tests, all OK. Per file: `test_additional_vendor_pricing` 17, `test_cache_freshness` 50,
+    `test_ccr_quota` 26, `test_cost_engine` 10, `test_deepseek_pricing` 12, `test_glm_quota` 40,
+    `test_hardening` 15, `test_subagent` 35.
+  - Relay: 370 passed.
+- **2026-12-03 — 55-01 in progress.** Implementer (sonnet) spawned.
+- **2026-12-03 — operator consent for the 55-06 relay redeploy** (AskUserQuestion): "Yes, deploy when ready".
+  The orchestrator redeploys once 55-01..55-05 are committed and green.
+- **2026-12-03 — 55-01 done.** Relay suite 370 → 441.
+  - Review 1 PASS with 3 LOW: the seq counter was read before the transaction; an oversized `after_seq` gave a
+    500; a bool was accepted as a pct.
+  - The fix adds `BEGIN IMMEDIATE` around seq allocation, clamps `after_seq` to 0..2**62 (as `limit` is
+    clamped), and rejects bool pcts. 6 tests.
+  - Review 2 PASS. Each fix's test fails without it. Every `write_batch` exit path leaves no open transaction.
+  - **Accepted LOW (review 2):** if a future route ever left an implicit transaction open on the shared
+    connection, a batch would 500 on `BEGIN IMMEDIATE`. None does today; a suite-wide `in_transaction` check
+    found 0 leaks. Not fixed.
+  - **Accepted (review 1):** empty `model`/`project`/`entrypoint` are allowed. The spec gives only maxima,
+    the client sends `unknown`, and an empty string carries no content.
+  - 5000-bucket batch: 0.07–0.10 s. Four existing tests had their schema-version assert moved from 6 to 7,
+    and nothing else.
+  - Reports: `agents_output/55-01_{implementation,review,review_2,fix}_report*.md`.

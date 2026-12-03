@@ -906,7 +906,7 @@ def test_v4_migrates_to_v5_cleanly(tmp_path: Path) -> None:
     conn = connect(str(db_path))
     init_schema(conn)
 
-    assert get_schema_version(conn) == 6
+    assert get_schema_version(conn) == 7
 
     cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)").fetchall()}
     for col in ("nudge_schedule_override", "escalate_at", "escalate_to_token_hash",
