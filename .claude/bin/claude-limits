@@ -134,9 +134,67 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_report(argv: List[str]) -> int:
-    """The report (architecture §6). 55-04 replaces this function."""
-    print("report: not yet implemented (55-04)", file=sys.stderr)
-    return 2
+    """The report (architecture §6): pull first unless ``--offline``, then read the mirror.
+
+    Exit codes: 0 (a report was printed, even an empty one; a failed pull only
+    warns on stderr), 1 (an error while building or writing it), 2 (usage).
+    ``--json`` keeps stdout to the one JSON object; warnings go to stderr.
+    """
+    parser = argparse.ArgumentParser(
+        prog="claude-limits report",
+        description="Meter drain, token-class weights and peak hours from the mirror (architecture §6).",
+    )
+    parser.add_argument("--since", "--from", dest="since", default="28d", metavar="WHEN",
+                        help="start: Nd, Nh, an ISO date or time (default 28d)")
+    parser.add_argument("--until", "--to", dest="until", default=None, metavar="WHEN",
+                        help="end: Nd, Nh, an ISO date or time (default now)")
+    parser.add_argument("--account", default=None,
+                        help="account hash (default: the account with the most samples)")
+    parser.add_argument("--meter", choices=("seven_day", "five_hour"), default="seven_day")
+    parser.add_argument("--interval", type=int, default=60, metavar="MIN",
+                        help="interval grid in minutes, a multiple of 5 (default 60)")
+    parser.add_argument("--tz", default="UTC", help="time zone for the hour and weekday tables")
+    parser.add_argument("--bootstrap", type=int, default=500, metavar="N",
+                        help="bootstrap replicates (default 500)")
+    parser.add_argument("--seed", type=int, default=0, help="bootstrap seed (default 0)")
+    parser.add_argument("--json", action="store_true", help="one JSON object (keys: limits_report)")
+    parser.add_argument("--csv-intervals", dest="csv_intervals", default=None, metavar="PATH",
+                        help="also write the interval table to PATH")
+    parser.add_argument("--offline", action="store_true", help="do not pull from the relay first")
+    args = parser.parse_args(argv)
+    if lib is None:
+        print("claude-limits: cannot import limits_lib (is the `limits` feature installed?)",
+              file=sys.stderr)
+        return 1
+    try:
+        import limits_report as rep
+    except Exception as exc:
+        print(f"claude-limits report: cannot import limits_report: {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+        return 1
+    try:
+        opts = rep.make_options(since=args.since, until=args.until, account=args.account,
+                                meter=args.meter, interval=args.interval, tz=args.tz,
+                                bootstrap=args.bootstrap, seed=args.seed)
+    except rep.ReportError as exc:
+        parser.print_usage(sys.stderr)
+        print(f"claude-limits report: error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        if not args.offline:
+            res = lib.pull()
+            if not res["ok"]:
+                print(f"report: {lib.format_pull(res)}; reporting from the mirror as it is",
+                      file=sys.stderr)
+        report = rep.build_report(opts)
+        if args.csv_intervals:
+            rows = rep.write_csv(report, args.csv_intervals)
+            print(f"report: wrote {rows} intervals to {args.csv_intervals}", file=sys.stderr)
+        sys.stdout.write(rep.render_json(report) + "\n" if args.json else rep.render_text(report))
+    except Exception as exc:
+        print(f"claude-limits report: error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 _COMMANDS = {

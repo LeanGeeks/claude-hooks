@@ -83,6 +83,7 @@ TEST_MODULES = {
     "unit_claude_roles": "test_unit_claude_roles",
     "unit_questions_diagnostics": "test_unit_questions_diagnostics",
     "unit_limits_lib": "test_unit_limits_lib",
+    "unit_limits_report": "test_unit_limits_report",
     "unit_logging": "test_logging_verification",
     "integration_pretool": "test_integration_pretool",
     "integration_permission": "test_integration_permission_request",

@@ -397,13 +397,24 @@ Options:
 - **Window.** A window is identified by `resets_at` rounded to the hour. Its start is `resets_at − 7 d` for
   `seven_day`, or `− 5 h` for `five_hour`.
 - **Bounds at a time t inside a window** (brd F2, F3, §2.1):
-  - `lo(t)` = the max value over all samples with `observed_at ≤ t`. If there is none, it is 0 at the window
-    start, marked *assumed*.
-  - `hi(t)` = the min value over **fresh** samples with `observed_at ≥ t`.
-- **Anchoring.** t is anchored when both exist and `hi − lo ≤ 0.2`. Then `m(t) = (lo + hi) / 2`.
+  - `lo(t)` = the max value over all samples with `observed_at ≤ t`. If there is none, the boundary has no
+    `lo`. The *assumed* 0 at the window start is used only by window-to-date (§6.3), never on the grid. This
+    is conservative: an early boundary stays unanchored.
+  - `hi(t)` = the min value over the **usable fresh** samples with `observed_at ≥ t + LAG`, where `LAG` = 60 s.
+    A fresh value can be up to one refresh (30 s) plus one API call old, so it bounds the meter only before
+    `observed_at − LAG`.
+  - A fresh sample is **usable** unless its value is below `lo(observed_at − LAG) − 0.1`. Values are rounded
+    to 0.1 and machines lag one another, so a 0.1 disagreement is normal.
+  - An unusable fresh sample is counted under `inversions` and left out of `hi`. It never drops other
+    intervals, and it still counts toward `lo`, which only ever takes the running max.
+- **Anchoring.** t is anchored when both exist and `hi − lo ≤ 0.2`.
+  - Then `m(t)` is the linear interpolation in time between the sample that set `lo(t)` and the sample that
+    set `hi(t)`, clamped to `[min(lo, hi), max(lo, hi)]`.
+  - *Rev 2 (55-04):* the midpoint `(lo + hi) / 2` biased α low in the ground-truth tests (0.033 against a
+    true 0.05, every interval missing it). Interpolation recovers it on 10 of 10 seeds.
   - A boundary with no observation on either side within the window is unanchored.
-- **Monotone.** Within a window the meter is treated as monotone. A sample below an earlier sample's value is
-  counted under `inversions`, and only `lo`'s running max is used.
+- **Monotone.** Within a window the meter is treated as monotone. A sample below the running max is counted
+  under `inversions`; only `lo`'s running max is used.
 
 ### 6.3 Intervals
 
@@ -436,6 +447,20 @@ One routine does every fit. Given intervals i with Δ_i, a column set {X_{g,i}} 
   - Report the point estimate, the 5th–95th percentile interval, `n_intervals`, and `n_days`.
 - **Insufficient data.** If `n_days < 3`, or fewer than 24 used intervals have Δ > 0, print "insufficient
   data" for the fit, plus the counts.
+- **Boundary-placement uncertainty (rev 2, 55-04, accepted by the orchestrator).** A 0.1 step first seen after
+  an idle gap belongs partly to the tail of the last activity and partly to the idle hours. No sample resolves
+  this.
+  - So the whole analysis runs under two placements of `m` between the same two anchoring samples:
+    - **time**: §6.2's interpolation in time;
+    - **drain**: interpolation along `rate × list-$ + α × time`, with rate and α from a point fit, two
+      fixed-point passes.
+  - Both use the same used intervals and the same bootstrap day draws.
+  - **Point estimates use the time placement. Every reported interval is the union of the two placements'
+    bootstrap intervals,** and so is the list-price verdict's.
+  - In the ground-truth tests the two placements bias in opposite directions. Each alone covered the truth
+    on 2–4 of 10 seeds in the lagged scenarios; the union covers it on 8–10 of 10 in every scenario. The cost
+    is about ±1.5–3 % relative width on noise-free synthetic data.
+  - `--json` states this under the top-level key `method`.
 
 | Fit | Columns X_g | What it answers |
 |---|---|---|
@@ -464,8 +489,14 @@ sessions and 5 m writes all sub-agents, so this is expected at first.
 - **Attribution (Q1):** the estimated share of Δ by machine, model, kind (main / sub-agent), entrypoint,
   project and variant, as the L share × ΣΔ.
   - It is labelled "estimated by list-price share".
-  - Below it, it says whether the by-class fit's interval contains 1.0 for every class, i.e. whether
-    list-price shares are consistent with the data.
+  - Below it, it says whether list-price shares are consistent with the data. The test is whether every
+    class's **simultaneous** 90 % interval (Bonferroni across the five classes) contains 1.0.
+  - *Rev 2 (55-04):* with five separate 90 % intervals, the verdict said "inconsistent" about 41 % of the
+    time when list prices were exactly right.
+- **Gate (Rev 2, 55-04):** the "insufficient data" gate (§6.4) governs these tables and the per-day rates too.
+  Below it every rate prints "insufficient data" with no number (the raw ΣΔ and ΣL are measurements and may still
+  print). Above it, a bin or day row is `n/a` (with its counts) when ΣL < $1, or it has fewer than 3 used
+  intervals with Δ > 0, or (hour/weekday bins, bootstrapped by day) fewer than 2 distinct days.
 
 ### 6.6 Coverage block (printed first)
 

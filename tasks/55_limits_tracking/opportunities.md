@@ -26,3 +26,12 @@ Found while fixing 55-02:
   that does not exist on h02. Project settings outrank the user's, so sessions started in
   `~/.bin/claude-hooks` show no status line and produce no meter samples. Other projects' sessions are not
   affected. A fix would point it at `$CLAUDE_PROJECT_DIR`, or drop the key; that is outside this epic.
+
+Found in 55-04:
+
+- **A better reference class for per-token weights.** On h02, input tokens are about $0.12 of about $1 230 of
+  list cost, because nearly all input is cached. So β_input is weakly identified, and §6.4's "weight relative
+  to an input token" has wide or unbounded intervals. Output or cache read would be a better reference. WR-15
+  does not depend on this.
+- **A heartbeat-aware tail estimate** could remove the sub-1 % bias at the end of an activity burst (55-04
+  implementation report).

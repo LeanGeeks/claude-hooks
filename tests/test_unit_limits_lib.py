@@ -1344,10 +1344,12 @@ class TestSyncAndCli(LimitsCase):
         self.assertIn("push: failed", r.stdout)
         self.assertIn("error push: network error", (self.state / "sync.log").read_text())
 
-    def test_report_is_a_stub_exiting_2(self):
-        r = self.run_cli("report", "--json", "--since", "7d")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("report: not yet implemented (55-04)", r.stderr)
+    def test_report_runs_from_the_mirror_without_a_relay(self):
+        # 55-04 replaced the stub; test_unit_limits_report covers the report itself.
+        r = self.run_cli("report", "--json", "--since", "7d", "--bootstrap", "20")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("pull: no relay config", r.stderr)
+        self.assertEqual(json.loads(r.stdout)["schema"], 1)
 
     def test_cli_scan_push_pull_status(self):
         self.write(self.main_path(), [asst("m1", BASE)])

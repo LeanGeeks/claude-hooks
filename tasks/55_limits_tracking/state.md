@@ -13,7 +13,7 @@ epic is 55.
 | 55-01 | [Relay: usage store, schema v7](./55-01-relay-usage-store_sonnet.md) | done | — | `relay-server/` only. Live only after 55-06. |
 | 55-02 | [Meter sampler in the status line](./55-02-meter-sampler_sonnet.md) | done | — | `.claude/statusline/` only. The hot path. |
 | 55-03 | [`limits_lib` + CLI: scan, push, pull, status](./55-03-scanner-push-cli_opus.md) | done | 55-01, 55-02 | Stateful and incremental; privacy tests. |
-| 55-04 | [`claude-limits report`](./55-04-report_opus.md) | todo | 55-03 | NNLS, bootstrap, ground-truth tests. |
+| 55-04 | [`claude-limits report`](./55-04-report_opus.md) | done | 55-03 | NNLS, bootstrap, ground-truth tests. |
 | 55-05 | [Installer feature `limits` + operator guide](./55-05-installer-and-docs_sonnet.md) | todo | 55-02, 55-03, 55-04 | |
 | 55-06 | [Deploy the relay, install on h02](./55-06-deploy-and-install-h02.md) | todo | 55-01..55-05 | **Orchestrator.** The relay redeploy needs operator consent (3 users). |
 | 55-07 | [Install on the other machines](./55-07-other-machines_human.md) | todo | 55-06 | **human** (operator). Does not block the verdict. |
@@ -137,3 +137,28 @@ transport are yours"):
   - The fixer also made the "nothing new" check compare against the recorded size. Review 2 verified it.
   - brd F7 corrected: `-us` applies to token classes only, per the docs.
   - Reports: `agents_output/55-03_{implementation,review,review_2,fix,fix_2}_report*.md`.
+- **2026-12-03 — 55-03 committed** as `7f04e2e` (12 files).
+- **2026-12-03 — 55-04 in progress.** Implementer (opus) spawned.
+- **2026-12-03 — 55-04 done.** Hooks suite 3406 → 3457 OK (skipped=4); `unit_limits_report` has 51 tests.
+  The 28-day × 3-machine × 500-replicate case runs in about 0.4 s.
+  - The implementation asked for three rulings; all were accepted and recorded in architecture §6:
+    - interpolated m(t), because the midpoint biased α low;
+    - Bonferroni for the list-price verdict, because separate intervals false-alarmed 41 % of the time;
+    - one rewritten stub test in `test_unit_limits_lib.py`.
+  - **Orchestrator change, §6.2 rev 2.** The implementer found that one inverted fresh sample dropped every
+    earlier interval in its window, which multi-machine lag makes routine. Now `hi` uses only usable fresh
+    samples ≥ LAG = 60 s after t. An unusable one is counted and excluded, and drops nothing.
+  - **Accepted, §6.4.** Every interval is the union of the time and drain placements of m. Under realistic
+    0–45 s lag either placement alone covered the truth on 2–4 of 10 seeds; the union covers 8–10 of 10. The
+    cost is about ±1.5–3 % width. Ground-truth WR-15: 2.37 [2.25, 2.54], truth 2.4.
+  - Review 1 PASS with 1 MEDIUM and 3 LOW:
+    - the gate was not applied to the hour, weekday and per-day tables;
+    - an unbounded ratio still printed a point estimate;
+    - `_widen` kept a narrow `ok`;
+    - the assumed 0 was off the grid.
+  - **Rulings:** gate the tables; print "not determined" for unbounded ratios; take the worse status; accept
+    the assumed-0 behaviour and align §6.2. Fixed.
+  - Review 2 PASS. It added 4 crafted thin-bin tests; every fix's mutation is caught.
+  - **Real-data dry run:** no meter samples yet, so coverage says so and every fit reads
+    "insufficient data (n = 0 …)".
+  - Reports: `agents_output/55-04_{implementation,review,review_2,fix}_report*.md`.
