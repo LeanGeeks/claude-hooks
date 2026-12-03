@@ -14,7 +14,7 @@ epic is 55.
 | 55-02 | [Meter sampler in the status line](./55-02-meter-sampler_sonnet.md) | done | — | `.claude/statusline/` only. The hot path. |
 | 55-03 | [`limits_lib` + CLI: scan, push, pull, status](./55-03-scanner-push-cli_opus.md) | done | 55-01, 55-02 | Stateful and incremental; privacy tests. |
 | 55-04 | [`claude-limits report`](./55-04-report_opus.md) | done | 55-03 | NNLS, bootstrap, ground-truth tests. |
-| 55-05 | [Installer feature `limits` + operator guide](./55-05-installer-and-docs_sonnet.md) | todo | 55-02, 55-03, 55-04 | |
+| 55-05 | [Installer feature `limits` + operator guide](./55-05-installer-and-docs_sonnet.md) | done | 55-02, 55-03, 55-04 | |
 | 55-06 | [Deploy the relay, install on h02](./55-06-deploy-and-install-h02.md) | todo | 55-01..55-05 | **Orchestrator.** The relay redeploy needs operator consent (3 users). |
 | 55-07 | [Install on the other machines](./55-07-other-machines_human.md) | todo | 55-06 | **human** (operator). Does not block the verdict. |
 
@@ -162,3 +162,25 @@ transport are yours"):
   - **Real-data dry run:** no meter samples yet, so coverage says so and every fit reads
     "insufficient data (n = 0 …)".
   - Reports: `agents_output/55-04_{implementation,review,review_2,fix}_report*.md`.
+- **2026-12-03 — 55-04 committed** as `55f8571` (12 files).
+- **2026-12-03 — 55-05 in progress.** Implementer (sonnet) spawned.
+- **2026-12-03 — 55-05 done.** Hooks suite 3457 → 3471 OK (skipped=4); `installer_limits` has 14 tests;
+  `bash -n install.sh` is clean.
+  - `limits` sits between `claude-history` and `questions`. An unmet `requires` promotes `statusline`, as the
+    installer does already; a test pins it.
+  - Two hunks in `test_unit_installer.py` followed from the new registry entry. The sub-option label moved
+    from `10a` to `11a`; the manifest stores ids, not numbers, so this is harmless. A patched-order test
+    drops limits' `requires`.
+  - Review 1 PASS with 1 MEDIUM and 3 LOW:
+    - the replay tests did not pin other features as unchanged;
+    - `chmod +x` is untested;
+    - two quoted outputs in the guide;
+    - a near-trivial negative control.
+  - **Rulings:** fix the MEDIUM, the guide and the negative control; accept the chmod LOW.
+  - Fix: the replay tests now seed four features in mixed states and hash every sandbox file. A mutation that
+    makes `--with` install a skipped feature fails them.
+  - **No second review:** the fix is test-only plus guide wording, mutation-proven, with the suite green (as
+    with 55-03's fix 2).
+  - Upgrade path checked in a sandbox: a bare `--yes` offers `limits` without installing it; `--yes --with
+    limits` installs only it.
+  - Reports: `agents_output/55-05_{implementation,review,fix}_report.md`.

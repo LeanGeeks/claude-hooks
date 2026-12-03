@@ -117,6 +117,7 @@ FEATURES=(
     permissions-allowlist
     context-mcp
     claude-history
+    limits
     questions
     daily-review
     epic-driver
@@ -148,6 +149,8 @@ REQUIRED_HOOKS=(
     "questions_git.py"
     "questions_ops.py"
     "questions_listen_lib.py"
+    "limits_lib.py"
+    "limits_report.py"
     "epic_driver_lib.py"
 )
 
@@ -982,6 +985,88 @@ feature_claude_history_uninstall() {
 }
 
 # ---------------------------------------------------------------------------
+# Feature: limits (epic 55)
+# ---------------------------------------------------------------------------
+feature_limits_title()      { echo "Plan-limits tracking (meter + token usage → relay)"; }
+feature_limits_writes()     { echo "~/.local/bin/claude-limits; runtime data in ~/.local/state/claude-limits/"; }
+feature_limits_default()    { echo "install"; }
+feature_limits_requires()   { echo "statusline"; }
+feature_limits_modules()    { echo "limits_lib.py limits_report.py"; }
+feature_limits_suboptions() { echo ""; }
+
+feature_limits_probe() {
+    # The CLI copy in ~/.claude/bin. The ~/.local/bin symlink is optional (see
+    # claude-history) and is not a reliable probe target.
+    [[ -f "$HOME/.claude/bin/claude-limits" ]]
+}
+
+feature_limits_install() {
+    log_step "Installing: $(feature_limits_title)"
+
+    local sampler_src="$PROJECT_STATUSLINE_DIR/limits_sampler.py"
+    local cli_src="$PROJECT_BIN_DIR/claude-limits"
+    local claude_bin_dir="$HOME/.claude/bin"
+    local user_bin_dir="$HOME/.local/bin"
+
+    local src
+    for src in "$sampler_src" "$cli_src"; do
+        if [[ ! -f "$src" ]]; then
+            log_error "limits: source not found at $src"
+            return 1
+        fi
+    done
+
+    # limits_lib.py and limits_report.py: the CLI imports them from ~/.claude/hooks.
+    _install_modules "$(feature_limits_modules)" || return 1
+
+    # The sampler sits beside the installed statusline.py. It is active there by
+    # realpath (architecture §2); the repo copy is inert.
+    mkdir -p "$GLOBAL_STATUSLINE_DIR"
+    cp "$sampler_src" "$GLOBAL_STATUSLINE_DIR/limits_sampler.py"
+    log_info "Installed: limits_sampler.py → $GLOBAL_STATUSLINE_DIR/limits_sampler.py"
+
+    mkdir -p "$claude_bin_dir"
+    cp "$cli_src" "$claude_bin_dir/claude-limits"
+    chmod +x "$claude_bin_dir/claude-limits"
+    log_info "Installed: claude-limits → $claude_bin_dir/claude-limits"
+
+    # Same PATH rules as claude-history: symlink only when ~/.local/bin exists
+    # and is on PATH.
+    if [[ -d "$user_bin_dir" ]]; then
+        case ":$PATH:" in
+            *":$user_bin_dir:"*)
+                ext_symlink_add "$claude_bin_dir/claude-limits" "$user_bin_dir/claude-limits"
+                log_info "  Symlinked: $user_bin_dir/claude-limits -> $claude_bin_dir/claude-limits"
+                ;;
+            *)
+                log_warn "  $user_bin_dir exists but is not on PATH — not symlinking claude-limits"
+                log_warn "  Invoke directly: $claude_bin_dir/claude-limits"
+                ;;
+        esac
+    else
+        log_warn "  $user_bin_dir does not exist — claude-limits not on PATH"
+        log_warn "  Invoke directly: $claude_bin_dir/claude-limits"
+    fi
+
+    # No sync here: that would be network access during install. The first
+    # status-line refresh afterwards starts one.
+    log_info "limits installed. Check it with: claude-limits status"
+}
+
+feature_limits_uninstall() {
+    log_step "Uninstalling: $(feature_limits_title)"
+
+    rm -f "$GLOBAL_STATUSLINE_DIR/limits_sampler.py"
+    log_info "Removed: $GLOBAL_STATUSLINE_DIR/limits_sampler.py"
+    rm -f "$HOME/.claude/bin/claude-limits"
+    log_info "Removed: $HOME/.claude/bin/claude-limits"
+    rmdir "$HOME/.claude/bin" 2>/dev/null || true
+    ext_symlink_remove "$HOME/.local/bin/claude-limits"
+
+    log_info "limits uninstalled (~/.local/state/claude-limits/ left in place — collected data)"
+}
+
+# ---------------------------------------------------------------------------
 # Feature: questions
 # ---------------------------------------------------------------------------
 feature_questions_title()      { echo "Async questions"; }
@@ -1468,6 +1553,8 @@ declare -A MODULE_OWNERS=(
     [questions_ops.py]="questions"
     [questions_listen_lib.py]="questions"
     [epic_driver_lib.py]="epic-driver"
+    [limits_lib.py]="limits"
+    [limits_report.py]="limits"
 )
 
 assert_registry_integrity() {
