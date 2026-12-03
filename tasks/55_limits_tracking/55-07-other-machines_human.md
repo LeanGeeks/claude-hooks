@@ -2,6 +2,8 @@
 
 **Status:** todo · **Depends on:** 55-06 · **Owner:** the operator
 
+**First, on h02:** `git -C ~/.bin/claude-hooks push origin main`. The epic-55 commits are local to h02 until then.
+
 Run on each machine that drains the plan: the workstation, t480s, and any other. Each must have the
 `telegram` feature bound, so `~/.config/claude-tg-relay/config.toml` exists.
 

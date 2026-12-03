@@ -48,6 +48,10 @@ What it answers:
 
 ### Install on the other machines (the operator runs this; 55-07)
 
+The 6 epic-55 commits (`d6d081c`..`f4730aa`) are on h02's local `main` and are **not pushed**. Push them from h02
+first (`git -C ~/.bin/claude-hooks push origin main`), or the other machines' `git pull` will not bring epic 55.
+
+
 ```bash
 cd <claude-hooks checkout> && git pull           # must include epic 55
 ./install.sh --yes --with limits                 # adds the feature; every other feature replays unchanged
