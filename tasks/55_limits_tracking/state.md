@@ -12,7 +12,7 @@ epic is 55.
 |---|------|--------|------------|-------|
 | 55-01 | [Relay: usage store, schema v7](./55-01-relay-usage-store_sonnet.md) | done | — | `relay-server/` only. Live only after 55-06. |
 | 55-02 | [Meter sampler in the status line](./55-02-meter-sampler_sonnet.md) | done | — | `.claude/statusline/` only. The hot path. |
-| 55-03 | [`limits_lib` + CLI: scan, push, pull, status](./55-03-scanner-push-cli_opus.md) | todo | 55-01, 55-02 | Stateful and incremental; privacy tests. |
+| 55-03 | [`limits_lib` + CLI: scan, push, pull, status](./55-03-scanner-push-cli_opus.md) | done | 55-01, 55-02 | Stateful and incremental; privacy tests. |
 | 55-04 | [`claude-limits report`](./55-04-report_opus.md) | todo | 55-03 | NNLS, bootstrap, ground-truth tests. |
 | 55-05 | [Installer feature `limits` + operator guide](./55-05-installer-and-docs_sonnet.md) | todo | 55-02, 55-03, 55-04 | |
 | 55-06 | [Deploy the relay, install on h02](./55-06-deploy-and-install-h02.md) | todo | 55-01..55-05 | **Orchestrator.** The relay redeploy needs operator consent (3 users). |
@@ -115,3 +115,25 @@ transport are yours"):
   - **Found:** this repo's `.claude/settings.json` `statusLine` points at a workstation-only path. Sessions
     started in this checkout on h02 therefore have no status line and produce no samples
     (opportunities.md). For 55-06, live samples come from sessions in other projects.
+- **2026-12-03 — 55-02 committed** as `18c9c16` (10 files).
+- **2026-12-03 — 55-03 in progress.** Implementer (opus) spawned.
+- **2026-12-03 — 55-03 done.** Hooks suite 3342 → 3406 OK (skipped=4). `unit_limits_lib` has 64 tests; the
+  implementer's 20 mutations are all caught.
+  - **Dry run on real data** (temp state, no relay): first scan 1.98 s; 1402 files (797 skipped as older than
+    the backfill); 19 694 messages in 1122 buckets; a no-op rescan takes 0.08 s. The 7-day totals reproduce
+    brd F5 and F6: 13 626 calls; main sessions wrote only 1 h cache, sub-agents only 5 m.
+  - Review 1 PASS with 4 LOW. It also ran the **real relay app on localhost with a temp DB**: rows land, a
+    re-sync and a replay are no-ops, pull equals the relay, and the token never leaks.
+  - **Orchestrator rulings on the 4 LOW:**
+    - First-wins dedupe was measured: 0 of 10 445 repeated ids had differing usage. It stays, plus a
+      `usage_conflicts` drift counter.
+    - A skip at first sight now leaves the offset on a line boundary.
+    - The bearer is refused over plain http to non-loopback hosts (`insecure_relay_url`); proxies stay
+      enabled.
+    - Truncate-then-regrow is an accepted limitation.
+  - Review 2 PASS with 3 LOW. Two were spec wording, fixed by the orchestrator in architecture §2.2. The third
+    was look-alike-host test cases, added by fix 2 (test-only, so no third review); they kill the surviving
+    mutant.
+  - The fixer also made the "nothing new" check compare against the recorded size. Review 2 verified it.
+  - brd F7 corrected: `-us` applies to token classes only, per the docs.
+  - Reports: `agents_output/55-03_{implementation,review,review_2,fix,fix_2}_report*.md`.

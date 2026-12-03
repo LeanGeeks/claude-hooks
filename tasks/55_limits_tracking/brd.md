@@ -66,7 +66,8 @@ so that the operator and the hyppie-flow loop can answer:
   - Haiku 5.5, prompts > 100 k: 0.50 / 0.625 / 1 / 0.05 / 2.50. The tier is per request, by prompt length
     (input + cache read + cache write).
   - Fable 5.2: 8 / 10 / 16 / 0.20 / 40. Fast mode: 16 input and 80 output.
-  - `inference_geo: "us"` multiplies everything by 1.1. Web search costs $10 per 1000.
+  - `inference_geo: "us"` multiplies every token class by 1.1: input, output, cache writes and cache reads.
+    Web search costs $10 per 1000; the docs do not apply the multiplier to it.
 - **F8 — Account identity.** `~/.claude.json` `oauthAccount.accountUuid` identifies the account (plan
   "Ultra", tier `default_claude_max_20x` on h02). The file is 220 KB; reading and hashing it costs about 1 ms.
 - **F9 — The relay is the shared channel.**

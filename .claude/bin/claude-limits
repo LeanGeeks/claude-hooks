@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""``claude-limits`` — track the Claude plan's usage limits (epic 55; architecture §2.5).
+
+    claude-limits sync [--quiet] [--backfill-days N] [-v]   scan + push (what the status line spawns)
+    claude-limits scan [--backfill-days N] [-v]             scan new transcript lines into local.sqlite
+    claude-limits push [-v]                                 send the outbox and dirty buckets to the relay
+    claude-limits pull [-v]                                 copy this user's rows from the relay into mirror.sqlite
+    claude-limits status [--json]                           what is tracked, queued, pushed and pulled (§2.6)
+    claude-limits report [options]                          the report (55-04)
+
+Exit codes: 0 ok; 1 failure (an HTTP or network error, no relay config for
+push/pull/sync, or a sync running while ``scan``/``push`` is asked for); 2 usage.
+``sync --quiet`` always exits 0 and prints nothing. A ``sync`` that finds
+``sync.lock`` held exits 0 at once.
+
+Process layer only: every decision lives in ``limits_lib`` (installed in
+``~/.claude/hooks/``, in ``.claude/hooks/`` in the checkout). The installation
+token is never printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+# The library lands in ``~/.claude/hooks/`` when installed and lives in
+# ``.claude/hooks/`` in the checkout. Try both, plus this file's own directory,
+# so the CLI runs from ``~/.local/bin`` (a symlink) or straight out of the repo.
+_HERE = Path(__file__).resolve().parent
+for _cand in (_HERE, _HERE.parent / "hooks", Path.home() / ".claude" / "hooks"):
+    if (_cand / "limits_lib.py").exists():
+        sys.path.insert(0, str(_cand))
+        break
+
+try:
+    import limits_lib as lib
+except Exception:  # pragma: no cover - a broken install; sync --quiet must stay silent
+    lib = None
+
+
+def _backfill(value: str) -> float:
+    try:
+        days = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number of days: {value!r}") from None
+    if days < 0:
+        raise argparse.ArgumentTypeError("--backfill-days must be >= 0")
+    return days
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="claude-limits",
+        description="Track the Claude plan's usage limits across machines (epic 55).",
+    )
+    sub = parser.add_subparsers(dest="cmd", metavar="{sync,scan,push,pull,status,report}")
+    sub.required = True
+
+    p = sub.add_parser("sync", help="scan transcripts, then push to the relay")
+    p.add_argument("--quiet", "-q", action="store_true", help="print nothing; always exit 0")
+    p.add_argument("--backfill-days", type=_backfill, default=None, metavar="N",
+                   help="on first sight, skip files older than N days (default 8)")
+    p.add_argument("-v", "--verbose", action="store_true", help="log summaries, not only errors")
+
+    p = sub.add_parser("scan", help="scan new transcript lines into local.sqlite")
+    p.add_argument("--backfill-days", type=_backfill, default=None, metavar="N",
+                   help="on first sight, skip files older than N days (default 8)")
+    p.add_argument("-v", "--verbose", action="store_true", help="log summaries, not only errors")
+
+    p = sub.add_parser("push", help="send queued samples and dirty buckets to the relay")
+    p.add_argument("-v", "--verbose", action="store_true", help="log summaries, not only errors")
+
+    p = sub.add_parser("pull", help="copy this user's rows from the relay into mirror.sqlite")
+    p.add_argument("-v", "--verbose", action="store_true", help="log summaries, not only errors")
+
+    p = sub.add_parser("status", help="what is tracked, queued, pushed and pulled")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+
+    # Listed for --help only: main() hands ``report`` its raw arguments.
+    sub.add_parser("report", help="the usage report (55-04)", add_help=False)
+    return parser
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    res = lib.sync(backfill_days=args.backfill_days, verbose=args.verbose)
+    if args.quiet:
+        return 0
+    if res["result"] == "locked":
+        print("sync: another sync is running; nothing to do")
+        return 0
+    print(lib.format_scan(res["scan"]))
+    print(lib.format_push(res["push"]))
+    return 0 if res["ok"] else 1
+
+
+def cmd_scan(args: argparse.Namespace) -> int:
+    with lib.sync_lock() as held:
+        if not held:
+            print("scan: a sync is running; try again shortly", file=sys.stderr)
+            return 1
+        stats = lib.scan(backfill_days=args.backfill_days, verbose=args.verbose)
+    print(lib.format_scan(stats))
+    return 0
+
+
+def cmd_push(args: argparse.Namespace) -> int:
+    with lib.sync_lock() as held:
+        if not held:
+            print("push: a sync is running; try again shortly", file=sys.stderr)
+            return 1
+        res = lib.push(verbose=args.verbose)
+    print(lib.format_push(res))
+    return 0 if res["ok"] else 1
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    res = lib.pull(verbose=args.verbose)
+    print(lib.format_pull(res))
+    return 0 if res["ok"] else 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    d = lib.status()
+    if args.json:
+        print(json.dumps(d, indent=2, sort_keys=True))
+    else:
+        print(lib.format_status(d))
+    return 0
+
+
+def cmd_report(argv: List[str]) -> int:
+    """The report (architecture §6). 55-04 replaces this function."""
+    print("report: not yet implemented (55-04)", file=sys.stderr)
+    return 2
+
+
+_COMMANDS = {
+    "sync": cmd_sync,
+    "scan": cmd_scan,
+    "push": cmd_push,
+    "pull": cmd_pull,
+    "status": cmd_status,
+}
+
+
+def _run(argv: List[str]) -> int:
+    if argv and argv[0] == "report":
+        return cmd_report(argv[1:])
+    args = _build_parser().parse_args(argv)
+    if lib is None:
+        print("claude-limits: cannot import limits_lib (is the `limits` feature installed?)",
+              file=sys.stderr)
+        return 1
+    try:
+        return _COMMANDS[args.cmd](args)
+    except Exception as exc:
+        print(f"claude-limits {args.cmd}: error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "sync" and any(a in ("--quiet", "-q") for a in argv[1:]):
+        # What the status line spawns: print nothing, exit 0, whatever happens.
+        try:
+            with open(os.devnull, "w") as devnull, contextlib.redirect_stdout(devnull), \
+                    contextlib.redirect_stderr(devnull):
+                _run(argv)
+        except BaseException:
+            pass
+        return 0
+    return _run(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

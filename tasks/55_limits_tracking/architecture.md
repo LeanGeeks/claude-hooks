@@ -134,8 +134,9 @@ A sample line has these fields (§4.1): `sample_id`, `observed_at`, `session_key
 
 `local.sqlite` tables:
 
-- `files(path PRIMARY KEY, dev, ino, size, offset, mtime, kind)`
-- `seen(message_id PRIMARY KEY, bucket_start)`
+- `files(path PRIMARY KEY, dev, ino, size, offset, mtime, kind, skipped)`: `skipped` = 1 for a file first seen
+  past the backfill horizon (counted by `status`).
+- `seen(message_id PRIMARY KEY, bucket_start, sig)`: `sig` is the usage signature `input,output,cache_read,cache_write_5m,cache_write_1h,cache_write_other,web_searches` of the counted record.
 - `buckets(<key columns §4.2>, <count columns §4.2>, version INTEGER, dirty INTEGER, PRIMARY KEY(<key columns>))`
 - `meta(k PRIMARY KEY, v)` holds the spool offset, the last scan, the last push result and the last error.
 
@@ -144,18 +145,23 @@ How a scan runs:
 1. **Discovery.** Main transcripts are `<root>/*/*.jsonl` (kind `main`); sub-agent transcripts are
    `<root>/*/*/subagents/*.jsonl` (kind `subagent`).
    - **Backfill horizon.** On the first sight of a file whose mtime is older than `now - backfill`, record it
-     with `offset = size` and do not read it. `backfill` defaults to 8 days, so the whole current weekly
+     with `size` as the size and `offset` just after the last newline at or before `size` (0 for an empty or newline-free file), and do not read it. A later append then resumes on a line boundary. `backfill` defaults to 8 days, so the whole current weekly
      window is covered; `--backfill-days` overrides.
 2. **Incremental read.**
+   - If `(dev, ino)` is unchanged and the size equals the recorded `size`, the file is not opened. This also
+     holds for a file whose `offset < size` because its last line is still partial: it waits until it grows.
    - If `(dev, ino)` changed or `size < offset`, start again from 0. The `seen` table prevents
      double counting.
+   - Known limitation: a file truncated in place and regrown past its old offset before the next scan is not
+     detected. Only a shrink or a new inode restarts.
    - Read from `offset` and consume only complete lines. A trailing partial line waits for the next scan.
    - Skip any line that does not contain `"assistant"` before calling `json.loads`.
 3. **Per record.** Keep only records with `type == "assistant"`, a `message.id`, a `message.usage`, a
    `message.model` other than `"<synthetic>"`, and a parseable `timestamp`.
-   - Skip the record if its id is in `seen`, or if its timestamp is older than `now - 45 days`. CC deletes
+   - Skip the record if its id is in `seen` (first record wins), or if its timestamp is older than `now - 45 days`. CC deletes
      transcripts after 30 days by default, so a fork of a very old session must not rewrite old buckets.
-   - Otherwise insert into `seen` and add the record to its bucket: `version += 1`, `dirty = 1`.
+   - If a skipped duplicate's signature differs from the stored one, add 1 to `meta.usage_conflicts` and leave the bucket unchanged. Identical duplicates do not count. The counter is diagnostic: a file re-read from 0 (new inode, shrink) counts its differing duplicates again, so it counts conflicting reads, not distinct records. The counter is shown in `status` (text only when non-zero). Measured on real data: 0 of 10 445 repeated ids differed, so first-wins loses nothing today; the counter detects future drift.
+   - Otherwise insert into `seen` (with `sig`) and add the record to its bucket: `version += 1`, `dirty = 1`.
 4. **Bucket key.**
    - `bucket_start` = floor(epoch / 300) × 300.
    - `kind`: from the path. A main-file record with `isSidechain: true` also counts as `subagent`.
@@ -197,6 +203,7 @@ How a scan runs:
 5. **Errors.** On any HTTP or network error, stop, record the error in `meta`, and return non-zero, but
    `sync --quiet` exits 0.
    - Requests use a 10 s timeout and `Authorization: Bearer <token>`.
+   - **Insecure URL.** If `server_url` is `http` and the host is not `127.0.0.1`, `::1` or `localhost`, push and pull send nothing and record the error `insecure_relay_url` (shown by `status`). `https` is unaffected. Proxies are not disabled.
    - The token is never logged or printed.
 
 `sync` = take `sync.lock` with a non-blocking `flock` (if held, exit 0), then `scan()`, then `push()`.
