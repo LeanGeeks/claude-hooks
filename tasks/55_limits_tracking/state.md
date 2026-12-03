@@ -11,7 +11,7 @@ epic is 55.
 | # | Task | Status | Depends on | Notes |
 |---|------|--------|------------|-------|
 | 55-01 | [Relay: usage store, schema v7](./55-01-relay-usage-store_sonnet.md) | done | — | `relay-server/` only. Live only after 55-06. |
-| 55-02 | [Meter sampler in the status line](./55-02-meter-sampler_sonnet.md) | todo | — | `.claude/statusline/` only. The hot path. |
+| 55-02 | [Meter sampler in the status line](./55-02-meter-sampler_sonnet.md) | done | — | `.claude/statusline/` only. The hot path. |
 | 55-03 | [`limits_lib` + CLI: scan, push, pull, status](./55-03-scanner-push-cli_opus.md) | todo | 55-01, 55-02 | Stateful and incremental; privacy tests. |
 | 55-04 | [`claude-limits report`](./55-04-report_opus.md) | todo | 55-03 | NNLS, bootstrap, ground-truth tests. |
 | 55-05 | [Installer feature `limits` + operator guide](./55-05-installer-and-docs_sonnet.md) | todo | 55-02, 55-03, 55-04 | |
@@ -97,3 +97,21 @@ transport are yours"):
   - 5000-bucket batch: 0.07–0.10 s. Four existing tests had their schema-version assert moved from 6 to 7,
     and nothing else.
   - Reports: `agents_output/55-01_{implementation,review,review_2,fix}_report*.md`.
+- **2026-12-03 — 55-01 committed** as `d6d081c` (25 files, with the epic folder and stub).
+- **2026-12-03 — 55-02 in progress.** Implementer (sonnet) spawned.
+- **2026-12-03 — 55-02 done.** Statusline tests 205 → 247 (+42 in `test_limits_sampler.py`). The existing
+  205 are unchanged, and the `statusline.py` diff is the 7-line call site only.
+  - Review 1 PASS with 2 MEDIUM and 4 LOW.
+    - M1: no test pinned that a decreasing mark is not fresh.
+    - M2: the `.git`-ancestor inert rule would silently disable the installed copy under a dotfiles repo at
+      `~`. architecture §2 is now rev 2, the realpath-of-installed-dir rule.
+    - L1: a real-CLI spawn when only the state dir is overridden.
+    - L2: the gate read was outside the flock.
+    - L3: a missing previous mark counted as fresh.
+    - L4: a future-dated stamp suppressed syncs.
+  - One fix closed all six. Review 2 PASS with 0 issues; a mutation of each fix is caught.
+  - Budget: common case 0.014–0.015 ms/call, write case 0.20–0.23 ms/call (targets 2 ms and 5 ms).
+  - Reports: `agents_output/55-02_{implementation,review,review_2,fix}_report*.md`.
+  - **Found:** this repo's `.claude/settings.json` `statusLine` points at a workstation-only path. Sessions
+    started in this checkout on h02 therefore have no status line and produce no samples
+    (opportunities.md). For 55-06, live samples come from sessions in other projects.

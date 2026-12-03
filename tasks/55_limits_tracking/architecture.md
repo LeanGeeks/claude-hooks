@@ -60,10 +60,20 @@ Files in the state dir:
 - `mirror.sqlite`: the pulled copy the report reads (§2.4).
 - `sync.log`: the last 200 lines; errors only unless `-v`.
 
-**The repo copy is inert.** `limits_sampler.py` writes nothing when its own `__file__` resolves inside a git
-checkout (an ancestor directory holds `.git`) and `CLAUDE_LIMITS_STATE_DIR` is unset. This keeps the statusline
-test files, which run `statusline.py` from the repo, from writing samples into a real state dir or spawning a
-real sync. The installed copy, under `~/.claude/statusline/`, has no `.git` ancestor.
+**The repo copy is inert.** `limits_sampler.py` is active only in one of two cases:
+
+- `CLAUDE_LIMITS_STATE_DIR` is set;
+- `realpath(dirname(__file__))` equals `realpath` of the installed statusline dir (`$CLAUDE_CONFIG_DIR/statusline`
+  if that variable is set, else `~/.claude/statusline`).
+
+Any other location writes nothing and spawns nothing. This keeps the statusline test files, which run
+`statusline.py` from the repo, from writing samples into a real state dir or spawning a real sync.
+
+*Rev 2, after the 55-02 review.* The first rule was "inert under any `.git` ancestor". It silently disabled the
+installed copy on a machine whose `~` is a dotfiles repo.
+
+Also, with `CLAUDE_LIMITS_STATE_DIR` set but `CLAUDE_LIMITS_CLI` unset, the sampler never spawns. A test must
+never start the real CLI against real transcripts and the real relay.
 
 `account(path)` returns the first 12 hex digits of `sha256(oauthAccount.accountUuid)`. If the file or the key
 is missing, it returns `"unknown"`.

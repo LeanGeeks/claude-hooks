@@ -18,3 +18,11 @@ Found while scoping (2026-12-03):
   transcripts.
 - **A status-line drain cell:** for example `7d 41% (+3.2/d)`, from the local mirror. It is not wanted now: it
   would make the status line depend on the report.
+
+Found while fixing 55-02:
+
+- **Sessions in this checkout on h02 have no status line.** This repo's `.claude/settings.json` `statusLine`
+  points at `/data/sync/work/leangeeks-ai/ai-playground/.claude/statusline/statusline.py`, a workstation path
+  that does not exist on h02. Project settings outrank the user's, so sessions started in
+  `~/.bin/claude-hooks` show no status line and produce no meter samples. Other projects' sessions are not
+  affected. A fix would point it at `$CLAUDE_PROJECT_DIR`, or drop the key; that is outside this epic.
