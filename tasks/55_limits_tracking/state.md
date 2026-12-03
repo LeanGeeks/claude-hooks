@@ -15,7 +15,7 @@ epic is 55.
 | 55-03 | [`limits_lib` + CLI: scan, push, pull, status](./55-03-scanner-push-cli_opus.md) | done | 55-01, 55-02 | Stateful and incremental; privacy tests. |
 | 55-04 | [`claude-limits report`](./55-04-report_opus.md) | done | 55-03 | NNLS, bootstrap, ground-truth tests. |
 | 55-05 | [Installer feature `limits` + operator guide](./55-05-installer-and-docs_sonnet.md) | done | 55-02, 55-03, 55-04 | |
-| 55-06 | [Deploy the relay, install on h02](./55-06-deploy-and-install-h02.md) | todo | 55-01..55-05 | **Orchestrator.** The relay redeploy needs operator consent (3 users). |
+| 55-06 | [Deploy the relay, install on h02](./55-06-deploy-and-install-h02.md) | done | 55-01..55-05 | **Orchestrator.** The relay redeploy needs operator consent (3 users). |
 | 55-07 | [Install on the other machines](./55-07-other-machines_human.md) | todo | 55-06 | **human** (operator). Does not block the verdict. |
 
 ## Phase 0 — decisions locked before any task agent
@@ -184,3 +184,35 @@ transport are yours"):
   - Upgrade path checked in a sandbox: a bare `--yes` offers `limits` without installing it; `--yes --with
     limits` installs only it.
   - Reports: `agents_output/55-05_{implementation,review,fix}_report.md`.
+- **2026-12-03 — 55-05 committed** as `9898205` (10 files).
+- **2026-12-03 — 55-06 done** (orchestrator, with operator consent).
+  1. **Relay.**
+     - Before: image `sha256:99defa71…`, schema 6; row counts binding_codes 9, idempotency_keys 126,
+       installations 7, messages 9941, recipients 1.
+     - `docker compose up -d --build` → image `sha256:29b66bfe…`, healthy, schema 7.
+     - Every existing table's row count is unchanged. `usage_samples`, `usage_buckets` and `usage_counter`
+       are new and were empty.
+     - `/health` returns 200. `GET /v1/installations/me` with h02's token answers `1 anton-h02`. The export
+       returned an empty page.
+  2. **Install.** `./install.sh --yes --with limits` exited 0.
+     - The four installed paths, plus `statusline.py`, are byte-identical to the repo.
+     - `~/.local/bin/claude-limits` resolves, and the manifest says `limits: installed`.
+  3. **First sync.** The status line spawned it by itself at 22:40:27Z: a scan of 1478 files (840 skipped as
+     older than the backfill) in 2.21 s, and 1221 buckets pushed with 0 dirty.
+     - A manual incremental `sync -v` took 0.16 s (3 files read, 2 buckets pushed).
+  4. **Samples.**
+     - The first fresh sample was at 22:40:57Z: 7 d = 60.0 %, `resets_at` 2026-12-08 05:00 UTC, `five_hour`
+       null (the Ultra plan, as the operator said), from CLI 2.1.336.
+     - A fresh heartbeat followed 300 s later, which is the machine gate as designed.
+     - `pull` gave 1 sample and 1223 buckets. `report --offline` exited 0 and reports coverage correctly.
+     - The report says nothing can be estimated yet ("insufficient data (n = 0 …)") and lists 8 meter-blind
+       backfill days.
+  5. **Relay side, read-only.** The `usage_samples` and `usage_buckets` columns are exactly architecture §4
+     plus server bookkeeping (`installation_id`, `received_at`, `updated_at`, `seq`).
+     - Projects are basenames: 7 distinct, at most 31 characters, none with `/`.
+     - Models: opus-5-5, sonnet-5-5, haiku-5-5. Variants: standard and long.
+  6. **Suites after the install:** hooks 3471 OK (skipped=4), statusline 247 OK, relay 441 passed.
+     - The real state dir was fingerprinted before and after. The only changes came from the one live
+       session; no test wrote there.
+- **55-07 (other machines) is with the operator.** It does not block the verdict. The report-back is in
+  `tasks/55_limits_tracking.md`.
