@@ -429,6 +429,7 @@ class LimitsCase(unittest.TestCase):
             "CLAUDE_LIMITS_MACHINE": "testbox",
             "CLAUDE_LIMITS_CLI": str(self.tmp / "no-such-cli"),
             "CLAUDE_CONFIG_DIR": str(self.tmp / "ccfg"),
+            "HOME": str(self.home),   # the shared-install check reads ~/.claude/statusline
         }
         envpatch = patch.dict(os.environ, self.env)
         envpatch.start()
@@ -885,7 +886,8 @@ class TestScanner(LimitsCase):
         self.scan()
         with patch.dict(os.environ, {"CLAUDE_LIMITS_PROJECTS_DIR": str(self.tmp / "gone")}):
             s = self.scan()
-        self.assertEqual((s["files"], s["tracked"], s["removed"]), (0, 1, 0))
+        # Rev 3: the default root is registered, so it is still scanned and kept.
+        self.assertEqual((s["files"], s["tracked"], s["removed"]), (1, 1, 0))
 
     def test_ignores_other_files(self):
         d = self.projects / "-p"
@@ -907,6 +909,286 @@ class TestScanner(LimitsCase):
 
 
 # ── Privacy (architecture 8) ──────────────────────────────────────────────────
+
+
+class TestSeveralRoots(LimitsCase):
+    """Architecture 2.7 (rev 3, 55-08): more than one config dir."""
+
+    UUID_B = "b2b2b2b2-0000-1111-2222-333333333333"
+    ACCOUNT_B = hashlib.sha256(UUID_B.encode()).hexdigest()[:12]
+
+    def setUp(self):
+        super().setUp()
+        self.b_projects = self.tmp / "B" / "projects"
+        self.b_projects.mkdir(parents=True)
+        self.b_json = self.tmp / "B" / ".claude.json"
+        self.b_json.write_text(json.dumps({"oauthAccount": {"accountUuid": self.UUID_B}}))
+
+    def env_b(self):
+        return patch.dict(os.environ, {"CLAUDE_LIMITS_PROJECTS_DIR": str(self.b_projects),
+                                       "CLAUDE_LIMITS_CLAUDE_JSON": str(self.b_json)})
+
+    def register_b(self, last_seen=None):
+        with self.env_b():
+            self.assertTrue(ll.register_root(NOW if last_seen is None else last_seen))
+
+    def b_path(self, slug="-home-user-work-b", session="sess-b"):
+        d = self.b_projects / slug
+        d.mkdir(parents=True, exist_ok=True)
+        return d / f"{session}.jsonl"
+
+    def tracked(self):
+        conn = ll.open_local()
+        try:
+            return sorted(r[0] for r in conn.execute("SELECT path FROM files"))
+        finally:
+            conn.close()
+
+    # registry helpers
+
+    def test_registry_missing_or_corrupt_reads_empty(self):
+        self.assertEqual(ll.read_roots(), [])
+        self.state.mkdir(parents=True, exist_ok=True)
+        for junk in ("\x00junk", "[]", '{"roots": 3}', '{"roots": [{"projects_dir": 1}]}'):
+            (self.state / "roots.json").write_text(junk)
+            self.assertEqual(ll.read_roots(), [], junk)
+        # ... and the next registration rewrites it.
+        self.assertTrue(ll.register_root(NOW))
+        self.assertEqual([r["projects_dir"] for r in ll.read_roots()], [str(self.projects)])
+
+    def test_register_root_blocks_while_samples_lock_is_held(self):
+        # The registry write is under samples.lock (2.7): hold the lock from
+        # another fd; register_root must wait for it and write after release.
+        self.state.mkdir(parents=True, exist_ok=True)
+        done = threading.Event()
+        result = []
+
+        def run():
+            result.append(ll.register_root(NOW))
+            done.set()
+
+        with ll._FileLock(str(self.state / "samples.lock")):
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            self.assertFalse(done.wait(0.4), "register_root ran without samples.lock")
+            self.assertEqual(ll.read_roots(), [])
+        self.assertTrue(done.wait(10))
+        t.join(10)
+        self.assertEqual(result, [True])
+        self.assertEqual([r["projects_dir"] for r in ll.read_roots()], [str(self.projects)])
+
+    def test_register_root_rereads_the_registry_inside_the_lock(self):
+        # A pair another writer adds between the pre-lock read and the locked
+        # write must survive: the write uses a fresh read, not the snapshot.
+        other = {"projects_dir": str(self.b_projects), "account_file": str(self.b_json),
+                 "last_seen": NOW}
+        real_read = ll.read_roots
+        calls = []
+
+        def racing_read(p=None):
+            snapshot = real_read(p) if p is not None else real_read()
+            calls.append(1)
+            if len(calls) == 1:
+                # the concurrent writer lands right after our first (stale) read
+                self.state.mkdir(parents=True, exist_ok=True)
+                ll._write_roots(p or ll.paths(), snapshot + [other])
+            return snapshot
+
+        with patch.object(ll, "read_roots", racing_read):
+            self.assertTrue(ll.register_root(NOW))
+        self.assertGreaterEqual(len(calls), 2)
+        dirs = sorted(r["projects_dir"] for r in real_read())
+        self.assertEqual(dirs, sorted([str(self.projects), str(self.b_projects)]))
+
+    def test_register_rule_one_day_and_back_to_back_pairs(self):
+        self.assertTrue(ll.register_root(NOW))
+        self.assertFalse(ll.register_root(NOW + DAY - 1))
+        self.assertTrue(ll.register_root(NOW + DAY + 1))
+        self.assertEqual(ll.read_roots()[0]["last_seen"], NOW + DAY + 1)
+        self.register_b(NOW + DAY + 2)
+        self.assertEqual(len(ll.read_roots()), 2)
+
+    def test_sampler_and_lib_share_one_format(self):
+        # The sampler cannot import the lib: each reads what the other wrote.
+        limits_sampler.observe({"session_id": "s"}, "claude", "subscription", now=NOW)
+        mine = ll.read_roots()
+        self.assertEqual([(r["projects_dir"], r["account_file"]) for r in mine],
+                         [(str(self.projects), str(self.claude_json))])
+        with self.env_b():
+            self.assertTrue(ll.register_root(NOW))
+        raw = json.loads((self.state / "roots.json").read_text())
+        self.assertEqual(limits_sampler._roots_list(raw), ll._roots_list(raw))
+        self.assertEqual(len(limits_sampler._roots_list(raw)), 2)
+        # The sampler leaves the lib's entry alone and does not rewrite a fresh pair.
+        before = (self.state / "roots.json").read_bytes()
+        limits_sampler.observe({"session_id": "s"}, "claude", "subscription", now=NOW + 5)
+        self.assertEqual((self.state / "roots.json").read_bytes(), before)
+
+    def test_sampler_registers_the_same_pair_the_lib_would(self):
+        with self.env_b():
+            limits_sampler.observe({"session_id": "s"}, "claude", "subscription", now=NOW)
+            self.assertFalse(ll.register_root(NOW + 1))   # already there: no write
+
+    def test_scan_registers_its_own_pair(self):
+        self.scan()
+        self.assertEqual([(r["projects_dir"], r["account_file"]) for r in ll.read_roots()],
+                         [(str(self.projects), str(self.claude_json))])
+
+    # scan
+
+    def test_two_roots_tag_each_roots_account(self):
+        self.write(self.main_path(), [asst("m1", BASE)])
+        self.write(self.b_path(), [asst("b1", BASE), asst("b2", BASE + 300)])
+        self.register_b()
+        s = self.scan()
+        self.assertEqual(s["roots"], 2)
+        self.assertEqual(self.totals(account=ACCOUNT)["messages"], 1)
+        self.assertEqual(self.totals(account=self.ACCOUNT_B)["messages"], 2)
+        self.assertIn("2 transcript roots", ll.format_scan(s))
+
+    def test_scan_from_the_other_root_does_not_forget_the_default_root(self):
+        self.write(self.main_path(), [asst("m1", BASE)])
+        self.write(self.b_path(), [asst("b1", BASE)])
+        self.scan()                                  # default: registers itself
+        with self.env_b():
+            s = self.scan()                          # a sync started by the B session
+        self.assertEqual(s["removed"], 0)
+        self.assertEqual(s["tracked"], 2)
+        again = self.scan()                          # next default scan
+        self.assertEqual((again["new"], again["read"], again["messages"], again["removed"]),
+                         (0, 0, 0, 0))
+        self.assertEqual(self.totals()["messages"], 2)
+
+    def test_unlistable_root_forgets_nothing(self):
+        self.write(self.main_path(), [asst("m1", BASE)])
+        self.write(self.b_path(), [asst("b1", BASE)])
+        self.register_b()
+        self.scan()
+        shutil.rmtree(self.b_projects)
+        s = self.scan()
+        self.assertEqual(s["removed"], 0)
+        self.assertEqual(len(self.tracked()), 2)
+        # The listable root still forgets its own vanished file.
+        self.main_path().unlink()
+        s = self.scan()
+        self.assertEqual(s["removed"], 1)
+        self.assertEqual(len(self.tracked()), 1)
+
+    def test_file_under_no_current_root_is_forgotten(self):
+        self.write(self.main_path(), [asst("m1", BASE)])
+        self.scan()
+        conn = ll.open_local()
+        conn.execute("INSERT INTO files(path, dev, ino, size, offset, mtime, kind, skipped)"
+                     " VALUES (?, 1, 1, 0, 0, 0, 'main', 0)", ("/nowhere/p/x.jsonl",))
+        conn.commit()
+        conn.close()
+        s = self.scan()
+        self.assertEqual(s["removed"], 1)
+        self.assertEqual(len(self.tracked()), 1)
+
+    def test_symlinked_projects_are_scanned_once(self):
+        self.write(self.main_path(), [asst("m1", BASE), asst("m2", BASE + 300)])
+        shutil.rmtree(self.b_projects)
+        os.symlink(self.projects, self.b_projects)
+        self.register_b()
+        s = self.scan()
+        self.assertEqual(s["roots"], 1)
+        self.assertEqual(self.totals()["messages"], 2)
+        self.assertEqual(len(self.tracked()), 1)
+        # The smallest projects_dir string is kept, whoever started the sync.
+        kept = min(str(self.projects), str(self.b_projects))
+        self.assertTrue(all(t.startswith(kept) for t in self.tracked()))
+        with self.env_b():
+            self.scan()
+        self.assertEqual(self.totals()["messages"], 2)
+        self.assertEqual(len(self.tracked()), 1)
+
+    def test_status_warns_when_shared_transcripts_have_two_accounts(self):
+        shutil.rmtree(self.b_projects)
+        os.symlink(self.projects, self.b_projects)
+        self.register_b()
+        self.scan()
+        st = ll.status(now=NOW)
+        self.assertEqual(len(st["roots"]), 1)
+        self.assertTrue(st["roots_warning"])
+        self.assertIn("warning", ll.format_status(st))
+        # Same account on both: no warning.
+        self.b_json.write_text(self.claude_json.read_text())
+        self.assertIsNone(ll.status(now=NOW)["roots_warning"])
+
+    def test_expired_registry_entry_is_dropped_and_not_scanned(self):
+        self.write(self.b_path(), [asst("b1", BASE)])
+        self.register_b(NOW - (ll.RETENTION_DAYS + 1) * DAY)
+        s = self.scan()
+        self.assertEqual(s["roots"], 1)
+        self.assertEqual(self.tracked(), [])
+        self.assertEqual([r["projects_dir"] for r in ll.read_roots()], [str(self.projects)])
+        # An entry just inside the window is kept and scanned.
+        self.register_b(NOW - (ll.RETENTION_DAYS - 1) * DAY)
+        s = self.scan()
+        self.assertEqual(s["roots"], 2)
+        self.assertEqual(len(self.tracked()), 1)
+
+    # status
+
+    def test_status_lists_roots_with_accounts_and_counts(self):
+        self.write(self.main_path(), [asst("m1", BASE)])
+        self.write(self.b_path(), [asst("b1", BASE)])
+        self.write(self.b_path(session="sess-b2"), [asst("b2", BASE)])
+        self.register_b()
+        self.scan()
+        st = ll.status(now=NOW)
+        by_dir = {r["projects_dir"]: r for r in st["roots"]}
+        self.assertEqual(by_dir[str(self.projects)],
+                         {"projects_dir": str(self.projects), "account": ACCOUNT, "files_tracked": 1})
+        self.assertEqual(by_dir[str(self.b_projects)],
+                         {"projects_dir": str(self.b_projects), "account": self.ACCOUNT_B,
+                          "files_tracked": 2})
+        self.assertIsNone(st["roots_warning"])
+        self.assertEqual(st["files_tracked"], 3)
+        self.assertEqual(st["account"], ACCOUNT)
+        self.assertEqual(st["projects_dir"], str(self.projects))
+        text = ll.format_status(st)
+        self.assertEqual(sum(1 for line in text.splitlines() if line.startswith("transcripts")), 2)
+        self.assertIn(self.ACCOUNT_B, text)
+
+    def test_status_before_any_scan_lists_own_root(self):
+        st = ll.status(now=NOW)
+        self.assertEqual([r["projects_dir"] for r in st["roots"]], [str(self.projects)])
+        self.assertFalse((self.state / "roots.json").exists())   # status creates nothing
+
+    def test_sampler_installed_for_the_shared_install(self):
+        shared = self.home / ".claude" / "statusline"
+        shared.mkdir(parents=True)
+        (shared / "statusline.py").write_text("")
+        self.assertFalse(ll.status(now=NOW)["sampler_installed"])
+        (shared / "limits_sampler.py").write_text("")
+        # CLAUDE_CONFIG_DIR is ccfg, which has no statusline of its own.
+        self.assertFalse((self.tmp / "ccfg" / "statusline").exists())
+        self.assertTrue(ll.status(now=NOW)["sampler_installed"])
+
+    # privacy
+
+    def test_no_root_path_reaches_a_pushed_sample_or_bucket(self):
+        relay = self.start_relay()
+        self.write(self.main_path(), [asst("m1", BASE)])
+        self.write(self.b_path(), [asst("b1", BASE)])
+        self.register_b()
+        self.write_outbox([sample(1)])
+        self.scan()
+        res = ll.push(now=NOW)
+        self.assertEqual(res["result"], "ok", res)
+        bodies = [r["body"] for r in relay.posts()]
+        self.assertTrue(bodies)
+        for b in bodies:
+            for needle in (str(self.projects), str(self.b_projects), str(self.tmp),
+                           str(self.claude_json), str(self.b_json)):
+                self.assertNotIn(needle.encode(), b)
+        conn = ll.open_local()
+        dump = json.dumps([conn.execute(f"SELECT * FROM {t}").fetchall()
+                           for t in ("seen", "meta", "buckets")])
+        conn.close()
+        self.assertNotIn(str(self.b_projects), dump)
 
 
 class TestPrivacy(LimitsCase):
@@ -1488,7 +1770,8 @@ class TestStatus(LimitsCase):
         self.write(self.main_path(), [asst("m1", BASE), asst("m2", BASE + 300)])
         self.scan()
         self.write_outbox([sample(1), sample(2)])
-        (self.state / "sampler.json").write_text(json.dumps({"values": [], "written_at": NOW - 30}))
+        (self.state / "sampler.json").write_text(json.dumps(
+            {"by_account_file": {"/a/.claude.json": {"values": [], "written_at": NOW - 30}}}))
         sl = self.tmp / "ccfg" / "statusline"
         sl.mkdir(parents=True)
         (sl / "statusline.py").write_text("")

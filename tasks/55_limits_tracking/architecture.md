@@ -42,8 +42,9 @@ Every path has an environment override, so tests never touch the real `HOME`.
 | What | Default | Override |
 |---|---|---|
 | State dir | `~/.local/state/claude-limits/` | `CLAUDE_LIMITS_STATE_DIR` |
-| Transcript root | `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects` | `CLAUDE_LIMITS_PROJECTS_DIR` |
-| Account file | `$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json` | `CLAUDE_LIMITS_CLAUDE_JSON` |
+| Transcript root (this process's) | `$CLAUDE_CONFIG_DIR/projects`, else `~/.claude/projects` | `CLAUDE_LIMITS_PROJECTS_DIR` |
+| Account file (this process's) | `$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json` | `CLAUDE_LIMITS_CLAUDE_JSON` |
+| Other roots (rev 3) | `roots.json` in the state dir (§2.7) | — |
 | Relay config | `~/.config/claude-tg-relay/config.toml`: top-level `server_url`, `installation_token` | `CLAUDE_LIMITS_RELAY_CONFIG` |
 | Machine id | `socket.gethostname()`, cut to the first label, `[A-Za-z0-9._-]`, ≤ 64 chars | `CLAUDE_LIMITS_MACHINE` |
 | CLI the sampler spawns | `~/.claude/bin/claude-limits` | `CLAUDE_LIMITS_CLI` |
@@ -52,7 +53,8 @@ Files in the state dir:
 
 - `samples.jsonl`: the sample outbox.
 - `samples.lock`: `fcntl.flock` for appends and truncation.
-- `sampler.json`: the machine-level gate (§2.1).
+- `sampler.json`: the machine-level gate (§2.1), one entry per account file (rev 3).
+- `roots.json`: the registry of transcript roots (§2.7, rev 3).
 - `sessions/<session_key>.json`: per-session sampler state.
 - `sync.stamp`: its mtime is the last time a sync was spawned.
 - `sync.lock`: one sync at a time.
@@ -63,8 +65,12 @@ Files in the state dir:
 **The repo copy is inert.** `limits_sampler.py` is active only in one of two cases:
 
 - `CLAUDE_LIMITS_STATE_DIR` is set;
-- `realpath(dirname(__file__))` equals `realpath` of the installed statusline dir (`$CLAUDE_CONFIG_DIR/statusline`
-  if that variable is set, else `~/.claude/statusline`).
+- `realpath(dirname(__file__))` equals `realpath` of an installed statusline dir: `~/.claude/statusline`, or
+  `$CLAUDE_CONFIG_DIR/statusline` when that variable is set.
+
+*Rev 3 (55-08).* Rev 2 accepted only `$CLAUDE_CONFIG_DIR/statusline` when the variable was set. A second
+config dir whose `settings.json` points its `statusLine` at the shared install in `~/.claude/statusline` was
+therefore inert, so a second subscription run that way was never sampled.
 
 Any other location writes nothing and spawns nothing. This keeps the statusline test files, which run
 `statusline.py` from the repo, from writing samples into a real state dir or spawning a real sync.
@@ -108,16 +114,28 @@ if limits_sampler is not None:
    - `fresh` = `mark` grew in either component.
    - `changed` = `values != prev.values`.
    - If neither, return.
-5. **Apply the machine gate.** Read `sampler.json` (`{values, written_at}`). If `values` equal and
+5. **Apply the machine gate.** Read `sampler.json`. If this account file's entry has equal `values` and
    `now - written_at < 300`, return. Otherwise append one line to `samples.jsonl` under `flock`, then rewrite
-   `sampler.json`.
+   this entry of `sampler.json`, keeping the others.
    - The account is read here (≈ 1 ms), only when a line is written.
+   - *Rev 3 (55-08).* `sampler.json` is `{"by_account_file": {<abs account-file path>: {values, written_at}}}`.
+     It used to be one `{values, written_at}` for the whole machine. Two subscriptions in use at once would
+     then defeat the gate (each refresh replaces the other's values), or, if their values happen to be equal,
+     suppress the second one's samples. The key is the account file path, not the account. Reading
+     `.claude.json` (≈ 225 KB on h02) on every fresh refresh would break the §9 budget, and within one config dir
+     the file names one account at a time. A file in the old format is read as empty, which costs one extra
+     sample after the upgrade.
 6. **Spawn a sync when due.** If `sync.stamp` is missing or older than 300 s, touch it first, then
    `subprocess.Popen([sys.executable, CLI, "sync", "--quiet"], start_new_session=True,
    stdin/stdout/stderr=DEVNULL, close_fds=True)`.
    - Skip the spawn if the CLI file does not exist.
    - This step runs on every call that reaches step 1, whether or not a sample was written. Busy machines
      sync even when the meter does not move.
+7. **Register the root** (rev 3, §2.7). On every call that passes the provider guard and has a state dir,
+   before the `rate_limits` check, so a new config dir is known from its session's first refresh:
+   - make sure `roots.json` holds this process's pair (§2.7);
+   - write only when the pair is missing or its `last_seen` is more than 1 day old;
+   - never raise.
 
 A sample line has these fields (§4.1): `sample_id`, `observed_at`, `session_key`, `account`, `fresh`,
 `changed`, the four values, and `cc_version` (payload `version`). `sample_id` is the first 24 hex digits of
@@ -142,8 +160,13 @@ A sample line has these fields (§4.1): `sample_id`, `observed_at`, `session_key
 
 How a scan runs:
 
-1. **Discovery.** Main transcripts are `<root>/*/*.jsonl` (kind `main`); sub-agent transcripts are
-   `<root>/*/*/subagents/*.jsonl` (kind `subagent`).
+1. **Discovery.** Every root of §2.7 is discovered, one after another. Main transcripts are `<root>/*/*.jsonl`
+   (kind `main`); sub-agent transcripts are `<root>/*/*/subagents/*.jsonl` (kind `subagent`).
+   - **Forgetting (rev 3).** A tracked file is forgotten only when it lies under a root that was listed
+     successfully in this scan and was not found there, or when it lies under no current root.
+     - A root that cannot be listed forgets none of its files.
+     - Before rev 3, one scan forgot every tracked file outside its single root. A sync started by a
+       `CLAUDE_CONFIG_DIR` session would therefore forget the whole default root.
    - **Backfill horizon.** On the first sight of a file whose mtime is older than `now - backfill`, record it
      with `size` as the size and `offset` just after the last newline at or before `size` (0 for an empty or newline-free file), and do not read it. A later append then resumes on a line boundary. `backfill` defaults to 8 days, so the whole current weekly
      window is covered; `--backfill-days` overrides.
@@ -173,7 +196,8 @@ How a scan runs:
        > 100 000;
      - else `standard`;
      - plus the suffix `-us` if `usage.inference_geo == "us"`.
-   - `account`: `account()` at scan time.
+   - `account`: `account(<the root's account file>)`, read once per root per scan (rev 3; it used to be one
+     account for the whole scan).
 5. **Counts.**
    - `input`, `output`, `cache_read`: from `input_tokens`, `output_tokens`, `cache_read_input_tokens`.
    - `cache_write_5m`, `cache_write_1h`: from `cache_creation.ephemeral_*`.
@@ -237,7 +261,52 @@ Prints:
 - the last push result and last error;
 - the mirror cursor and the time of the last pull;
 - the newest local sample's age, and whether `limits_sampler.py` is installed next to the installed
-  `statusline.py`.
+  `statusline.py`. Rev 3: either the shared install in `~/.claude/statusline` or this config dir's own
+  counts as installed.
+- Rev 3: one line per root (§2.7) with its transcript dir, its account hash and its tracked file count, plus
+  the root warning of §2.7 when it applies. The JSON keeps `account` and `projects_dir` (this process's own
+  pair) and adds `roots`.
+
+### 2.7 More than one config dir (rev 3, 55-08)
+
+**The case.** A second Claude subscription run through a profile that sets `CLAUDE_CONFIG_DIR`. Claude Code then
+keeps that subscription's `.claude.json`, credentials and `projects/` inside that dir. This was checked in the
+2.1.336 bundle: `.claude.json` is `$CLAUDE_CONFIG_DIR/.claude.json` when the variable is set. So a transcript's
+config dir names its account. Neither the status-line payload nor a transcript line names the account itself.
+
+**A root** is a pair `(projects_dir, account_file)`. This process's own pair comes from `paths()` (§2, with
+its overrides).
+
+**The registry.** `roots.json` in the state dir:
+`{"roots": [{"projects_dir": <abs>, "account_file": <abs>, "last_seen": <epoch>}]}`.
+
+- **Writers.** The sampler (§2.1 step 7) and every scan register their own pair. A write is a fresh read of
+  the registry, the change, and an atomic replace, all under `samples.lock`, so two writers never lose an
+  entry. A writer touches only its own pair.
+- **Readers.** Only the scanner and `status`.
+- **Missing or corrupt registry.** It reads as empty. The scanner then rewrites it with its own pair, and
+  nothing raises.
+- **Expiry.** Housekeeping drops an entry whose `last_seen` is more than 45 days old.
+- **Paths never leave the machine.** The registry lives only in the local state dir, like the `files` table.
+
+**The scan's roots** are this process's pair plus every registered pair.
+
+- **Deduplication** is by `realpath(projects_dir)`. Among duplicates the scan keeps the entry with the
+  smallest `projects_dir` string, so the choice does not depend on which environment started the sync.
+- **Shared transcripts.** If duplicates name account files that resolve to different accounts, the
+  transcripts are shared between config dirs, for example a symlinked `projects/`, and the account cannot be
+  told apart by root. `status` warns, and the scan uses the kept entry's account. The guide says not to share
+  `projects/` between config dirs.
+- **A missing root dir** is skipped, and its files are kept (step 1).
+
+**Measured vs not.** The attribution is exact for config-dir subscriptions.
+
+**`/login` switching inside one config dir** is still attributed at scan time. A switch mis-tags only the
+lines that were not yet scanned when it happened. Syncs run at most every 5 minutes while a session is
+active. Sessions left running across the switch may also be mis-tagged.
+
+**Out of scope.** Per-session account records for `/login` switching, and `CLAUDE_CODE_OAUTH_TOKEN` profiles,
+for which `.claude.json` does not describe the token's account. Both are in opportunities.md.
 
 ## 3. Relay (schema v7)
 
@@ -547,8 +616,9 @@ serialized POST body. Only the basename of `cwd` may appear.
 
 ## 9. Budgets
 
-- **Sampler.** The common case of no write and no spawn: one `stat` and one small JSON read, at most 2 ms on h02
-  measured over 1000 calls. With a write: at most 5 ms.
+- **Sampler.** The common case is no write and no spawn: one `stat` and two small JSON reads (the session file,
+  and `roots.json` since rev 3). It takes at most 2 ms on h02, measured over 1000 calls. With a write: at most
+  5 ms.
   - The `statusline.py` test files pass unchanged in count and result.
   - The status line's output is byte-identical with and without the sampler installed.
 - **Sync.**

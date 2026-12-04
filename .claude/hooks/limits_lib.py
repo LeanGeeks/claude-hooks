@@ -14,7 +14,8 @@ machine()                    hostname's first label, or ``CLAUDE_LIMITS_MACHINE`
 account(path=None)           first 12 hex of sha256(oauthAccount.accountUuid), or "unknown"
 PRICING, price()             the dated list-price table (brd F7) and its USD/MTok lookup
 open_local()                 ``local.sqlite``: files, seen, buckets, meta (section 2.2)
-scan()                       the incremental transcript scanner (section 2.2)
+scan()                       the incremental transcript scanner (section 2.2), over every root
+read_roots(), register_root()   the registry of transcript roots, ``roots.json`` (section 2.7)
 push()                       outbox + dirty buckets -> POST /v1/usage/batch (section 2.3)
 sync_lock(), sync()          one sync at a time; sync = scan, then push
 pull()                       GET /v1/usage/export -> ``mirror.sqlite`` (section 2.4)
@@ -213,6 +214,10 @@ class Paths(NamedTuple):
     @property
     def sampler_json(self) -> str:
         return os.path.join(self.state_dir, "sampler.json")
+
+    @property
+    def roots_json(self) -> str:
+        return os.path.join(self.state_dir, "roots.json")
 
     @property
     def sessions_dir(self) -> str:
@@ -510,6 +515,130 @@ def _open_existing(path: str) -> Optional[sqlite3.Connection]:
         return None
 
 
+# ── Roots: more than one config dir (architecture section 2.7) ──
+
+ROOT_REFRESH_SECONDS = 86400
+
+
+def _roots_list(data: Any) -> List[Dict[str, Any]]:
+    """The valid entries of a ``roots.json`` document (anything else reads as empty).
+
+    The sampler keeps a small copy of this format (``limits_sampler._roots_list``);
+    a test pins the two against each other.
+    """
+    out: List[Dict[str, Any]] = []
+    if isinstance(data, dict) and isinstance(data.get("roots"), list):
+        for r in data["roots"]:
+            if (isinstance(r, dict) and isinstance(r.get("projects_dir"), str)
+                    and isinstance(r.get("account_file"), str)
+                    and isinstance(r.get("last_seen"), (int, float))
+                    and not isinstance(r.get("last_seen"), bool)):
+                out.append(r)
+    return out
+
+
+def read_roots(p: Optional[Paths] = None) -> List[Dict[str, Any]]:
+    """The registered roots ``[{projects_dir, account_file, last_seen}]``; missing or corrupt: ``[]``."""
+    p = p or paths()
+    try:
+        with open(p.roots_json, "r", encoding="utf-8") as f:
+            return _roots_list(json.load(f))
+    except (OSError, ValueError):
+        return []
+
+
+def _own_pair(p: Paths) -> Tuple[str, str]:
+    return (os.path.abspath(p.projects_dir), os.path.abspath(p.claude_json))
+
+
+def _write_roots(p: Paths, roots: List[Dict[str, Any]]) -> None:
+    tmp = f"{p.roots_json}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"roots": roots}, f)
+        os.replace(tmp, p.roots_json)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def register_root(now: Optional[float] = None, p: Optional[Paths] = None) -> bool:
+    """Register this process's own pair, as the sampler does (section 2.7).
+
+    A fresh read, the change and an atomic replace happen under ``samples.lock``,
+    and only when the pair is missing or its ``last_seen`` is over a day old.
+    Returns whether a write happened. Never raises.
+    """
+    p = p or paths()
+    now = time.time() if now is None else float(now)
+    pair = _own_pair(p)
+
+    def current() -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        roots = read_roots(p)
+        mine = next((r for r in roots
+                     if (r["projects_dir"], r["account_file"]) == pair), None)
+        return roots, mine
+
+    try:
+        _roots, mine = current()
+        if mine is not None and now - mine["last_seen"] <= ROOT_REFRESH_SECONDS:
+            return False
+        os.makedirs(p.state_dir, exist_ok=True)
+        with _FileLock(p.samples_lock):
+            roots, mine = current()
+            if mine is not None and now - mine["last_seen"] <= ROOT_REFRESH_SECONDS:
+                return False
+            if mine is None:
+                roots.append({"projects_dir": pair[0], "account_file": pair[1],
+                              "last_seen": now})
+            else:
+                mine["last_seen"] = now
+            _write_roots(p, roots)
+        return True
+    except Exception:
+        return False
+
+
+def _expire_roots(p: Paths, now: float) -> None:
+    """Drop registry entries not seen for ``RETENTION_DAYS`` (under the lock)."""
+    cutoff = now - RETENTION_DAYS * 86400
+    if all(r["last_seen"] >= cutoff for r in read_roots(p)):
+        return
+    try:
+        with _FileLock(p.samples_lock):
+            roots = read_roots(p)
+            kept = [r for r in roots if r["last_seen"] >= cutoff]
+            if len(kept) != len(roots):
+                _write_roots(p, kept)
+    except OSError:
+        pass
+
+
+def scan_roots(p: Paths, now: float) -> List[Tuple[str, str]]:
+    """The roots a scan covers: ``[(projects_dir, account_file)]`` (section 2.7).
+
+    This process's pair plus every registered, unexpired pair, deduplicated by
+    ``realpath(projects_dir)``. Among duplicates the smallest ``projects_dir``
+    string wins, so the choice does not depend on who started the sync.
+    """
+    cutoff = now - RETENTION_DAYS * 86400
+    pairs = {_own_pair(p)}
+    for r in read_roots(p):
+        if r["last_seen"] >= cutoff:
+            pairs.add((r["projects_dir"], r["account_file"]))
+    best: Dict[str, Tuple[str, str]] = {}
+    for pair in sorted(pairs):
+        best.setdefault(os.path.realpath(pair[0]), pair)
+    return sorted(best.values())
+
+
+def _under(path: str, root: str) -> bool:
+    return path.startswith(root.rstrip(os.sep) + os.sep)
+
+
 # ── Scanner (architecture section 2.2) ──
 
 
@@ -665,6 +794,7 @@ def _line_boundary(path: str, size: int) -> int:
 
 
 def _housekeep(conn: sqlite3.Connection, p: Paths, now: float) -> None:
+    _expire_roots(p, now)
     # A seen row goes only once its whole bucket is past the 45-day guard, so a
     # re-read can never count a record whose row was just dropped.
     conn.execute("DELETE FROM seen WHERE bucket_start + ? <= ?",
@@ -691,7 +821,8 @@ def scan(now: Optional[float] = None, backfill_days: Optional[float] = None,
     (rows recorded unread at first sight and not read since), ``new``, ``read``,
     ``restarted``, ``messages`` (newly counted), ``buckets`` (touched),
     ``old_records``, ``removed`` (vanished files forgotten), ``errors``,
-    ``seconds`` and ``first`` (no earlier scan).
+    ``roots`` (transcript roots covered, section 2.7), ``seconds`` and ``first``
+    (no earlier scan).
 
     Known limitation: a file truncated in place and regrown past its old offset
     before the next scan is not detected (only a shrink or a new inode restarts).
@@ -702,7 +833,6 @@ def scan(now: Optional[float] = None, backfill_days: Optional[float] = None,
     horizon = now - days * 86400
     oldest = now - RETENTION_DAYS * 86400
     t0 = time.monotonic()
-    acct = account(p.claude_json)
     stats: Dict[str, Any] = {"files": 0, "new": 0, "read": 0, "restarted": 0, "messages": 0,
                              "buckets": 0, "old_records": 0, "removed": 0, "errors": 0}
     touched: Set[tuple] = set()
@@ -711,9 +841,19 @@ def scan(now: Optional[float] = None, backfill_days: Optional[float] = None,
         first = _meta_get(conn, "last_scan_at") is None
         known = {r[0]: r for r in conn.execute(
             "SELECT path, dev, ino, size, offset, kind, skipped FROM files")}
-        found = _discover(p.projects_dir)
-        if found is not None:
-            stats["files"] = len(found)
+        register_root(now, p)
+        roots = scan_roots(p, now)
+        stats["roots"] = len(roots)
+        listed: List[str] = []       # roots that were listed successfully
+        present: Set[str] = set()    # every file found under them
+        for projects_dir, account_file in roots:
+            found = _discover(projects_dir)
+            if found is None:
+                continue
+            listed.append(projects_dir)
+            present.update(path for path, _ in found)
+            acct = account(account_file)
+            stats["files"] += len(found)
             skips = []
             for path, kind in found:
                 row = known.get(path)
@@ -742,10 +882,15 @@ def scan(now: Optional[float] = None, backfill_days: Optional[float] = None,
                     _log(p, f"error scan: {path}: {type(exc).__name__}: {exc.strerror or exc}")
             if skips:
                 conn.executemany(_FILE_UPSERT_SQL, skips)
-            gone = set(known) - {path for path, _ in found}
-            if gone:
-                conn.executemany("DELETE FROM files WHERE path = ?", [(g,) for g in gone])
-                stats["removed"] = len(gone)
+        # Forgetting (rev 3): a tracked file goes only when it lies under a root
+        # listed in this scan and was not found there, or under no current root.
+        # A root that cannot be listed forgets none of its files.
+        gone = [path for path in known if path not in present and (
+            any(_under(path, r) for r in listed)
+            or not any(_under(path, r) for r, _ in roots))]
+        if gone:
+            conn.executemany("DELETE FROM files WHERE path = ?", [(g,) for g in gone])
+            stats["removed"] = len(gone)
         _housekeep(conn, p, now)
         stats["buckets"] = len(touched)
         tracked, skipped = conn.execute(
@@ -1308,9 +1453,12 @@ def _newest_sample_at(p: Paths) -> Optional[float]:
     try:
         with open(p.sampler_json, "r", encoding="utf-8") as f:
             gate = json.load(f)
-        written = gate.get("written_at") if isinstance(gate, dict) else None
-        if isinstance(written, (int, float)) and not isinstance(written, bool):
-            return float(written)
+        entries = gate.get("by_account_file") if isinstance(gate, dict) else None
+        stamps = [e["written_at"] for e in entries.values()
+                  if isinstance(e, dict) and isinstance(e.get("written_at"), (int, float))
+                  and not isinstance(e.get("written_at"), bool)] if isinstance(entries, dict) else []
+        if stamps:
+            return float(max(stamps))
     except (OSError, ValueError):
         pass
     try:
@@ -1354,15 +1502,38 @@ def status(now: Optional[float] = None, p: Optional[Paths] = None) -> Dict[str, 
         "mirror": {"cursor": None, "last_pull_at": None, "last_pull_result": None,
                    "last_pull_error": None},
         "newest_sample_age_seconds": None,
-        "sampler_installed": (os.path.isfile(os.path.join(p.statusline_dir, "limits_sampler.py"))
-                              and os.path.isfile(os.path.join(p.statusline_dir, "statusline.py"))),
+        "sampler_installed": any(
+            os.path.isfile(os.path.join(sl, "limits_sampler.py"))
+            and os.path.isfile(os.path.join(sl, "statusline.py"))
+            for sl in (os.path.join(os.path.expanduser("~"), ".claude", "statusline"),
+                       p.statusline_dir)),
+        "roots": [],
+        "roots_warning": None,
     }
+    roots = scan_roots(p, now)
+    d["roots"] = [{"projects_dir": pd, "account": account(af), "files_tracked": 0}
+                  for pd, af in roots]
+    cutoff = now - RETENTION_DAYS * 86400
+    by_real: Dict[str, Set[str]] = {}
+    for pd, af in {_own_pair(p)} | {(r["projects_dir"], r["account_file"])
+                                    for r in read_roots(p) if r["last_seen"] >= cutoff}:
+        by_real.setdefault(os.path.realpath(pd), set()).add(account(af))
+    shared = sorted(k for k, v in by_real.items() if len(v) > 1)
+    if shared:
+        d["roots_warning"] = (
+            "transcripts are shared between config dirs with different accounts"
+            f" ({len(shared)} shared dir{'s' if len(shared) > 1 else ''}); the account cannot be"
+            " told apart by root, so the scan uses one of them. Do not share or symlink projects/.")
     local = _open_existing(p.local_db)
     if local is not None:
         try:
             tracked, skipped = local.execute(
                 "SELECT COUNT(*), COALESCE(SUM(skipped), 0) FROM files").fetchone()
             d["files_tracked"], d["files_skipped_backfill"] = int(tracked), int(skipped)
+            paths_tracked = [r[0] for r in local.execute("SELECT path FROM files")]
+            for entry in d["roots"]:
+                entry["files_tracked"] = sum(1 for x in paths_tracked
+                                             if _under(x, entry["projects_dir"]))
             d["messages_seen"] = local.execute("SELECT COUNT(*) FROM seen").fetchone()[0]
             n, msgs, dirty = local.execute(
                 "SELECT COUNT(*), COALESCE(SUM(messages), 0), COALESCE(SUM(dirty), 0)"
@@ -1458,7 +1629,15 @@ def format_status(d: Dict[str, Any]) -> str:
         ("account", d["account"]),
         ("relay", relay_txt),
         ("state dir", d["state_dir"]),
-        ("transcripts", d["projects_dir"]),
+    ]
+    roots = d.get("roots") or [{"projects_dir": d["projects_dir"], "account": d["account"],
+                                "files_tracked": d["files_tracked"]}]
+    for r in roots:
+        rows.append(("transcripts", f"{r['projects_dir']} (account {r['account']},"
+                                    f" {r['files_tracked']} files tracked)"))
+    if d.get("roots_warning"):
+        rows.append(("warning", d["roots_warning"]))
+    rows += [
         ("files", f"{d['files_tracked']} tracked, {d['files_skipped_backfill']} skipped as older"
                   " than the backfill"),
         ("last scan", scan_txt),
@@ -1482,6 +1661,8 @@ def format_scan(s: Dict[str, Any]) -> str:
     txt = (f"scan: {s['tracked']} files tracked ({s['skipped_backfill']} skipped as older than"
            f" the backfill), {s['read']} read, {s['messages']} new messages in"
            f" {s['buckets']} buckets, {s['seconds']:.2f} s")
+    if s.get("roots", 1) > 1:
+        txt += f", {s['roots']} transcript roots"
     if s.get("errors"):
         txt += f", {s['errors']} unreadable files (see sync.log)"
     return txt

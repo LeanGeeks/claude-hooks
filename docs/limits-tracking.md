@@ -22,7 +22,8 @@ It is the installer feature `limits` (see [installer.md](installer.md)). The des
 7. [Reading the report](#reading-the-report)
 8. [Recipe WR-15: does a 1-hour cache write cost more?](#recipe-wr-15-does-a-1-hour-cache-write-cost-more)
 9. [Recipe WR-17: is there a peak window?](#recipe-wr-17-is-there-a-peak-window)
-10. [Troubleshooting](#troubleshooting)
+10. [A second subscription](#a-second-subscription)
+11. [Troubleshooting](#troubleshooting)
 
 ## What is measured and how
 
@@ -39,7 +40,9 @@ subscription sessions only. The sampler appends a sample to a local outbox when 
   (`cost.total_api_duration_ms` or `cost.total_cost_usd` grew). The second kind is marked `fresh`: its value
   is at most one refresh old.
 - A session's first refresh sets a baseline and writes nothing.
-- A machine-level gate drops a repeat of the same value within 5 minutes.
+- A gate drops a repeat of the same value within 5 minutes. It keeps one entry per account file, so two
+  subscriptions in use at once do not suppress each other (see
+  [A second subscription](#a-second-subscription)).
 - The meter has 0.1 % resolution, about 1000 steps per weekly window.
 
 The sampler never raises, prints nothing, and does not change the status line's output. It costs a few tenths
@@ -69,8 +72,8 @@ transcripts ──► local.sqlite (buckets) ─┴─ push ─► relay tables 
 ```
 
 - **Local state** lives in `~/.local/state/claude-limits/`: `samples.jsonl` (the outbox), `local.sqlite`
-  (scanner state and buckets), `mirror.sqlite` (the copy the report reads), `sync.log`, and small gate and
-  lock files. The installer never creates or deletes this directory.
+  (scanner state and buckets), `mirror.sqlite` (the copy the report reads), `sync.log`, `roots.json` (the
+  transcript directories this machine knows, one per config dir), and small gate and lock files. The installer never creates or deletes this directory.
 - **Relay tables.** `push` sends samples and changed buckets to the relay with the installation token that the
   `telegram` feature wrote to `~/.config/claude-tg-relay/config.toml` (`server_url`, `installation_token`).
   Pushes are idempotent, so retries and replays are harmless. A machine that is offline loses nothing: the
@@ -113,10 +116,12 @@ claude-limits status [--json]
 ```
 
 Shows the machine id, the account hash, the relay host (never the token), the state directory, how many
-transcript files are tracked and skipped, the last scan, messages and buckets seen, the outbox backlog, the
+transcript files are tracked and skipped (one line per transcript directory, with its account hash and file
+count), the last scan, messages and buckets seen, the outbox backlog, the
 last push result and last error, the mirror cursor and last pull, the age of the newest local sample, and
-whether `limits_sampler.py` is installed next to the installed `statusline.py`. `--json` is the same in
-machine-readable form.
+whether `limits_sampler.py` is installed next to the installed `statusline.py` (in `~/.claude/statusline` or
+in the current config dir's own `statusline`). `--json` is the same in machine-readable form; it adds `roots`
+(and `roots_warning` when it applies) and keeps every earlier key.
 
 ```
 machine        h02
@@ -205,6 +210,7 @@ Only these fields leave a machine.
   and the counts (`messages`, `input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h`,
   `cache_write_other`, `web_searches`).
 - `session_key` and `account` are the first 12 hex digits of a SHA-256 of the session id and the account UUID.
+  The account UUID is read from the `.claude.json` of the config dir the transcript or session belongs to.
   `project` is a directory's basename; for a worktree it is the basename of the repository.
 
 The client builds each row field by field and never copies a record. The relay rejects any extra field.
@@ -353,6 +359,73 @@ Whether anything like that applies to the weekly meter is what the `peak` fit te
 - Weekly windows reset at fixed times, and the report only builds intervals inside one window, so a reset
   mid-day removes that day's boundary-crossing intervals; this costs data, not accuracy.
 
+## A second subscription
+
+Use this when you run a second Claude subscription next to the default one. Each subscription keeps its own
+`.claude.json`, credentials and `projects/` inside its config dir, so the config dir tells the two accounts
+apart. Samples and token buckets are then tagged with each dir's own account hash.
+
+1. **The profile.** Add a profile to `~/.claude/profiles.toml` that sets `CLAUDE_CONFIG_DIR`:
+
+   ```toml
+   [profile.claude-b]
+   CLAUDE_CONFIG_DIR = "/home/you/.claude-b"
+   ```
+
+   Use an absolute path. Profile values are not shell-expanded: `~` and `$HOME` stay literal, and only
+   `${name}` references to `[vars]` are resolved. Open a new shell; the profile name becomes a command.
+
+2. **First run.** Start `claude-b` once and `/login` with the second account. This creates
+   `/home/you/.claude-b/.claude.json`, which holds the account.
+
+3. **The status line.** Give that dir a `settings.json` with the same `statusLine` entry the installer writes
+   for `~/.claude/settings.json`. It can point at the shared install:
+
+   ```json
+   {
+     "statusLine": {
+       "type": "command",
+       "command": "python3 /home/you/.claude/statusline/statusline.py",
+       "refreshInterval": 30
+     }
+   }
+   ```
+
+   The sampler runs from `~/.claude/statusline` for any config dir, or from a `statusline/` inside the config
+   dir itself. The repository copy stays inert.
+
+4. **Check it.** `claude-limits status` should list a `transcripts` line for each dir, with its account hash:
+
+   ```
+   transcripts    /home/you/.claude/projects (account 9355d6858c75, 1456 files tracked)
+   transcripts    /home/you/.claude-b/projects (account 41c0e7aa2d90, 12 files tracked)
+   ```
+
+   The second line appears after the second dir's session has refreshed its status line once, and its file
+   count after the next `claude-limits sync`. `sampler  installed next to statusline.py` holds for either
+   location.
+
+5. **Reporting.** `claude-limits report --account <id>` reports one subscription at a time. Accounts are never
+   pooled, because each has its own meter. The coverage block lists both.
+
+How it works: each session registers its transcript dir and account file in `roots.json` in the state dir
+(at most once a day). Every scan covers this process's own dir plus the registered ones, tags each with its
+own account, and forgets a file only when its dir was listed and no longer has it, or when no known dir
+contains it. An entry not seen for 45 days is dropped.
+
+Limits:
+
+- **Do not share or symlink `projects/` between config dirs.** The same transcripts would then belong to two
+  accounts. The scan counts them once, under one of the accounts, and `claude-limits status` prints a warning.
+- **`/login` switching inside one config dir** is attributed at scan time: a switch mis-tags only the
+  transcript lines not yet scanned when it happened, and sessions left running across the switch. Syncs run
+  at most every 5 minutes while a session is active. Use a separate config dir per subscription to avoid it.
+- **A profile that uses `CLAUDE_CODE_OAUTH_TOKEN`** is not supported: its `.claude.json` does not describe the
+  token's account.
+- **A rarely used subscription** seldom reaches the fit thresholds (3 UTC days and 24 used intervals with a
+  positive meter change). Expect the coverage block and the window-to-date numbers, and "insufficient data"
+  for the fits, until it has been used more.
+
 ## Troubleshooting
 
 **The report is empty, or every number says "insufficient data".** Read the coverage block first.
@@ -380,7 +453,8 @@ or claude.ai is draining the meter. `alpha` absorbs it.
 **A second account.** Samples and buckets carry an account hash, and the report uses one account only: by
 default, the one with the most samples. The coverage block lists every account it saw and flags more than one.
 Choose with `--account <hash>`; `claude-limits status` prints this machine's own hash. Mixing accounts would
-mix two different meters, which is why they are never pooled.
+mix two different meters, which is why they are never pooled. To track a second subscription on purpose, see
+[A second subscription](#a-second-subscription).
 
 **A stale outbox.** `claude-limits status` shows "outbox N lines, N bytes pending", the last push result and
 the last error. Pending lines that do not shrink mean push is failing.
@@ -397,7 +471,8 @@ the last error. Pending lines that do not shrink mean push is failing.
 
 **`sampler        not installed` in `status`.** `limits_sampler.py` is not next to the installed `statusline.py`.
 Re-run `./install.sh --yes --with limits`. The copy in the repository is deliberately inert; it is active only
-in `~/.claude/statusline/` (or `$CLAUDE_CONFIG_DIR/statusline/`), or when `CLAUDE_LIMITS_STATE_DIR` is set.
+in `~/.claude/statusline/` or, with `CLAUDE_CONFIG_DIR` set, `$CLAUDE_CONFIG_DIR/statusline/`, or when
+`CLAUDE_LIMITS_STATE_DIR` is set.
 
 **`claude-limits: command not found`.** `~/.local/bin` was missing or not on `PATH` at install time. Run
 `~/.claude/bin/claude-limits`, or fix `PATH` and re-run the install.

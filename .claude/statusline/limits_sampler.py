@@ -6,7 +6,8 @@ subscription session. It records changes of the account-wide plan meter
 
 Stdlib only. Never raises, prints nothing. The repo copy is inert: it writes
 nothing unless ``CLAUDE_LIMITS_STATE_DIR`` is set or this file is the
-installed statusline copy (``$CLAUDE_CONFIG_DIR`` or ``~/.claude`` + ``/statusline``).
+installed statusline copy: ``~/.claude/statusline`` or, with
+``CLAUDE_CONFIG_DIR`` set, ``$CLAUDE_CONFIG_DIR/statusline`` (architecture 2, rev 3).
 """
 
 import hashlib
@@ -24,16 +25,23 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
 
 GATE_SECONDS = 300
 SYNC_INTERVAL_SECONDS = 300
+ROOT_REFRESH_SECONDS = 86400
 
 
 def _is_installed_copy(file: str = __file__) -> bool:
-    """Architecture 2 (rev 2): this file is the installed statusline copy."""
+    """Architecture 2 (rev 3): this file is an installed statusline copy.
+
+    Accepted: ``~/.claude/statusline`` and, with ``CLAUDE_CONFIG_DIR`` set, also
+    ``$CLAUDE_CONFIG_DIR/statusline`` (a second config dir may point its
+    ``statusLine`` at the shared install).
+    """
     try:
+        here = os.path.realpath(os.path.dirname(file))
+        installed = [os.path.join(os.path.expanduser("~"), ".claude", "statusline")]
         cfg = os.environ.get("CLAUDE_CONFIG_DIR")
-        base = cfg if cfg else os.path.join(os.path.expanduser("~"), ".claude")
-        installed = os.path.join(base, "statusline")
-        return (os.path.realpath(os.path.dirname(file))
-                == os.path.realpath(installed))
+        if cfg:
+            installed.append(os.path.join(cfg, "statusline"))
+        return any(here == os.path.realpath(d) for d in installed)
     except Exception:
         return False
 
@@ -58,12 +66,28 @@ def _machine() -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "", name)[:64] or "unknown"
 
 
-def _account() -> str:
+def _account_file() -> str:
+    """This process's account file (same rules as ``limits_lib.paths()``)."""
     path = os.environ.get("CLAUDE_LIMITS_CLAUDE_JSON")
     if not path:
         cfg = os.environ.get("CLAUDE_CONFIG_DIR")
         path = (os.path.join(cfg, ".claude.json") if cfg
                 else os.path.join(os.path.expanduser("~"), ".claude.json"))
+    return os.path.abspath(path)
+
+
+def _projects_dir() -> str:
+    """This process's transcript root (same rules as ``limits_lib.paths()``)."""
+    path = os.environ.get("CLAUDE_LIMITS_PROJECTS_DIR")
+    if not path:
+        cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+        base = cfg if cfg else os.path.join(os.path.expanduser("~"), ".claude")
+        path = os.path.join(base, "projects")
+    return os.path.abspath(path)
+
+
+def _account() -> str:
+    path = _account_file()
     try:
         with open(path, "r", encoding="utf-8") as f:
             uuid = json.load(f)["oauthAccount"]["accountUuid"]
@@ -171,11 +195,15 @@ def _record(state: str, key: str, values: list, mark: list, version: Any,
         return
 
     os.makedirs(state, exist_ok=True)
+    afile = _account_file()
+    gate_path = os.path.join(state, "sampler.json")
     with _Lock(state):
-        # Gate read, append and gate rewrite are one critical section.
-        gate = _read_json(os.path.join(state, "sampler.json"))
-        if isinstance(gate, dict) and gate.get("values") == values:
-            written = _num(gate.get("written_at"))
+        # Gate read, append and gate rewrite are one critical section. The
+        # gate has one entry per account file; it never reads the file itself.
+        by_file = _gate_entries(_read_json(gate_path))
+        entry = by_file.get(afile)
+        if isinstance(entry, dict) and entry.get("values") == values:
+            written = _num(entry.get("written_at"))
             if written is not None and now - written < GATE_SECONDS:
                 return
 
@@ -195,8 +223,59 @@ def _record(state: str, key: str, values: list, mark: list, version: Any,
             "cc_version": version if isinstance(version, str) else None,
         }
         _append_sample(state, line)
-        _write_json_atomic(os.path.join(state, "sampler.json"),
-                           {"values": values, "written_at": now})
+        by_file[afile] = {"values": values, "written_at": now}
+        _write_json_atomic(gate_path, {"by_account_file": by_file})
+
+
+def _gate_entries(gate: Any) -> dict:
+    """The per-account-file entries; an old-format or corrupt file reads as empty."""
+    if isinstance(gate, dict) and isinstance(gate.get("by_account_file"), dict):
+        return dict(gate["by_account_file"])
+    return {}
+
+
+def _roots_list(data: Any) -> list:
+    """The valid entries of a ``roots.json`` document (corrupt reads as empty)."""
+    out = []
+    if isinstance(data, dict) and isinstance(data.get("roots"), list):
+        for r in data["roots"]:
+            if (isinstance(r, dict) and isinstance(r.get("projects_dir"), str)
+                    and isinstance(r.get("account_file"), str)
+                    and _num(r.get("last_seen")) is not None):
+                out.append(r)
+    return out
+
+
+def _find_root(roots: list, pair: tuple) -> Optional[dict]:
+    for r in roots:
+        if (r["projects_dir"], r["account_file"]) == pair:
+            return r
+    return None
+
+
+def _register_root(state: str, now: float) -> None:
+    """Step 7 (architecture 2.7): make sure ``roots.json`` holds this process's pair.
+
+    Writes only when the pair is missing or its ``last_seen`` is over a day old.
+    The common case is one small read. The write re-reads inside the lock.
+    """
+    path = os.path.join(state, "roots.json")
+    pair = (_projects_dir(), _account_file())
+    mine = _find_root(_roots_list(_read_json(path)), pair)
+    if mine is not None and now - _num(mine["last_seen"]) <= ROOT_REFRESH_SECONDS:
+        return
+    os.makedirs(state, exist_ok=True)
+    with _Lock(state):
+        roots = _roots_list(_read_json(path))
+        mine = _find_root(roots, pair)
+        if mine is not None and now - _num(mine["last_seen"]) <= ROOT_REFRESH_SECONDS:
+            return
+        if mine is None:
+            roots.append({"projects_dir": pair[0], "account_file": pair[1],
+                          "last_seen": now})
+        else:
+            mine["last_seen"] = now
+        _write_json_atomic(path, {"roots": roots})
 
 
 def _maybe_spawn(state: str, now: float) -> None:
@@ -234,7 +313,15 @@ def observe(status_input: Any, provider: str, billing: str,
         if provider != "claude" or billing != "subscription":
             return
         state = _state_dir()
-        if state is None or not isinstance(status_input, dict):
+        if state is None:
+            return
+        if now is None:
+            now = time.time()
+        try:
+            _register_root(state, now)   # before the rate_limits check
+        except Exception:
+            pass
+        if not isinstance(status_input, dict):
             return
         rl = status_input.get("rate_limits")
         if not isinstance(rl, dict):
@@ -253,8 +340,6 @@ def observe(status_input: Any, provider: str, billing: str,
             cost = {}
         mark = [_num(cost.get("total_api_duration_ms")),
                 _num(cost.get("total_cost_usd"))]
-        if now is None:
-            now = time.time()
         try:
             _record(state, key, values, mark, status_input.get("version"), now)
         except Exception:

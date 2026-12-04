@@ -19,6 +19,7 @@ Run this module alone:
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -354,9 +355,14 @@ class TestInstalledSamplerIsActive(LimitsInstallerTest):
         b2 = self.run_statusline(2500, stub)
         self.assertEqual((b1.returncode, b2.returncode), (0, 0), b1.stderr + b2.stderr)
         self.assertTrue((state / "samples.jsonl").exists(), "control: with it, a sample is written")
-        # the status line itself is identical either way
-        self.assertEqual(a1.stdout, b1.stdout)
-        self.assertEqual(a2.stdout, b2.stdout)
+        # The status line itself is identical either way. The reset countdowns read the real clock
+        # against fixed resets_at values, so a1 and b1 can straddle a minute tick: mask the clock
+        # readings only (h:mm and "in Nd"), and compare everything else exactly.
+        def steady(out: str) -> str:
+            return re.sub(r"\b\d+d\b", "<d>", re.sub(r"\b\d+:\d{2}\b", "<h:mm>", out))
+
+        self.assertEqual(steady(a1.stdout), steady(b1.stdout))
+        self.assertEqual(steady(a2.stdout), steady(b2.stdout))
 
 
 if __name__ == "__main__":

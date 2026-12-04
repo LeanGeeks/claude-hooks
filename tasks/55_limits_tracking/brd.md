@@ -132,6 +132,9 @@ as Phase 0 in [state.md](./state.md).
 - **D7 — Identity.**
   - `machine` is the hostname, overridable.
   - `account` is the first 12 hex digits of `sha256(accountUuid)`.
+    - For tokens, `accountUuid` is read from the account file of the transcript's config dir.
+    - For samples, it is read from the account file of the session's config dir.
+    - This was the default config dir only until rev 3 (55-08, architecture §2.7).
   - `session_key` is the first 12 hex digits of `sha256(session_id)`, as the statusline's diagnostics already
     do.
   - `project` is the basename of the session's `cwd`. For a worktree under `<repo>/.claude/worktrees/<name>`

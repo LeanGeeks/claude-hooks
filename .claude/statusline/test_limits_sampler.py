@@ -130,6 +130,12 @@ class TestBaselineAndClassification(Base):
 
 
 class TestFields(Base):
+    def assertNoSampleState(self):
+        # Rev 3: the root registry is written before the rate_limits check, so the
+        # state dir may exist; nothing else may be in it.
+        names = set(os.listdir(self.state)) if os.path.isdir(self.state) else set()
+        self.assertLessEqual(names, {"roots.json", "samples.lock"})
+
     def _two(self, p1, p2):
         self.obs(p1, T0)
         self.obs(p2, T0 + 30)
@@ -147,21 +153,21 @@ class TestFields(Base):
         del p["rate_limits"]
         self.obs(p, T0)
         self.obs(p, T0 + 30)
-        self.assertFalse(os.path.exists(self.state))
+        self.assertNoSampleState()
 
     def test_missing_session_id_inert(self):
         self.obs(payload(sid=None), T0)
         self.obs(payload(sid=None, api_ms=9), T0 + 30)
-        self.assertFalse(os.path.exists(self.state))
+        self.assertNoSampleState()
 
     def test_non_numeric_pcts_inert(self):
         p = payload(five="x", seven="y")
         self.obs(p, T0)
         self.obs(p, T0 + 30)
-        self.assertFalse(os.path.exists(self.state))
+        self.assertNoSampleState()
         p = payload(five=True, seven=None)
         self.obs(p, T0)
-        self.assertFalse(os.path.exists(self.state))
+        self.assertNoSampleState()
 
     def test_inert_for_other_provider_or_billing(self):
         ls.observe(payload(), "glm", "subscription", now=T0)
@@ -306,7 +312,8 @@ class TestLocation(Base):
             with mock.patch.dict(os.environ, {"HOME": home,
                                               "CLAUDE_CONFIG_DIR": os.path.join(home, "cfg")}):
                 self.assertTrue(ls._is_installed_copy(f))
-                self.assertFalse(ls._is_installed_copy(g))
+                # Rev 3: the shared install is accepted too (second config dir).
+                self.assertTrue(ls._is_installed_copy(g))
 
     def test_symlinked_dir_compares_by_realpath(self):
         with tempfile.TemporaryDirectory() as home:
@@ -350,6 +357,24 @@ class TestLocation(Base):
             path = self.run_copy(home, "cfg/statusline", {"CLAUDE_CONFIG_DIR": cfg})
             self.assertTrue(os.path.exists(path))
 
+    def test_shared_install_active_under_config_dir(self):
+        # Rev 3: a second config dir whose statusLine points at ~/.claude/statusline.
+        with tempfile.TemporaryDirectory() as home:
+            cfg = os.path.join(home, "B")
+            path = self.run_copy(home, ".claude/statusline", {"CLAUDE_CONFIG_DIR": cfg})
+            self.assertTrue(os.path.exists(path))
+
+    def test_config_dir_own_install_active_under_temp_home(self):
+        with tempfile.TemporaryDirectory() as home:
+            cfg = os.path.join(home, "B")
+            path = self.run_copy(home, "B/statusline", {"CLAUDE_CONFIG_DIR": cfg})
+            self.assertTrue(os.path.exists(path))
+
+    def test_copy_in_another_config_dir_is_inert(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.run_copy(home, "C/statusline", {"CLAUDE_CONFIG_DIR": os.path.join(home, "B")})
+            self.assertFalse(os.path.exists(os.path.join(home, ".local")))
+
 
 class TestLockedGate(Base):
     def test_gate_read_append_and_write_are_under_the_lock(self):
@@ -378,6 +403,36 @@ class TestLockedGate(Base):
         i = events.index("lock")
         self.assertEqual(events[i:i + 5], ["lock", "gate-read", "append", "gate-write", "unlock"])
         self.assertEqual(len(self.lines()), 1)
+
+
+class TestLockedRegistry(Base):
+    def test_registry_read_and_write_are_under_the_lock(self):
+        # Same ordering check as the gate test: the lock spans the fresh read
+        # and the atomic write of roots.json.
+        events = []
+        real_read, real_write = ls._read_json, ls._write_json_atomic
+
+        class L(ls._Lock):
+            def __enter__(s):
+                events.append("lock"); return super().__enter__()
+            def __exit__(s, *a):
+                events.append("unlock"); return super().__exit__(*a)
+
+        def rd(path):
+            if path.endswith("roots.json"): events.append("roots-read")
+            return real_read(path)
+
+        def wr(path, d):
+            if path.endswith("roots.json"): events.append("roots-write")
+            return real_write(path, d)
+
+        with mock.patch.object(ls, "_Lock", L), mock.patch.object(ls, "_read_json", rd), \
+                mock.patch.object(ls, "_write_json_atomic", wr):
+            ls._register_root(self.state, T0)
+        self.assertIn("lock", events)
+        i = events.index("lock")
+        self.assertEqual(events[i:i + 4], ["lock", "roots-read", "roots-write", "unlock"])
+        self.assertTrue(os.path.exists(os.path.join(self.state, "roots.json")))
 
 
 class TestSpawn(Base):
@@ -450,6 +505,17 @@ class TestInertRepoCopy(Base):
             self.assertEqual(leaked, [])
             self.assertFalse(os.path.exists(os.path.join(home, ".local", "state", "claude-limits")))
 
+    def test_repo_copy_writes_nothing_with_config_dir(self):
+        with tempfile.TemporaryDirectory() as home:
+            cfg = os.path.join(home, "B")
+            os.makedirs(os.path.join(cfg, "statusline"))   # an installed dir that is not this file
+            for _ in range(2):
+                r = self.run_sl(home, {"CLAUDE_CONFIG_DIR": cfg})
+                self.assertEqual(r.returncode, 0)
+            leaked = [os.path.join(r_, f) for r_, _, fs in os.walk(home) for f in fs]
+            self.assertEqual(leaked, [])
+            self.assertFalse(os.path.exists(os.path.join(home, ".local")))
+
     def test_output_byte_identical(self):
         with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as st:
             off = self.run_sl(home, {})
@@ -513,15 +579,194 @@ class TestErrorsSwallowed(Base):
         self.assertEqual(r.stderr, "")
 
 
+def _two_account_files(case):
+    """Two account files (A, B) with different accounts, under the case's temp dir."""
+    files = []
+    for name, uuid in (("a.json", "uuid-A"), ("b.json", "uuid-B")):
+        path = os.path.join(case.tmp.name, name)
+        with open(path, "w") as f:
+            json.dump({"oauthAccount": {"accountUuid": uuid}}, f)
+        files.append(path)
+    return files
+
+
+class TestGatePerAccountFile(Base):
+    def switch(self, path):
+        os.environ["CLAUDE_LIMITS_CLAUDE_JSON"] = path
+
+    def gate(self):
+        with open(os.path.join(self.state, "sampler.json")) as f:
+            return json.load(f)
+
+    def test_two_account_files_same_values_both_sampled(self):
+        a, b = _two_account_files(self)
+        for path, sid in ((a, "a"), (b, "b")):
+            self.switch(path)
+            self.obs(payload(sid=sid, api_ms=1), T0)
+        for path, sid in ((a, "a"), (b, "b")):
+            self.switch(path)
+            self.obs(payload(sid=sid, api_ms=2), T0 + 10)
+        rows = self.lines()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len({r["account"] for r in rows}), 2)
+        self.assertEqual(set(self.gate()), {"by_account_file"})
+        self.assertEqual(set(self.gate()["by_account_file"]), {a, b})
+
+    def test_alternating_values_then_identical_refresh_is_suppressed(self):
+        a, b = _two_account_files(self)
+        for path, sid in ((a, "a"), (b, "b")):
+            self.switch(path)
+            self.obs(payload(sid=sid, seven=10.0), T0)
+        self.switch(a)
+        self.obs(payload(sid="a", seven=11.0), T0 + 10)    # A: 11
+        self.switch(b)
+        self.obs(payload(sid="b", seven=22.0), T0 + 20)    # B: 22
+        self.assertEqual(len(self.lines()), 2)
+        self.switch(a)
+        self.obs(payload(sid="a", seven=11.0, api_ms=2000), T0 + 30)   # identical refresh from A
+        self.switch(b)
+        self.obs(payload(sid="b", seven=22.0, api_ms=2000), T0 + 40)   # identical refresh from B
+        self.assertEqual(len(self.lines()), 2)
+        self.assertEqual(set(self.gate()["by_account_file"]), {a, b})
+
+    def test_rewriting_one_entry_keeps_the_others(self):
+        a, b = _two_account_files(self)
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "sampler.json"), "w") as f:
+            json.dump({"by_account_file": {b: {"values": [1, 2, 3, 4], "written_at": 5}}}, f)
+        self.switch(a)
+        self.obs(payload(), T0)
+        self.obs(payload(api_ms=2000), T0 + 30)
+        entries = self.gate()["by_account_file"]
+        self.assertEqual(entries[b], {"values": [1, 2, 3, 4], "written_at": 5})
+        self.assertEqual(entries[a]["written_at"], T0 + 30)
+
+    def test_old_format_reads_as_empty(self):
+        self.assertEqual(ls._gate_entries({"values": [12.0, 1, 41.3, 2], "written_at": T0}), {})
+        os.makedirs(self.state)
+        with open(os.path.join(self.state, "sampler.json"), "w") as f:
+            json.dump({"values": [12.0, 1796600000, 41.3, 1796688000], "written_at": T0 + 25}, f)
+        self.obs(payload(), T0)
+        self.obs(payload(api_ms=2000), T0 + 30)       # same values, within 300 s of the old entry
+        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(set(self.gate()), {"by_account_file"})
+
+    def test_corrupt_or_odd_gate_is_swallowed(self):
+        for junk in ("\x00garbage", "[]", json.dumps({"by_account_file": [1]}), "null"):
+            with self.subTest(junk=junk):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                os.environ["CLAUDE_LIMITS_STATE_DIR"] = os.path.join(tmp.name, "s")
+                os.makedirs(os.environ["CLAUDE_LIMITS_STATE_DIR"])
+                with open(os.path.join(os.environ["CLAUDE_LIMITS_STATE_DIR"], "sampler.json"), "w") as f:
+                    f.write(junk)
+                self.state = os.environ["CLAUDE_LIMITS_STATE_DIR"]
+                self.obs(payload(), T0)
+                self.obs(payload(api_ms=2000), T0 + 30)
+                self.assertEqual(len(self.lines()), 1)
+
+    def test_gate_does_not_read_the_account_file(self):
+        # A suppressed refresh must not open .claude.json (225 KB on h02).
+        self.obs(payload(), T0)
+        self.obs(payload(api_ms=2000), T0 + 30)
+        real_open = open
+        opened = []
+        def spy(path, *a, **k):
+            opened.append(str(path))
+            return real_open(path, *a, **k)
+        with mock.patch("builtins.open", spy):
+            self.obs(payload(api_ms=3000), T0 + 60)
+        self.assertEqual(len(self.lines()), 1)
+        self.assertNotIn(self.claude_json, opened)
+
+
+class TestRootRegistration(Base):
+    def setUp(self):
+        super().setUp()
+        self.projects = os.path.join(self.tmp.name, "projects")
+        os.environ["CLAUDE_LIMITS_PROJECTS_DIR"] = self.projects
+        self.roots_path = os.path.join(self.state, "roots.json")
+
+    def roots(self):
+        with open(self.roots_path) as f:
+            return json.load(f)["roots"]
+
+    def test_first_refresh_without_rate_limits_registers_the_pair(self):
+        p = payload()
+        del p["rate_limits"]
+        self.obs(p, T0)
+        self.assertEqual(self.roots(), [{"projects_dir": self.projects,
+                                         "account_file": self.claude_json, "last_seen": T0}])
+        self.assertEqual(self.lines(), [])
+
+    def test_paths_follow_config_dir_without_overrides(self):
+        cfg = os.path.join(self.tmp.name, "B")
+        del os.environ["CLAUDE_LIMITS_PROJECTS_DIR"]
+        del os.environ["CLAUDE_LIMITS_CLAUDE_JSON"]
+        os.environ["CLAUDE_CONFIG_DIR"] = cfg
+        self.obs(payload(), T0)
+        self.assertEqual(self.roots()[0]["projects_dir"], os.path.join(cfg, "projects"))
+        self.assertEqual(self.roots()[0]["account_file"], os.path.join(cfg, ".claude.json"))
+
+    def test_second_refresh_within_a_day_does_not_rewrite(self):
+        self.obs(payload(), T0)
+        m = os.stat(self.roots_path).st_mtime_ns
+        os.utime(self.roots_path, ns=(m - 10**9, m - 10**9))
+        before = os.stat(self.roots_path).st_mtime_ns
+        self.obs(payload(api_ms=2), T0 + 86400 - 1)
+        self.assertEqual(os.stat(self.roots_path).st_mtime_ns, before)
+        self.assertEqual(self.roots()[0]["last_seen"], T0)
+
+    def test_after_a_day_last_seen_is_refreshed(self):
+        self.obs(payload(), T0)
+        self.obs(payload(api_ms=2), T0 + 86400 + 1)
+        self.assertEqual(len(self.roots()), 1)
+        self.assertEqual(self.roots()[0]["last_seen"], T0 + 86401)
+
+    def test_two_pairs_back_to_back_both_survive(self):
+        a, b = _two_account_files(self)
+        os.environ["CLAUDE_LIMITS_CLAUDE_JSON"] = a
+        self.obs(payload(sid="a"), T0)
+        os.environ["CLAUDE_LIMITS_CLAUDE_JSON"] = b
+        os.environ["CLAUDE_LIMITS_PROJECTS_DIR"] = self.projects + "-b"
+        self.obs(payload(sid="b"), T0 + 1)
+        self.assertEqual({(r["projects_dir"], r["account_file"]) for r in self.roots()},
+                         {(self.projects, a), (self.projects + "-b", b)})
+
+    def test_corrupt_registry_is_rewritten_and_raises_nothing(self):
+        for junk in ("\x00garbage", "[]", json.dumps({"roots": "x"}),
+                     json.dumps({"roots": [{"projects_dir": 1}]})):
+            with self.subTest(junk=junk):
+                os.makedirs(self.state, exist_ok=True)
+                with open(self.roots_path, "w") as f:
+                    f.write(junk)
+                self.obs(payload(), T0)
+                self.assertEqual([r["projects_dir"] for r in self.roots()], [self.projects])
+
+    def test_unwritable_state_dir_raises_nothing(self):
+        blocker = os.path.join(self.tmp.name, "file")
+        open(blocker, "w").close()
+        os.environ["CLAUDE_LIMITS_STATE_DIR"] = os.path.join(blocker, "sub")
+        self.obs(payload(), T0)
+
+    def test_roots_registered_before_the_session_check_but_not_for_other_providers(self):
+        ls.observe(payload(), "claude", "api", now=T0)
+        ls.observe(payload(), "glm", "subscription", now=T0)
+        self.assertFalse(os.path.exists(self.roots_path))
+        ls.observe("not a dict", "claude", "subscription", now=T0)   # never raises
+
+
 class TestBudget(Base):
     N = 1000
     BOUND_MS = 10.0   # generous; the spec target is 2 ms / 5 ms, measured and printed below
 
     def test_common_case_budget(self):
+        # The registry is present: roots.json is read on every call (rev 3).
         stamp_dir = self.state
         os.makedirs(stamp_dir)
         open(os.path.join(stamp_dir, "sync.stamp"), "w").close()
         self.obs(payload(), time.time())
+        self.assertTrue(os.path.exists(os.path.join(self.state, "roots.json")))
         p = payload()
         start = time.perf_counter()
         for i in range(self.N):

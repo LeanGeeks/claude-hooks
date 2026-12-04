@@ -17,6 +17,7 @@ epic is 55.
 | 55-05 | [Installer feature `limits` + operator guide](./55-05-installer-and-docs_sonnet.md) | done | 55-02, 55-03, 55-04 | |
 | 55-06 | [Deploy the relay, install on h02](./55-06-deploy-and-install-h02.md) | done | 55-01..55-05 | **Orchestrator.** The relay redeploy needs operator consent (3 users). |
 | 55-07 | [Install on the other machines](./55-07-other-machines_human.md) | todo | 55-06 | **human** (operator). Does not block the verdict. |
+| 55-08 | [A second subscription in its own config dir](./55-08-second-config-dir_sonnet.md) | done | 55-06 | Architecture rev 3 (§2.7). Orchestrator installs on h02 after the commit. |
 
 ## Phase 0 — decisions locked before any task agent
 
@@ -216,3 +217,55 @@ transport are yours"):
        session; no test wrote there.
 - **55-07 (other machines) is with the operator.** It does not block the verdict. The report-back is in
   `tasks/55_limits_tracking.md`.
+- **2026-12-04 — 55-08 cut** at the operator's request. They sometimes use a second Claude subscription:
+  until now by `/logout` + `/login`, from now on through a `CLAUDE_CONFIG_DIR` profile.
+  - Architecture rev 3: §2 inert rule, §2.1 steps 5 and 7, §2.2 steps 1 and 4, §2.6, a new §2.7, §9. brd D7
+    amended.
+  - **Checked in the 2.1.336 bundle.** `.claude.json` and `.credentials.json` live in `$CLAUDE_CONFIG_DIR`
+    when it is set. The status-line payload has no account field, so the config dir is the account signal.
+  - **Found while scoping.**
+    - `scan()` forgets every tracked file outside its single root.
+    - The rev-2 inert rule disables the shared install under `CLAUDE_CONFIG_DIR`.
+    - The machine gate is one entry for the whole machine.
+  - **Not built:** per-session account records for in-dir `/login` switching, and `CLAUDE_CODE_OAUTH_TOKEN`
+    profiles (opportunities.md).
+  - 55-08 in progress. Implementer (sonnet) spawned.
+- **2026-12-04 — 55-08 implemented.**
+  - Hooks 3471 → 3487 OK (skipped=4).
+  - Statusline 247 → 265. 3 failures are reported in `test_ccr_quota` (1) and `test_glm_quota` (2), all
+    "PEAK HOURS". The implementer believes they are time-of-day dependent and unrelated, but did not show it.
+    The reviewer is told to settle this against HEAD in a temp extract.
+  - Sampler budget: common 0.029 ms/call, write 0.24 ms/call.
+  - The implementer reports no deviations from §2.7. Reviewer (sonnet) spawned.
+- **2026-12-04 — 55-08 review 1: PASS, 2 MEDIUM and 2 LOW.**
+  - **M1 and M2:** the registry write's lock, and the lib's re-read inside it, were not pinned by tests. Three
+    mutants survived. Ruling: fix (test-only).
+  - **L1 (accepted, spec rule).** A lost `roots.json` plus a scan from another root forgets the default root's
+    files. The `seen` table makes the re-read harmless.
+  - **L2 (accepted).** The diffstat gap is the orchestrator's own state.md log entry, written after the
+    implementer's report.
+  - **The 3 statusline failures are pre-existing and not ours.** HEAD's extract fails identically in the z.ai
+    peak window, Mon–Fri 06:00–10:00 UTC (`zai_peak_state` in `statusline.py`, unpinned clock). Recorded in
+    opportunities.md.
+  - Every other mutant was killed: forgetting, dedupe, expiry, gate key, old-format gate, inert rule, and
+    registration order.
+  - Fixer (sonnet) spawned.
+- **2026-12-04 — 55-08 done.**
+  - **Fix.** 3 tests were added:
+    - `test_register_root_blocks_while_samples_lock_is_held`;
+    - `test_register_root_rereads_the_registry_inside_the_lock`;
+    - `TestLockedRegistry.test_registry_read_and_write_are_under_the_lock`.
+
+    The three surviving mutants are now killed by name. No production change.
+  - **No second review.** The fix is test-only and mutation-proven (as with 55-03 fix 2 and 55-05).
+  - **Suites.**
+    - Lib 82 OK; sampler 61 OK.
+    - Statusline: 265 tests, with only the 3 known peak-window failures.
+    - Hooks: 3489, with 1 failure, `test_installer_limits.test_without_the_sampler_next_to_it_the_statusline_writes_no_state`.
+  - **That failure is a 55-05 test flake.** The test compares status-line output from runs about 1 s apart.
+    The output holds reset countdowns from the real clock against fixed `resets_at`, so the runs can straddle
+    a minute tick ("64:25" vs "64:24").
+    - The orchestrator masks only the clock readings (`h:mm`, `Nd`) in that comparison.
+    - The mutation check still holds: a sampler that prints `x` still fails it.
+    - The file passes, 14 OK.
+  - Reports: `agents_output/55-08_{implementation,review,fix}_report.md`.
