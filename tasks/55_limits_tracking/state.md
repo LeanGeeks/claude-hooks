@@ -269,3 +269,18 @@ transport are yours"):
     - The mutation check still holds: a sampler that prints `x` still fails it.
     - The file passes, 14 OK.
   - Reports: `agents_output/55-08_{implementation,review,fix}_report.md`.
+- **2026-12-04 — 55-08 committed** as `78c6e06` (14 files) **and installed on h02** (orchestrator).
+  - `./install.sh --yes` exited 0. The installed sampler, lib, report, CLI and `statusline.py` are
+    byte-identical to the repo.
+  - **Live.**
+    - A manual `sync -v` read 6 files (174 new messages) in 0.04 s, forgot nothing, and pushed 19 buckets.
+    - `status` shows one transcripts line, for the default root.
+    - `roots.json` holds `(~/.claude/projects, ~/.claude.json)`.
+  - **Second-root check through the installed code,** with a temp state dir, no relay and a fake second
+    account file:
+    - The installed `statusline.py`, run under `CLAUDE_CONFIG_DIR=<tmp B>` with no `rate_limits`,
+      registered B.
+    - A default-environment `scan` then read both roots (2.10 s, "2 transcript roots"). B's line was tagged
+      with B's account, and the real root's buckets with the main account.
+    - `status` listed both roots.
+    - Nothing was written to the real state dir or the relay. The temp dir was removed.
