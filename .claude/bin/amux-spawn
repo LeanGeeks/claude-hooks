@@ -4,8 +4,10 @@
 This is the CLI: the ``spawn`` subcommand (task 10-01), the read subcommands
 ``status`` / ``last`` / ``ls`` (task 10-03), the supervise flag
 ``--wait`` / ``--notify`` (task 10-04), attach / quick-switch ``a|attach``
-(task 10-05), the end-of-life ``rm`` subcommand (task 10-06), and the Codex
-second-turn ``resume`` subcommand (epic 20, task 20-04).
+(task 10-05), the end-of-life ``rm`` subcommand (task 10-06), the Codex
+second-turn ``resume`` subcommand (epic 20, task 20-04), and task 55's
+``stop`` (retire a session, everything resumable kept) and ``gc`` (prune
+stale amux state across every workspace).
 
 State is DERIVED at read time (architecture §6); ``stuck`` is never persisted.
 Precedence: terminated -> stuck -> running -> idle. ``status`` bundles
@@ -78,6 +80,14 @@ try:
     import claude_event_reducer as claude_reducer  # noqa: E402
 except Exception:  # noqa: BLE001
     claude_reducer = None
+
+# The lifecycle-log writer (epic 37, task 37-01) — same layout, same fail-soft
+# convention.  ``stop`` (task 55) uses it to append the ``stopped`` marker; a
+# missing module degrades to a stop without the marker, never to a failure.
+try:
+    import lifecycle_events  # noqa: E402
+except Exception:  # noqa: BLE001
+    lifecycle_events = None
 
 
 def _eprint(msg: str) -> None:
@@ -3309,7 +3319,25 @@ def cmd_rm(args: argparse.Namespace) -> int:
         return 1
 
     killed = state in ("running", "stuck", "spawning")
+    _reap_handle(name, handle)
 
+    # Output.
+    if args.json:
+        print(json.dumps({"name": name, "state_at_rm": state, "killed": killed}))
+    else:
+        verb = "killed and removed" if killed else "removed"
+        print(f"amux-spawn rm: {name} ({state}) {verb}")
+
+    return 0
+
+
+def _reap_handle(name: str, handle: dict[str, Any]) -> None:
+    """cmd_rm's removal core (its steps 1-3), reused by ``gc`` (task 55 C.1).
+
+    ``amux rm`` (stop tmux + deregister + delete meta.json), the registry
+    handle, and — for a Codex handle — exactly the event/result artifacts the
+    handle names (plus their ``.err``/``.rc`` siblings), never a glob.
+    """
     # 1) Ask amux to stop the tmux session + remove its registration +
     #    delete meta.json.  Tolerate any failure.  amux stops the pane via
     #    ``tmux kill-session`` (never a bare kill -9 — the 01-01 orphan
@@ -3319,22 +3347,460 @@ def cmd_rm(args: argparse.Namespace) -> int:
     # 2) Remove the spawn registry handle.
     lib.delete_handle(name)
 
-    # 3) Codex: reap THIS handle's bounded-run artifacts — exactly the event
-    #    log + its amux-owned ``.err``/``.rc`` siblings + the result file the
-    #    handle names, never a glob (architecture §9). Nothing else in the
-    #    registry dir is touched.
+    # 3) Codex: reap THIS handle's bounded-run artifacts.
     if lib.is_codex_handle(handle):
         lib.remove_codex_artifacts(
             handle.get("activity_path"), handle.get("result_path")
         )
 
-    # Output.
-    if args.json:
-        print(json.dumps({"name": name, "state_at_rm": state, "killed": killed}))
-    else:
-        verb = "killed and removed" if killed else "removed"
-        print(f"amux-spawn rm: {name} ({state}) {verb}")
 
+# ── stop: retire a tracked session, handle kept (task 55, part B) ────────────
+
+
+def _amux_stop(name: str) -> None:
+    """Run ``amux stop <name>`` (best-effort), the stop counterpart of ``_amux_rm``.
+
+    Tolerates the "unknown session" case silently; any OTHER failure surfaces as
+    a stderr warning so the caller (``cmd_stop``) can fall back to killing the
+    tmux session directly.  Never raises.
+    """
+    try:
+        result = subprocess.run(
+            ["amux", "stop", name],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except FileNotFoundError:
+        _eprint(f"amux-spawn stop: warning: amux binary not found; skipping 'amux stop {name}'")
+        return
+    except subprocess.TimeoutExpired:
+        _eprint(f"amux-spawn stop: warning: 'amux stop {name}' timed out (>10 s)")
+        return
+    except Exception as exc:  # noqa: BLE001
+        _eprint(f"amux-spawn stop: warning: 'amux stop {name}' failed unexpectedly: {exc}")
+        return
+
+    if result.returncode != 0:
+        stderr_text = (result.stderr or "").strip()
+        if "not found" in stderr_text:
+            # amux resolve_session's wording for a session it never knew or
+            # already removed — the tmux fallback below decides what is left.
+            return
+        _eprint(
+            f"amux-spawn stop: warning: 'amux stop {name}' exited {result.returncode}"
+            + (f": {stderr_text}" if stderr_text else "")
+        )
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    """``stop <handle>`` — stop the session, keep everything resumable (task 55 B).
+
+    Stops the tmux session (``amux stop <name>``, falling back to killing the
+    pane) and keeps the handle, the amux registration and ``meta.json``, so
+    ``amux-spawn resume <name>`` restarts the same conversation afterwards.
+    Refuses a session whose derived state is ``running``/``stuck`` (or
+    ``spawning``) without ``--force``, exactly like ``rm``; the epic driver
+    calls it without ``--force`` (its retire conditions already require idle).
+
+    Appends a lifecycle event ``{"event": "stopped", "by": "<caller>"}`` (the
+    ``--by`` label, default the invoking user) so the stop is visible in the
+    log the reducer and ``gc`` read — Claude handles only: the lifecycle log
+    is a Claude artifact, and a Codex stop must not create one where none
+    exists.  A ``session_end`` the dying process
+    writes afterwards does not latch ``terminated`` for a later resume: the
+    resumed prompt's ``turn_start`` clears it (50-02).
+
+    Output: a human one-liner; ``--json`` emits ``{name, state_at_stop,
+    stopped}``.  Exit 0 on success (also when there was nothing to stop); 1 on
+    error.
+    """
+    name, handle, resolve_error = _resolve_handle(args.handle)
+    if handle is None:
+        if resolve_error:
+            _eprint(f"amux-spawn: {resolve_error}")
+        else:
+            _eprint(f"amux-spawn stop: no tracked handle found for '{name}'")
+        return 1
+
+    force = bool(getattr(args, "force", False))
+    caller = (getattr(args, "by", None) or os.environ.get("USER") or "manual").strip() or "manual"
+
+    with SpawnLock():
+        # Re-read under the lock (parity with resume: the check and the kill
+        # are one critical section against a concurrent spawn/resume/rm).
+        handle = lib.read_handle(name)
+        if handle is None:
+            _eprint(f"amux-spawn stop: no tracked handle found for '{name}'")
+            return 1
+        state = _derive_status(handle, None).get("state", "unknown")
+
+        if state in ("running", "stuck", "spawning") and not force:
+            _eprint(
+                f"amux-spawn stop: session '{name}' is {state} — refusing to "
+                f"stop it without --force"
+            )
+            _eprint(f"  (wait for the current turn, or stop it by hand: amux stop {name})")
+            return 1
+
+        if not lib.tmux_has_session(name):
+            # Already down (terminated): nothing to stop, nothing to append —
+            # a marker would advance gc's activity clock for a no-op.
+            stopped = False
+        else:
+            stopped = True
+            _amux_stop(name)
+            if lib.tmux_has_session(name):
+                lib.tmux_kill_session(name)
+            if lib.tmux_has_session(name):
+                _eprint(
+                    f"amux-spawn stop: error: the tmux session of '{name}' "
+                    f"survived 'amux stop' and a kill-session — inspect it "
+                    f"(tmux attach -t =amux-{name}:)"
+                )
+                return 1
+            if lifecycle_events is not None and not lib.is_codex_handle(handle):
+                # Review 55-2: the lifecycle log is a Claude artifact (the
+                # reducer and gc read it) — a Codex stop must not create one.
+                lifecycle_events.append_event(
+                    lib.SPAWN_DIR,
+                    name,
+                    event=lifecycle_events.EVENT_STOPPED,
+                    state=state,
+                    session_id=handle.get("session_id"),
+                    by=caller,
+                )
+
+    if args.json:
+        print(json.dumps({"name": name, "state_at_stop": state, "stopped": stopped}))
+    else:
+        verb = "stopped" if stopped else "already stopped"
+        print(f"amux-spawn stop: {name} ({state}) {verb} by {caller}")
+
+    return 0
+
+
+# ── gc: prune old amux state across every workspace (task 55, part C) ────────
+
+#: Default cutoffs (D2): handles and registrations go 14 days after their last
+#: activity; the idle report names sessions untouched for a day.
+GC_DEFAULT_OLDER_THAN = "14d"
+GC_DEFAULT_IDLE_REPORT = "24h"
+#: The epic driver's state root (epic_driver_lib's DEFAULT_STATE_ROOT / its test
+#: override), read directly — amux-spawn never imports the driver.
+EPIC_DRIVER_STATE_ROOT_ENV = "EPIC_DRIVER_STATE_ROOT"
+
+
+def _parse_gc_duration(raw: str | None, what: str) -> int:
+    """Parse a gc duration (``14d``, ``24h``, ``1h30m``, ``90s``) into seconds.
+
+    Unlike :func:`parse_stuck_after` there is no silent default: a bad value is
+    a usage error, because a misparsed cutoff would prune the wrong things.
+    """
+    text = (raw or "").strip().lower()
+    if not text:
+        raise ValueError(f"{what} is empty")
+    units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+    total = 0
+    i = 0
+    matched = False
+    while i < len(text):
+        j = i
+        while j < len(text) and (text[j].isdigit() or text[j] == "."):
+            j += 1
+        if j == i or j == len(text) or text[j] not in units:
+            raise ValueError(f"{what} must be a duration like 14d, 24h or 90s (got {raw!r})")
+        try:
+            value = float(text[i:j])
+        except ValueError:
+            raise ValueError(f"{what} must be a duration like 14d, 24h or 90s (got {raw!r})") from None
+        total += value * units[text[j]]
+        i = j + 1
+        matched = True
+    if not matched or total <= 0:
+        raise ValueError(f"{what} must be a positive duration (got {raw!r})")
+    return int(total)
+
+
+def _lifecycle_last_epoch(spawn_dir: Path, name: str) -> float | None:
+    """Epoch of the last event timestamp in ``<name>.lifecycle.jsonl``, or None.
+
+    A bounded tail read (the last 8 KB): the log only ever grows by appends, so
+    the last complete line holds the newest event.
+    """
+    path = spawn_dir / f"{name}.lifecycle.jsonl"
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            f.seek(max(0, size - 8192))
+            tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        ts = record.get("ts") if isinstance(record, dict) else None
+        if isinstance(ts, str) and ts:
+            try:
+                from datetime import datetime
+                return datetime.fromisoformat(ts).timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def _handle_activity_epoch(name: str, handle: dict[str, Any]) -> float | None:
+    """Task 55 C.1: the handle's last activity — the newest of the handle file's
+    mtime, the last lifecycle event's timestamp, and the transcript's mtime."""
+    epochs: list[float] = []
+    try:
+        epochs.append(lib.handle_path(name).stat().st_mtime)
+    except OSError:
+        pass
+    last_event = _lifecycle_last_epoch(lib.SPAWN_DIR, name)
+    if last_event is not None:
+        epochs.append(last_event)
+    transcript_mtime = lib.transcript_mtime(handle.get("transcript_path"))
+    if transcript_mtime is not None:
+        epochs.append(transcript_mtime)
+    return max(epochs) if epochs else None
+
+
+def _driver_run_names() -> tuple[set[str], set[str]]:
+    """``(protected, owned)`` session names of the enabled epic-driver run.
+
+    ``protected``: every name its ``state.json`` lists as ``live``, ``spawning``
+    or ``resuming`` — gc never removes those handles (or their registrations).
+    ``owned``: every name in any session record (parked included) — the idle
+    report's "a driver run owns it" flag. Both empty when no run is enabled
+    (``active.json`` absent — ``disable`` removes it)."""
+    root = Path(os.environ.get(EPIC_DRIVER_STATE_ROOT_ENV)
+                or Path.home() / ".local" / "state" / "epic-driver")
+    try:
+        with open(root / "active.json") as f:
+            active = json.load(f)
+        if not isinstance(active, dict) or not isinstance(active.get("run_id"), str):
+            return set(), set()
+        state_dir = active.get("state_dir")
+        state_path = Path(state_dir) if isinstance(state_dir, str) and state_dir \
+            else root / active["run_id"]
+        with open(state_path / "state.json") as f:
+            state = json.load(f)
+        if not isinstance(state, dict) or not isinstance(state.get("sessions"), dict):
+            return set(), set()
+    except (OSError, ValueError):
+        return set(), set()
+    protected: set[str] = set()
+    owned: set[str] = set()
+    for rec in state["sessions"].values():
+        if not isinstance(rec, dict):
+            continue
+        names = [rec.get("name")] + [p.get("name") for p in rec.get("parked") or []
+                                      if isinstance(p, dict)]
+        for name in names:
+            if isinstance(name, str) and name:
+                owned.add(name)
+                if rec.get("status") in ("live", "spawning", "resuming"):
+                    protected.add(name)
+    return protected, owned
+
+
+def _tmux_attached(name: str) -> int | None:
+    """``#{session_attached}`` of ``=amux-<name>``, or None when tmux cannot say."""
+    try:
+        result = subprocess.run(
+            ["tmux", "display-message", "-p", "-t", f"={lib.tmux_session_name(name)}:",
+             "#{session_attached}"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except Exception:  # noqa: BLE001 — FileNotFoundError included: no tmux on PATH
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        return int((result.stdout or "").strip())
+    except ValueError:
+        return None
+
+
+def _format_age(seconds: float) -> str:
+    seconds = int(seconds)
+    if seconds >= 86400:
+        return f"{seconds // 86400}d"
+    if seconds >= 3600:
+        return f"{seconds // 3600}h"
+    if seconds >= 60:
+        return f"{seconds // 60}m"
+    return f"{seconds}s"
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    """``gc`` — prune old amux state across every workspace (task 55 C).
+
+    Three stores (handles are name-global, so this is not workspace-scoped):
+
+    1. amux-spawn handles whose tmux session is absent and whose last activity
+       (newest of the handle mtime, the last lifecycle event's timestamp, the
+       transcript mtime) is older than ``--older-than`` — removed through
+       cmd_rm's non-force path, so Codex artifacts go the same way.
+    2. Orphan lifecycle logs (no handle) older than ``--older-than``.
+    3. Plain amux registrations (no handle) whose session is absent and whose
+       files are older than ``--older-than`` — only with ``--registrations``
+       (C.3, pending operator confirmation; the timer passes it).
+
+    It never stops or removes anything with a tmux session (attached or not),
+    never removes a handle an enabled epic-driver run lists as live/spawning/
+    resuming, and never touches ``~/.claude/projects/**`` (transcripts are only
+    stat-ed). It reports — and does not touch — running sessions idle for more
+    than ``--idle-report`` with nobody attached. Exit 0 even with nothing to do.
+    """
+    try:
+        older_than_s = _parse_gc_duration(args.older_than, "--older-than")
+        idle_report_s = _parse_gc_duration(args.idle_report, "--idle-report")
+    except ValueError as exc:
+        _eprint(f"amux-spawn gc: error: {exc}")
+        return 2
+    dry_run = bool(getattr(args, "dry_run", False))
+    json_out = bool(getattr(args, "json", False))
+    registrations_on = bool(getattr(args, "registrations", False))
+    now = time.time()
+    cutoff = now - older_than_s
+
+    protected, owned = _driver_run_names()
+
+    removed: list[str] = []
+    orphans: list[str] = []
+    pruned_registrations: list[str] = []
+    idle: list[dict[str, Any]] = []
+    lines: list[str] = []
+
+    # 1. Handles.
+    handle_names: set[str] = set()
+    handles_by_name: dict[str, dict[str, Any]] = {}
+    for handle in lib.list_handles():
+        name = handle.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        handle_names.add(name)
+        handles_by_name[name] = handle
+        if lib.tmux_has_session(name):
+            continue                       # a live tmux session is never touched
+        if name in protected:
+            continue                       # an enabled driver run still lists it
+        activity = _handle_activity_epoch(name, handle)
+        if activity is None or activity > cutoff:
+            continue
+        if dry_run:
+            lines.append(f"gc: would remove handle {name} (last activity "
+                         f"{_format_age(now - activity)} ago)")
+        else:
+            _reap_handle(name, handle)
+            lines.append(f"gc: removed handle {name} (last activity "
+                         f"{_format_age(now - activity)} ago)")
+        removed.append(name)
+
+    # 2. Orphan lifecycle logs (no handle for the name).
+    for log in sorted(lib.SPAWN_DIR.glob("*.lifecycle.jsonl")):
+        name = log.name[: -len(".lifecycle.jsonl")]
+        if name in handle_names:
+            continue
+        try:
+            mtime = log.stat().st_mtime
+        except OSError:
+            continue
+        last_event = _lifecycle_last_epoch(lib.SPAWN_DIR, name)
+        activity = max(mtime, last_event) if last_event is not None else mtime
+        if activity > cutoff:
+            continue
+        if dry_run:
+            lines.append(f"gc: would delete orphan log {log.name} "
+                         f"(last activity {_format_age(now - activity)} ago)")
+        else:
+            try:
+                log.unlink()
+                lines.append(f"gc: deleted orphan log {log.name} "
+                             f"(last activity {_format_age(now - activity)} ago)")
+            except OSError as exc:
+                _eprint(f"amux-spawn gc: warning: could not delete {log.name}: {exc}")
+                continue
+        orphans.append(name)
+
+    # 3. Plain amux registrations (C.3, behind --registrations).
+    registration_names: set[str] = set()
+    for env_file in sorted(lib.AMUX_SESSIONS_DIR.glob("*.env")):
+        name = env_file.stem
+        registration_names.add(name)
+        if name in handle_names:
+            continue                       # a tracked session is store 1's business
+        if not registrations_on:
+            continue
+        if lib.tmux_has_session(name):
+            continue
+        if name in protected:
+            continue
+        files = [env_file]
+        meta = lib.AMUX_SESSIONS_DIR / f"{name}.meta.json"
+        if meta.exists():
+            files.append(meta)
+        try:
+            last_activity = max(f.stat().st_mtime for f in files)
+        except OSError:
+            continue
+        if last_activity > cutoff:
+            continue
+        if dry_run:
+            lines.append(f"gc: would prune registration {name} "
+                         f"(files {_format_age(now - last_activity)} old)")
+        else:
+            _amux_rm(name)
+            lines.append(f"gc: pruned registration {name} "
+                         f"(files {_format_age(now - last_activity)} old)")
+        pruned_registrations.append(name)
+
+    # The idle report: running sessions, nobody attached, idle past the cutoff.
+    for name in sorted(handle_names | registration_names):
+        if not lib.tmux_has_session(name):
+            continue
+        attached = _tmux_attached(name)
+        if attached is None or attached > 0:
+            continue                       # unknown counts as attached
+        activity: float | None = None
+        workspace: str | None = None
+        handle = handles_by_name.get(name)
+        if handle is not None:
+            activity = _handle_activity_epoch(name, handle)
+            workspace = handle.get("dir")
+        else:
+            workspace = lib.read_session_env(name).get("CC_DIR")
+            try:
+                activity = (lib.AMUX_SESSIONS_DIR / f"{name}.env").stat().st_mtime
+            except OSError:
+                activity = None
+        if activity is None or now - activity < idle_report_s:
+            continue
+        entry = {"name": name, "workspace": workspace,
+                 "idle_s": int(now - activity), "driver_owned": name in owned}
+        idle.append(entry)
+        lines.append(f"gc: idle {name} for {_format_age(now - activity)} in {workspace or '?'}"
+                     + (" (a driver run owns it)" if name in owned else ""))
+
+    summary = (f"gc: {len(removed)} handle(s) removed, {len(orphans)} orphan log(s) deleted, "
+               f"{len(pruned_registrations)} registration(s) pruned, {len(idle)} idle session(s) reported"
+               + (" — dry run, nothing touched" if dry_run else ""))
+    lines.append(summary)
+
+    if json_out:
+        print(json.dumps({"removed": removed, "orphans": orphans,
+                          "registrations": pruned_registrations, "idle": idle,
+                          "dry_run": dry_run}))
+    else:
+        for line in lines:
+            print(line)
     return 0
 
 
@@ -3674,6 +4140,56 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rm.add_argument("--json", action="store_true", help="machine-readable JSON output")
 
+    stp = sub.add_parser(
+        "stop",
+        help="stop a tracked session but keep it resumable (handle, registration "
+             "and meta.json stay; amux-spawn resume restarts the conversation)",
+        epilog=(
+            "Retire, not reap: the process ends and its RAM is freed, the "
+            "evidence is kept. Refuses a running/stuck session without --force, "
+            "exactly like rm. Appends a `stopped` lifecycle event carrying the "
+            "--by label (default: the invoking user)."
+        ),
+    )
+    stp.add_argument("handle", help="amux session name (handle key)")
+    stp.add_argument(
+        "--force",
+        action="store_true",
+        help="stop even if the session is running or stuck",
+    )
+    stp.add_argument("--by", default=None, metavar="CALLER",
+                     help="who is stopping (recorded in the lifecycle event; "
+                          "default: $USER, else 'manual')")
+    stp.add_argument("--json", action="store_true",
+                     help="machine-readable JSON output: {name, state_at_stop, stopped}")
+
+    gc = sub.add_parser(
+        "gc",
+        help="prune old amux state across every workspace (stale handles, orphan "
+             "lifecycle logs, and — with --registrations — plain registrations)",
+        epilog=(
+            "Never touches a session with a live tmux session, a handle an "
+            "enabled epic-driver run lists as live/spawning/resuming, or any "
+            "transcript. Reports (and leaves alone) running sessions idle "
+            "longer than --idle-report with nobody attached. Exit 0 even with "
+            "nothing to do. Run by claude-amux-gc.timer daily."
+        ),
+    )
+    gc.add_argument("--dry-run", action="store_true",
+                    help="report what would be pruned; change nothing")
+    gc.add_argument("--json", action="store_true",
+                    help="machine-readable JSON output: {removed, orphans, "
+                         "registrations, idle}")
+    gc.add_argument("--older-than", default=GC_DEFAULT_OLDER_THAN, metavar="DUR",
+                    help=f"activity cutoff for removal (default: {GC_DEFAULT_OLDER_THAN})")
+    gc.add_argument("--idle-report", default=GC_DEFAULT_IDLE_REPORT, metavar="DUR",
+                    help=f"idle threshold of the report, which never acts "
+                         f"(default: {GC_DEFAULT_IDLE_REPORT})")
+    gc.add_argument("--registrations", action="store_true",
+                    help="also prune plain amux registrations (no handle, no tmux "
+                         "session, files older than --older-than) with `amux rm`; "
+                         "without the flag they are never touched")
+
     # Quick-switch (task 10-05): a|attach [<suffix>]
     for _acmd in ("a", "attach"):
         _ap = sub.add_parser(
@@ -3741,6 +4257,12 @@ def main(argv: list[str] | None = None) -> int:
     if subcommand == "rm":
         ns = build_parser().parse_args(argv)
         return cmd_rm(ns)
+    if subcommand == "stop":
+        ns = build_parser().parse_args(argv)
+        return cmd_stop(ns)
+    if subcommand == "gc":
+        ns = build_parser().parse_args(argv)
+        return cmd_gc(ns)
     if subcommand in ("a", "attach"):
         ns = build_parser().parse_args(argv)
         return cmd_attach(ns)

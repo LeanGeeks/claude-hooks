@@ -1,6 +1,6 @@
 # Task 55 — Retire finished driver sessions, and garbage-collect old amux state
 
-**Status:** todo · **Type:** feature (epic driver + amux-spawn + installer) · **Created:** 2026-12-05 · **Rev:** 1
+**Status:** implemented and reviewed; awaiting operator rollout (install between ticks, first `gc --dry-run`, C.3 confirm-or-strike) · **Type:** feature (epic driver + amux-spawn + installer) · **Created:** 2026-12-05 · **Rev:** 1
 
 Found on 2026-12-05 in the acdn-workspace (epic-037 run). The operator's decisions are in §Decisions. Code
 references are to `dcaa9d5`, which is what is installed (stamps `dcaa9d5-dirty`).

@@ -165,6 +165,11 @@ amux-spawn ls --run-id <uuid>     # list wave members
 amux-spawn ls --json              # machine-readable, all handles
 amux-spawn rm <name>              # reap a finished worker
 amux-spawn rm <name> --force      # kill and reap a stuck/running worker
+amux-spawn stop <name>            # stop the session, keep the handle — `resume` restarts the same conversation
+amux-spawn gc --dry-run           # prune stopped handles, orphan lifecycle logs and plain
+                                  #   registrations idle past 14d (default); never a session
+                                  #   with a tmux session, and never a handle an enabled
+                                  #   epic-driver run still lists as live/spawning/resuming
 ```
 
 Event logs (`~/.amux/spawn/<name>.lifecycle.jsonl`) survive `rm` — they are
@@ -197,7 +202,7 @@ Override with `--include-self` for testing only.
 | `--stuck-after <duration>` | `spawn`, `status`, `watch` | `600` (10 min) | Watchdog threshold |
 | `--exclude <name>` | `watch` | none | Manually exclude a handle |
 | `--handle <name>` | `watch` | none | Watch specific handles (repeatable) |
-| `--force` | `rm` | off | Kill before reaping |
+| `--force` | `rm`, `stop` | off | Kill before reaping / stopping |
 | `--pin-env KEY=VALUE` | `spawn` (Claude) | none | Pin a compaction variable in the pane, over the profile; recorded for `resume`. Keys: `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`, `CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS` (repeatable) |
 | `--session-env KEY=VALUE` | `spawn`, `resume` (Claude) | none | Export an operator-environment variable in the pane for this launch only; never recorded, so pass it again on `resume`. Keys: `PATH`, `GOPATH`, `GOROOT`, `GOBIN`, `CARGO_HOME`, `RUSTUP_HOME`, `NVM_*`, `LANG`, `LC_ALL`, `LC_CTYPE`, `EDITOR`, `PYENV_ROOT`; a credential-like name is refused (the value is visible in `ps`). An empty value is allowed. Why: tmux gives a new session the `PATH` of the client that runs `new-session` (even over `new-session -e PATH=…`), so a caller with a thin `PATH` (a systemd unit) would hand it to the pane; the epic driver passes its environment snapshot this way (repeatable) |
 

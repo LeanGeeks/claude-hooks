@@ -541,13 +541,13 @@ feature_profiles_autosource_probe() {
 # Feature: amux
 # ---------------------------------------------------------------------------
 feature_amux_title()      { echo "amux integration"; }
-feature_amux_writes()     { echo "/usr/local/bin/amux (sudo), ~/.tmux.conf, ~/.local/bin/amux-spawn, bash-completion dir"; }
+feature_amux_writes()     { echo "/usr/local/bin/amux (sudo), ~/.tmux.conf, ~/.local/bin/amux-spawn, bash-completion dir, 2 systemd unit files (claude-amux-gc)"; }
 feature_amux_default()    { echo "install"; }
 feature_amux_requires()   { echo "profiles"; }
 feature_amux_modules()    {
     echo "permission_state_store.py amux_spawn_lib.py lifecycle_events.py claude_event_reducer.py codex_event_reducer.py spawn_producer_hook.py"
 }
-feature_amux_suboptions() { echo "amux-autowrap"; }
+feature_amux_suboptions() { echo "amux-autowrap amux-gc"; }
 
 feature_amux_probe() {
     # Artifact AND wiring: amux-spawn on PATH AND hooks.Stop runs our producer
@@ -674,6 +674,9 @@ feature_amux_install() {
     _install_tmux_options
     AMUX_CODEX_STATUS="${AMUX_CODEX_STATUS:-not probed}"
 
+    # Task 55 D: the gc timer units + the amux-gc sub-toggle (enabled by default).
+    _install_amux_gc_units
+
     # Build amux hooks: Notification[permission_prompt], UserPromptSubmit, Stop,
     # SubagentStop, SessionEnd (architecture §7.1). Every array is appended to,
     # never replaced: keep-awake shares UserPromptSubmit/Stop/SessionEnd/
@@ -744,6 +747,14 @@ feature_amux_uninstall() {
     # Remove amux-autowrap bashrc line if present
     ext_bashrc_remove "amux-autowrap"
 
+    # Disable and remove the gc timer units (task 55 D)
+    local systemd_user_dir="$HOME/.config/systemd/user"
+    for unit in claude-amux-gc.timer claude-amux-gc.service; do
+        ext_systemd_disable "$unit"
+        rm -f "$systemd_user_dir/$unit"
+    done
+    ext_systemd_daemon_reload
+
     # Remove tmux options
     ext_tmux_remove
 
@@ -760,6 +771,87 @@ feature_amux_uninstall() {
 feature_amux_autowrap_probe() {
     local marker="# claude-hooks:amux-autowrap"
     [[ -f "$HOME/.bashrc" ]] && grep -Fxq "$marker" "$HOME/.bashrc" 2>/dev/null
+}
+
+# Sub-toggle probe: amux-gc (task 55 D) — the timer's enabled state, like questions-listen.
+feature_amux_gc_probe() {
+    ext_systemd_is_enabled "claude-amux-gc.timer"
+}
+
+# _install_amux_gc_units — task 55 part D: write claude-amux-gc.{service,timer} as part of
+# the amux feature (the same heredoc style as _epic_driver_write_units) and enable the
+# timer when the amux-gc sub-toggle is on. The sub-toggle is ENABLED BY DEFAULT: a machine
+# with no recorded decision (no manifest entry, no selector state) gets the timer, so D3's
+# "a new machine gets it from the normal install" holds; `./install.sh disable amux-gc`
+# turns it off. The timer's ExecStart passes --registrations, so C.3 (pruning plain amux
+# registrations, pending operator confirmation) can be struck later by editing that one
+# line with no code change.
+_install_amux_gc_units() {
+    local systemd_user_dir="$HOME/.config/systemd/user"
+
+    if ! command -v systemctl >/dev/null 2>&1 || [[ -z "${XDG_RUNTIME_DIR:-}" && ! -d "/run/user/$(id -u)" ]]; then
+        log_info "systemd not available — skipping amux-gc units install"
+        return 0
+    fi
+
+    mkdir -p "$systemd_user_dir"
+
+    cat > "$systemd_user_dir/claude-amux-gc.service" << 'EOF'
+[Unit]
+Description=Claude amux state garbage collector
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/amux-spawn gc --registrations
+EOF
+
+    cat > "$systemd_user_dir/claude-amux-gc.timer" << 'EOF'
+[Unit]
+Description=Claude amux state garbage collector timer
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1h
+Unit=claude-amux-gc.service
+
+[Install]
+WantedBy=timers.target
+EOF
+    log_info "Installed systemd units: claude-amux-gc.service, claude-amux-gc.timer"
+    ext_systemd_daemon_reload
+
+    # Whether to enable the timer. Priority (like questions-listen's):
+    #   1. an explicit manifest decision (options["amux-gc"] true/false);
+    #   2. FEATURE_SUBOPTION_STATES[amux-gc] (the selector, or `enable amux-gc`);
+    #   3. neither — default TRUE (the sub-toggle is on by default).
+    local enable_timer=true
+    local manifest_had_amux_gc=false
+    if [[ -f "$MANIFEST_FILE" ]]; then
+        local _gc_manifest_val
+        # NB: jq's `//` swallows a recorded false, so null is tested for explicitly.
+        _gc_manifest_val="$(jq -r '.features["amux"].options["amux-gc"]
+                                   | if . == null then "absent" else tostring end' \
+            "$MANIFEST_FILE" 2>/dev/null || echo "absent")"
+        if [[ "$_gc_manifest_val" != "absent" ]]; then
+            manifest_had_amux_gc=true
+            [[ "$_gc_manifest_val" == "true" ]] && enable_timer=true || enable_timer=false
+        fi
+    fi
+    if [[ -n "${FEATURE_SUBOPTION_STATES[amux-gc]+x}" ]]; then
+        # The selector or the manifest replay set it — that decision wins over the default.
+        [[ "${FEATURE_SUBOPTION_STATES[amux-gc]}" == "true" ]] && enable_timer=true || enable_timer=false
+    fi
+
+    # Seed FEATURE_SUBOPTION_STATES so manifest_write records the decision.
+    FEATURE_SUBOPTION_STATES["amux-gc"]="$enable_timer"
+
+    if [[ "$enable_timer" == true ]]; then
+        ext_systemd_enable "claude-amux-gc.timer"
+    else
+        log_info "amux-gc not enabled (run: ./install.sh enable amux-gc)"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1425,10 +1517,17 @@ suboption_profiles_autosource_title()  { echo "auto-source profiles in shell"; }
 suboption_profiles_autosource_writes() { echo "~/.bashrc"; }
 suboption_amux_autowrap_title()        { echo "auto-wrap sessions in amux"; }
 suboption_amux_autowrap_writes()       { echo "~/.bashrc"; }
+suboption_amux_gc_title()              { echo "daily amux state garbage collector"; }
+suboption_amux_gc_writes()             { echo "systemd timer (claude-amux-gc)"; }
 suboption_questions_listen_title()     { echo "enable listener daemon"; }
 suboption_questions_listen_writes()    { echo "systemd unit + linger"; }
 suboption_daily_review_cron_title()    { echo "write crontab line"; }
 suboption_daily_review_cron_writes()   { echo "crontab"; }
+
+# Sub-toggle DEFAULTS for the paths that seed a state when neither the probe nor
+# the manifest decides (selector init, manifest replay). Only amux-gc overrides
+# the implicit false: task 55 D3 — the gc timer is on unless turned off.
+suboption_amux_gc_default()            { echo "true"; }
 
 # =============================================================================
 # §2. MODULE OWNERS AND STARTUP ASSERTIONS
@@ -3358,7 +3457,7 @@ SUBCOMMAND=""          # enable | disable subcommand
 SUBCOMMAND_ARG=""      # sub-toggle id argument to subcommand
 
 # Canonical sub-toggle ids (used for validation and enable/disable dispatch).
-VALID_SUBOPTIONS=(amux-autowrap profiles-autosource questions-listen daily-review-cron)
+VALID_SUBOPTIONS=(amux-autowrap amux-gc profiles-autosource questions-listen daily-review-cron)
 
 _parse_args() {
     # Consume positional subcommand first (enable / disable), before option parsing.
@@ -3636,7 +3735,9 @@ _compute_plan_manifest_replay() {
         done
     fi
 
-    # Replay sub-toggle states from manifest options
+    # Replay sub-toggle states from manifest options. A key the manifest does not
+    # carry (a sub-toggle it predates) is NOT a "false" decision: the sub-toggle's
+    # own default applies (amux-gc is on by default, task 55).
     for id in "${FEATURES[@]}"; do
         local sopts_fn="feature_${id//-/_}_suboptions"
         declare -f "$sopts_fn" >/dev/null 2>&1 || continue
@@ -3644,8 +3745,12 @@ _compute_plan_manifest_replay() {
         local sopt sopt_val
         for sopt in $sopts; do
             sopt_val=$(jq -r --arg fid "$id" --arg sub "$sopt" \
-                '.features[$fid].options[$sub] // false' \
-                "$MANIFEST_FILE" 2>/dev/null || echo "false")
+                '.features[$fid].options[$sub]
+                 | if . == null then "absent" else tostring end' \
+                "$MANIFEST_FILE" 2>/dev/null || echo "absent")
+            if [[ "$sopt_val" == "absent" ]]; then
+                sopt_val="$(_suboption_default "$sopt")"
+            fi
             FEATURE_SUBOPTION_STATES["$sopt"]="$sopt_val"
         done
     done
@@ -3769,6 +3874,7 @@ _run_subcommand() {
     local parent
     case "$toggle" in
         amux-autowrap)       parent="amux" ;;
+        amux-gc)             parent="amux" ;;
         profiles-autosource) parent="profiles" ;;
         questions-listen)    parent="questions" ;;
         daily-review-cron)   parent="daily-review" ;;
@@ -3855,6 +3961,10 @@ _run_subcommand() {
                 ext_systemd_enable "claude-questions-listen.service"
                 log_info "questions-listen: enabled"
                 ;;
+            amux-gc)
+                ext_systemd_enable "claude-amux-gc.timer"
+                log_info "amux-gc: enabled"
+                ;;
             daily-review-cron)
                 ext_cron_add "daily-review-cron" \
                     "15 6 * * * $SCRIPT_DIR/shell/permission-review-daily.sh"
@@ -3883,6 +3993,10 @@ _run_subcommand() {
             questions-listen)
                 ext_systemd_disable "claude-questions-listen.service"
                 log_info "questions-listen: disabled"
+                ;;
+            amux-gc)
+                ext_systemd_disable "claude-amux-gc.timer"
+                log_info "amux-gc: disabled"
                 ;;
             daily-review-cron)
                 ext_cron_remove "daily-review-cron"
@@ -4155,7 +4269,8 @@ _selector_init() {
         fi
     done
 
-    # Init sub-toggles: probe → manifest options → default false
+    # Init sub-toggles: probe → manifest options → the sub-toggle's default (false
+    # unless a suboption_<id>_default helper says otherwise — amux-gc is true, task 55)
     local suboptions_fn subopts subopt_id subopt_probe_fn subopt_val
     for id in "${FEATURES[@]}"; do
         suboptions_fn="feature_${id//-/_}_suboptions"
@@ -4171,14 +4286,32 @@ _selector_init() {
             elif [[ -f "$MANIFEST_FILE" ]]; then
                 subopt_val="$(jq -r \
                     --arg fid "$id" --arg sub "$subopt_id" \
-                    '.features[$fid].options[$sub] // false' \
-                    "$MANIFEST_FILE" 2>/dev/null || echo "false")"
+                    '.features[$fid].options[$sub]
+                     | if . == null then "absent" else tostring end' \
+                    "$MANIFEST_FILE" 2>/dev/null || echo "absent")"
+                if [[ "$subopt_val" == "absent" ]]; then
+                    # A manifest that predates the sub-toggle has no decision to
+                    # replay — the sub-toggle's own default applies (amux-gc: on).
+                    # (jq's `//` cannot be used here: it swallows a recorded false.)
+                    subopt_val="$(_suboption_default "$subopt_id")"
+                fi
                 SELECTOR_SUBOPT["$subopt_id"]="$subopt_val"
             else
-                SELECTOR_SUBOPT["$subopt_id"]=false
+                SELECTOR_SUBOPT["$subopt_id"]="$(_suboption_default "$subopt_id")"
             fi
         done
     done
+}
+
+# _suboption_default <id> — "true"/"false" for a sub-toggle no probe and no manifest
+# decided. The opt-in default; a suboption_<id>_default helper overrides it.
+_suboption_default() {
+    local fn="suboption_${1//-/_}_default"
+    if declare -f "$fn" >/dev/null 2>&1; then
+        "$fn"
+    else
+        echo "false"
+    fi
 }
 
 # _selector_cycle <feature_id>
@@ -4365,10 +4498,13 @@ _selector_render() {
         [[ "$action" == "keep" ]] && \
             printf "              (wiring/external left alone; shared modules still updated)\n"
 
-        # Sub-toggles
+        # Sub-toggles. Only the FIRST one of a feature carries the <n>a toggle key
+        # (_selector_toggle_suboption_by_num toggles the first); the rest show their
+        # state and the CLI control that flips them (amux has two since task 55).
         suboptions_fn="feature_${id//-/_}_suboptions"
         if declare -f "$suboptions_fn" >/dev/null 2>&1; then
             subopts="$($suboptions_fn)"
+            local _sub_index=0
             for subopt_id in $subopts; do
                 local sstate="${SELECTOR_SUBOPT[$subopt_id]:-false}"
                 local scheck="[ ]"; [[ "$sstate" == "true" ]] && scheck="[x]"
@@ -4376,9 +4512,15 @@ _selector_render() {
                 local sw_fn="suboption_${subopt_id//-/_}_writes"
                 local stitle="$subopt_id"; declare -f "$st_fn" >/dev/null 2>&1 && stitle="$($st_fn)"
                 local swrites=""; declare -f "$sw_fn" >/dev/null 2>&1 && swrites="$($sw_fn)"
-                printf "     %2da %s %s" "$num" "$scheck" "$stitle"
+                if [[ "$_sub_index" == 0 ]]; then
+                    printf "     %2da %s %s" "$num" "$scheck" "$stitle"
+                else
+                    printf "          %s %s" "$scheck" "$stitle"
+                    printf "  (./install.sh enable|disable %s)" "$subopt_id"
+                fi
                 [[ -n "$swrites" ]] && printf "  (writes %s)" "$swrites"
                 printf "\n"
+                _sub_index=$((_sub_index + 1))
             done
         fi
     done

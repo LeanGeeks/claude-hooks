@@ -35,6 +35,7 @@ _FIXTURES = Path(__file__).parent / "fixtures" / "codex"
 sys.path.insert(0, str(_HOOKS))
 
 import amux_spawn_lib as lib  # noqa: E402
+import lifecycle_events  # noqa: E402
 
 
 def _load_cli():
@@ -1270,6 +1271,57 @@ class TestClaudeResumeRefusals(_ClaudeResumeBase):
         name, _handle = self.spawn_dead()
         self._refused(name, ["--session-env", "HOME=/x", "--", "go"], "--session-env cannot set")
         self._refused(name, ["--session-env", "NVM_AUTH_HEADER=x", "--", "go"], "credential")
+
+
+# ── Task 55 part B: stop → resume → running (the 50-02 terminated-latch check) ─
+
+class TestStopResumeRunning(_ClaudeResumeBase):
+    """A stopped session resumes to `running` even though its dying process wrote
+    a `session_end`: the latch is cleared by the resumed prompt's `turn_start`
+    (claude_event_reducer's 50-02 fix), not held against the resume."""
+
+    def _spawn_dir(self) -> Path:
+        return Path(self.env.cc_home) / "spawn"
+
+    def test_stop_resume_running(self):
+        name, handle = self.spawn_dead("drv", kill=False)      # alive, transcript written
+        self.write_handle(name, state="idle")                  # an idle, finished worker
+        stopped = self.env.run_cli("stop", name, "--json", "--by", "test-suite")
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        out = json.loads(stopped.stdout)
+        self.assertEqual((out["name"], out["state_at_stop"], out["stopped"]),
+                         (name, "idle", True))
+        # everything resumable stayed: handle, registration, meta
+        after = self.env.handle(name)
+        self.assertIsNotNone(after)
+        self.assertTrue((Path(self.env.cc_home) / "sessions" / f"{name}.env").exists())
+        self.assertEqual(self.env.meta(name).get("claude_session_id"), handle["session_id"])
+        events = lifecycle_events.read_events(self._spawn_dir(), name)
+        self.assertEqual([e.get("event") for e in events if e.get("event") == "stopped"], ["stopped"])
+        self.assertEqual(events[-1].get("by"), "test-suite")
+        # the dying process's SessionEnd hook: terminated + a session_end in the log
+        self.write_handle(name, state="terminated")
+        lifecycle_events.append_event(self._spawn_dir(), name, event="session_end",
+                                      state="terminated", session_id=handle["session_id"])
+        self.assertEqual(self.env.status(name)["state"], "terminated")
+        # the resume restarts the same conversation
+        proc = self.resume(name, "--", "RESUME E-9: read /x")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.env.claude_calls()[-1]["argv"][-2:], ["--resume", handle["session_id"]])
+        # the resumed prompt's UserPromptSubmit hook: state=running + a turn_start
+        self.write_handle(name, state="running")
+        lifecycle_events.append_event(self._spawn_dir(), name, event="turn_start",
+                                      state="running", session_id=handle["session_id"])
+        self.assertEqual(self.env.status(name)["state"], "running")
+
+    def test_stop_is_refused_while_the_session_is_busy(self):
+        name, handle = self.spawn_dead("busy", kill=False)
+        self.write_handle(name, state="running")               # a turn is open
+        proc = self.env.run_cli("stop", name, "--json")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("running", proc.stderr)
+        self.assertIsNotNone(self.env.handle(name))
+        self.assertIn(f"amux-{name}", self.env.live_sessions())  # nothing was stopped
 
 
 # ── Hermeticity ───────────────────────────────────────────────────────────────

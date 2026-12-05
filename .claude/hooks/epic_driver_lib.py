@@ -219,6 +219,7 @@ AMUX_SPAWN_BIN = "amux-spawn"        # spawn / resume / rm (RealWorld._amux_spaw
 SPAWN_TIMEOUT_S = 60
 RESUME_TIMEOUT_S = 60                # *default*: the resume waits up to 30 s for transcript growth
 REAP_TIMEOUT_S = 60
+STOP_TIMEOUT_S = 60                  # task 55: ``amux-spawn stop`` (the retire effect)
 SEND_TIMEOUT_S = 30
 KEYS_TIMEOUT_S = 10
 REUSE_MIN_TTL_S = 5 * 60             # §11.2: Reuse needs ≥ 5 min of prompt cache left
@@ -240,6 +241,9 @@ KEEP_WARM_MIN_AGE_S = 40 * 60        # §11.5: the last assistant entry is 40–
 KEEP_WARM_MAX_AGE_S = 50 * 60
 KEEP_WARM_K_OPUS = 40                # §11.5 / D4: Opus $8 write / $0.20 hit
 KEEP_WARM_K_FABLE = 80               # Fable $16 / $0.20
+#: Task 55 (D1): a finished worker session is retired only after this long a quiet stretch (the
+#: 1 h cache bucket): the cache it would keep warm is gone by then, so stopping it wastes nothing.
+RETIRE_AFTER_S = 3600
 #: §9.3: rows below the input box's closing rule (mode line, status line, hints); more ⇒ unreadable.
 INPUT_BOX_FOOTER_MAX_ROWS = 12
 #: §19: the installed role prompts (a role's `prompt` overrides).
@@ -549,6 +553,10 @@ class World:
     def reap(self, args: Sequence[str]) -> CommandResult:
         """``amux-spawn <args>`` where ``args`` starts with ``rm`` (:func:`reap_args`)."""
         raise NotImplementedError("World.reap")
+
+    def stop(self, args: Sequence[str]) -> CommandResult:
+        """``amux-spawn <args>`` where ``args`` starts with ``stop`` (:func:`stop_args`, task 55)."""
+        raise NotImplementedError("World.stop")
 
     def amux_send(self, name: str, line: str) -> CommandResult:
         """``amux send <name> <line>``: the text, then Enter (§9.2)."""
@@ -894,6 +902,9 @@ class RealWorld(World):
 
     def reap(self, args: Sequence[str]) -> CommandResult:
         return self._amux_spawn(args, REAP_TIMEOUT_S)
+
+    def stop(self, args: Sequence[str]) -> CommandResult:
+        return self._amux_spawn(args, STOP_TIMEOUT_S)
 
     def amux_send(self, name: str, line: str) -> CommandResult:
         return self._run_tool([AMUX_BIN, "send", name, line], SEND_TIMEOUT_S)
@@ -4775,6 +4786,7 @@ class SessionFacts:
     alive: bool
     status: str                         # ST_DEAD / ST_STARTING / ST_BUSY / ST_IDLE
     died: bool = False                  # was live last pass, dead now (§12.1)
+    has_handle: bool = False            # task 55: the amux-spawn handle still exists (gc may remove it)
     came_up: bool = False               # a spawning/resuming record whose session now exists
     turn_open: bool = False
     permission_pending: bool = False
@@ -4967,6 +4979,7 @@ def _reconcile_liveness(p: _Pass) -> None:
         facts.cache_ttl = reading.cache_ttl
         facts.overage = reading.cache_ttl == 300
         facts.tool_shell = reading.tool_shell
+        facts.has_handle = reading.handle is not None
         launch = session_launch_at(rec, reading.handle)
         facts.launch_at = iso(launch)
         old = rec.get("status")
@@ -4978,6 +4991,17 @@ def _reconcile_liveness(p: _Pass) -> None:
         elif old == "live":
             rec["status"] = "dead"
             facts.died = True
+        # Task 55: ``retired`` and not alive stays ``retired`` with no ``died`` fact (the branch
+        # above only takes ``live`` records); ``retired`` and alive (someone started it by hand)
+        # became ``live`` above. Copy the identity fields off the handle while it exists: once gc
+        # prunes it (D2) they are the only pointer left to the conversation.
+        if reading.handle is not None:
+            sid = reading.handle.get("session_id")
+            if isinstance(sid, str) and sid and not rec.get("session_id"):
+                rec["session_id"] = sid
+            tp = reading.handle.get("transcript_path")
+            if isinstance(tp, str) and tp and not rec.get("transcript_path"):
+                rec["transcript_path"] = tp
         facts.on_limit_entry = is_limit_entry(last_assistant(reading))
         facts.compacted = bool(rec.get("compacted"))
         facts.model_verified = rec.get("model_verified")
@@ -5647,11 +5671,13 @@ ITEM_ALARM_CLEARED = "alarm_cleared"
 ITEM_WAIT_EXPIRED = "wait_expired"
 ITEM_RESUME = "resume"
 ITEM_ROTATE = "rotate"
-#: Structural items: the role prompt (§19), the handoff of a rotation (§11.3), and a queued
-#: event folded into a later one (rotation, resume, a new event for a busy session).
+#: Structural items: the role prompt (§19), the handoff of a rotation (§11.3), a queued
+#: event folded into a later one (rotation, resume, a new event for a busy session), and the
+#: previous generation's transcript (task 55: the no-handle spawn of a dead/retired record).
 ITEM_ROLE = "role"
 ITEM_HANDOFF = "handoff"
 ITEM_QUEUED = "queued"
+ITEM_PRIOR = "prior_transcript"
 
 VIA_SEND = "send"        # the event line goes by ``amux send``
 VIA_SPAWN = "spawn"      # the seed prompt of a spawn (§9.2: a fresh session's first event)
@@ -5661,6 +5687,10 @@ SESSION_SPAWNING = "spawning"
 SESSION_RESUMING = "resuming"
 SESSION_LIVE = "live"
 SESSION_DEAD = "dead"
+#: Task 55 (D1): a finished worker session the tick stopped with ``amux-spawn stop``. The handle is
+#: kept, so the same conversation is resumable until gc prunes the handle (D2); a record that is
+#: retired and alive again (someone started it by hand) reconciles back to ``live``.
+SESSION_RETIRED = "retired"
 
 
 def event_id(n: int) -> str:
@@ -5780,6 +5810,12 @@ def resume_args(name: str, line: str, session_env: Optional[Dict[str, str]] = No
 def reap_args(name: str) -> List[str]:
     """``rm <name>``: never ``--force`` (amux-spawn refuses a running session; the tick retries)."""
     return ["rm", name]
+
+
+def stop_args(name: str) -> List[str]:
+    """``stop <name> --by epic-driver`` (task 55, D1): never ``--force`` — the retire conditions
+    already require an idle session, and a live one is left to the next tick."""
+    return ["stop", name, "--by", "epic-driver"]
 
 
 # -- item builders ---------------------------------------------------------------
@@ -5962,6 +5998,7 @@ _KIND_TITLES = {
     ITEM_APPROVAL_NEEDED: "approval needed", ITEM_ALARM_CLEARED: "alarm cleared",
     ITEM_WAIT_EXPIRED: "wait expired", ITEM_RESUME: "resume",
     ITEM_ROTATE: "rotate", ITEM_HANDOFF: "handoff", ITEM_QUEUED: "queued",
+    ITEM_PRIOR: "prior conversation",
 }
 
 
@@ -6059,6 +6096,24 @@ def _item_lines(i: int, item: EventItem) -> List[str]:
         return [f"## {i}. {', '.join(d.get('kinds') or ['event'])} — queued as {d.get('event')}"
                 + (f" ({', '.join(steps)})" if steps else ""),
                 f"- Read {d.get('path')}; answer its steps in this turn."]
+    if k == ITEM_PRIOR:
+        tp = d.get("transcript_path")
+        out = [f"## {i}. prior conversation — from {d.get('from') or '?'}"]
+        if tp:
+            out.append(f"- The previous generation's conversation is at {tp}.")
+            if d.get("session_id"):
+                out.append(f"- Its Claude session id is {d['session_id']}; "
+                           f"`claude -r {d['session_id']}` reads it too.")
+            out.append("- This record has no amux-spawn handle (it was pruned or removed), so the new session "
+                       "starts fresh: read back what you need from that transcript before acting.")
+        else:
+            # Review 55-1: the record carries no identity (the legacy 037 records predate the
+            # feature) — say so instead of pointing a fresh session at ``None``.
+            sid = (f"its Claude session id is {d['session_id']}" if d.get("session_id")
+                   else "neither a transcript path nor a session id was recorded")
+            out.append(f"- No transcript pointer was recorded for the previous generation ({sid}); "
+                       "act on the items below.")
+        return out
     return [f"## {i}. {k}" + (f" — {s}" if s else "")] + [f"- {kk}: {vv}" for kk, vv in sorted(d.items())]
 
 
@@ -6128,10 +6183,12 @@ def choose_action(ledger: Ledger, state: RunState, key: str, facts: Optional[Ses
 
     Order: a limited model holds everything; no record ⇒ spawn; a launch not up
     yet ⇒ wait; dead ⇒ spawn gen + 1 with a completed handoff, else resume (even
-    cold); not idle ⇒ wait; a rotation under way ⇒ wait for it (or spawn gen + 1
-    once ready); compacted or ``C ≥ cap`` ⇒ rotate; ≥ 5 min of cache ⇒ reuse;
-    cold only because of the 5m bucket ⇒ reuse in place (m2: rotation is for
-    over-cap sessions); cold on the 1 h bucket ⇒ rotate; no cache reading ⇒ reuse.
+    cold); dead or retired with no handle ⇒ spawn gen + 1 seeded with the prior
+    transcript (task 55: the resume would be doomed); not idle ⇒ wait; a rotation
+    under way ⇒ wait for it (or spawn gen + 1 once ready); compacted or
+    ``C ≥ cap`` ⇒ rotate; ≥ 5 min of cache ⇒ reuse; cold only because of the 5m
+    bucket ⇒ reuse in place (m2: rotation is for over-cap sessions); cold on the
+    1 h bucket ⇒ rotate; no cache reading ⇒ reuse.
     """
     now = require_aware(now)
     role_key = _role_of(key)[0]
@@ -6147,6 +6204,10 @@ def choose_action(ledger: Ledger, state: RunState, key: str, facts: Optional[Ses
     if not alive:
         if handoff_done:
             return PolicyDecision(ACT_SPAWN_NEXT, "dead, a completed handoff exists")
+        if rec.get("status") in (SESSION_DEAD, SESSION_RETIRED) and facts is not None and not facts.has_handle:
+            return PolicyDecision(
+                ACT_SPAWN_NEXT, f"{rec.get('status')}, no handle: spawn the next generation "
+                                f"seeded with the prior transcript")
         return PolicyDecision(ACT_RESUME, "dead, no completed handoff: resume in place")
     assert facts is not None
     if facts.permission_pending or facts.turn_open or facts.status != ST_IDLE:
@@ -6169,6 +6230,63 @@ def choose_action(ledger: Ledger, state: RunState, key: str, facts: Optional[Ses
     if left is not None and facts.cache_ttl is not None:
         return PolicyDecision(ACT_ROTATE, f"cold: the {facts.cache_ttl}s bucket has {int(left)}s left")
     return PolicyDecision(ACT_REUSE, "no cache reading")
+
+
+def retire_blocked(ledger: Ledger, state: RunState, key: str, rec: Dict[str, Any],
+                    facts: Optional[SessionFacts], reading: Optional[SessionReading],
+                    now: datetime, queued: Optional[List[Dict[str, Any]]] = None,
+                    *, sent: bool = False) -> Optional[str]:
+    """Task 55 part A: why the tick may NOT retire session ``key`` yet, or None when it may (D1).
+
+    All six conditions of the design, as one pure check over this pass's facts:
+
+    1. the record is ``live`` and the key is not the driver;
+    2. the key's step is ``done`` (by check rc 0 or marked done);
+    3. alive, idle, no open turn, no pending permission, not in a pane mode;
+    4. no client attached — unknown counts as attached, the same rule ``_Dispatch.reap`` uses;
+    5. no step in flight on it, no unconfirmed outbox entry addressed to it, nothing queued for
+       the key, no rotation under way (and nothing was sent to it this pass);
+    6. quiet for at least :data:`RETIRE_AFTER_S`: the 1 h cache bucket has expired
+       (``cache_left_s <= 0``), or its last turn ended that long ago.
+    """
+    now = require_aware(now)
+    if sent:
+        return "something was sent to the session this pass"
+    step_id = _role_of(key)[1]
+    if step_id is None:
+        return "the driver session is never retired"
+    if rec.get("status") != SESSION_LIVE:
+        return f"record status {rec.get('status')!r}"
+    if not ledger.has_step(step_id):
+        return f"unknown step {step_id!r}"
+    if ((state.get("steps") or {}).get(step_id) or {}).get("status") != DONE:
+        return "the step is not done"
+    if facts is None or reading is None:
+        return "no reading this pass"
+    if not facts.alive:
+        return "not alive"
+    if facts.status != ST_IDLE or facts.turn_open or facts.permission_pending:
+        return f"busy ({facts.status})"
+    if facts.pane_in_mode is not False:
+        return "pane in a mode (or mode unknown)"
+    if reading.attached is None or reading.attached > 0:
+        return "a client is attached (or attachment unknown)"
+    if any(isinstance(s, dict) and (s.get("inflight") or {}).get("session") == rec.get("name")
+           for s in (state.get("steps") or {}).values()):
+        return "a step is in flight on it"
+    if any(e.get("session") == rec.get("name") and not e.get("confirmed_at")
+           for e in state.get("outbox") or []):
+        return "an unconfirmed outbox entry is addressed to it"
+    if queued is None or queued:
+        return "events are queued for the role"
+    if rec.get("rotation"):
+        return "a rotation is under way"
+    if facts.cache_left_s is not None and facts.cache_left_s <= 0:
+        return None
+    stops = _events_of(reading, "stop")
+    if stops and now.timestamp() - stops[-1][0] >= RETIRE_AFTER_S:
+        return None
+    return "still warm (or no turn ever ended on it)"
 
 
 # -- keep warm (§11.5) ---------------------------------------------------------------
@@ -6292,6 +6410,7 @@ EFFECT_KEYS = "keys"        # tmux send-keys (a listed startup dialog); the dial
 EFFECT_SPAWN = "spawn"      # amux-spawn spawn …
 EFFECT_RESUME = "resume"    # amux-spawn resume <name> --json -- "<line>"
 EFFECT_REAP = "reap"        # amux-spawn rm <name>
+EFFECT_RETIRE = "retire"    # amux-spawn stop <name> --by epic-driver (task 55: the handle is kept)
 
 
 @dataclass(frozen=True)
@@ -6677,7 +6796,8 @@ class _Dispatch:
 
     # -- launches --
     def spawn(self, key: str, gen: int, items: List[EventItem], folded: List[Dict[str, Any]],
-              handoff: Optional[Dict[str, Any]] = None) -> None:
+              handoff: Optional[Dict[str, Any]] = None,
+              prior: Optional[Dict[str, Any]] = None) -> None:
         old = self.rec(key)
         directory = (old or {}).get("dir") if handoff else None
         directory = directory or session_dir_for(self.ledger, key, self.worker_dirs)
@@ -6685,6 +6805,8 @@ class _Dispatch:
         lead = [self.role_item(key)]
         if handoff:
             lead.append(EventItem(ITEM_HANDOFF, key, None, handoff))
+        if prior is not None:
+            lead.append(EventItem(ITEM_PRIOR, key, None, prior))
         pe = self.build_event(key, name, VIA_SPAWN, lead + list(items), folded)
         args = spawn_args(self.ledger, key, gen, directory, pe.line, self.session_env)
         taken = name in set(self.readings.amux_names) | set(self.readings.handle_names)
@@ -6692,6 +6814,14 @@ class _Dispatch:
         parked = list((old or {}).get("parked") or [])
         if handoff and old is not None:
             parked.append({"name": old.get("name"), "since": stamp, "gen": old.get("gen")})
+        # Task 55: a generation change files the old conversation's identity in ``history`` — the
+        # handle goes away (reaped, or pruned by gc), the record is what remains.
+        history = list((old or {}).get("history") or [])
+        if old is not None and old.get("gen") != gen:
+            history.append({"name": old.get("name"), "gen": old.get("gen"),
+                            "session_id": old.get("session_id"),
+                            "transcript_path": old.get("transcript_path"),
+                            "retired_at": old.get("retired_at")})
 
         def mutate(st: RunState, pe: PlannedEvent = pe) -> None:
             entry = _commit_event(st, pe, now, host)
@@ -6699,7 +6829,8 @@ class _Dispatch:
                 "name": name, "gen": gen, "dir": directory, "status": SESSION_SPAWNING, "spawned_at": stamp,
                 "resumed_at": [], "model_verified": None, "compacted": False, "parked": list(parked),
                 "rotation": None, "launch_event": pe.event, "launch_via": VIA_SPAWN, "launch_attempts": 1,
-                "launch_error": None, "dialog_answers": [], "last_event": pe.event}
+                "launch_error": None, "dialog_answers": [], "last_event": pe.event,
+                "session_id": None, "transcript_path": None, "history": list(history)}
             if taken:
                 st["sessions"][key]["launch_error"] = {
                     "kind": VIA_SPAWN, "at": stamp, "rc": None, "reason": "name_in_use",
@@ -6798,15 +6929,22 @@ class _Dispatch:
 
     def spawn_next(self, key: str, items: List[EventItem]) -> None:
         """§11.3 steps 3–4: gen + 1 seeded with the handoff and every event queued meanwhile; the old
-        session is parked (reaped once the new one has started)."""
+        session is parked (reaped once the new one has started).
+
+        Task 55: a dead or retired record with no handle (gc pruned it, or ``amux-spawn rm`` did)
+        has no handoff to seed from — the prior generation's transcript is named instead, so the
+        new session can read back what it needs. Nothing is parked: there is nothing to reap."""
         rec = self.rec(key) or {}
         rot = rec.get("rotation") or {}
         path = (rot.get("handoff") or {}).get("path") or rot.get("handoff_path")
         folded = [e for e in self.st.get("outbox") or []
                   if e.get("to") == key and ITEM_ROTATE not in (e.get("kinds") or [])
                   and (_unsent(e) or (e.get("confirmed_at") and not _entry_complete(e)))]
-        self.spawn(key, int(rec.get("gen") or 1) + 1, items, folded,
-                   handoff={"path": path, "from": rec.get("name")})
+        handoff = {"path": path, "from": rec.get("name")} if path else None
+        prior = None if handoff is not None else {
+            "transcript_path": rec.get("transcript_path"), "session_id": rec.get("session_id"),
+            "from": rec.get("name")}
+        self.spawn(key, int(rec.get("gen") or 1) + 1, items, folded, handoff=handoff, prior=prior)
 
     def rotate(self, key: str, facts: Optional[SessionFacts]) -> None:
         rec = self.rec(key) or {}
@@ -7196,13 +7334,57 @@ class _Dispatch:
                                     effect=Effect(EFFECT_REAP, key, pname, args=tuple(reap_args(pname))),
                                     on_result=reaped))
 
+    def retire(self) -> None:
+        """Task 55 part A (D1): stop a finished worker session — ``amux-spawn stop``, handle kept.
+
+        The six conditions live in :func:`retire_blocked`; a pass that is paused retires nothing.
+        A failure records ``retire_error`` on the record and raises no alarm (like ``reap_error``);
+        the next tick tries again while the conditions hold."""
+        if self.paused:
+            return
+        for key, rec in (self.st.get("sessions") or {}).items():
+            if rec.get("status") != SESSION_LIVE:
+                continue
+            facts = self.recon.sessions.get(key)
+            reading = self.reading(rec.get("name"))
+            why = retire_blocked(self.ledger, self.st, key, rec, facts, reading, self.now,
+                                 queued=self.queued_for(key), sent=key in self.sent)
+            if why is not None:
+                continue
+            name = str(rec.get("name"))
+            stamp = self.stamp
+
+            def retiring(st: RunState, k: str = key) -> None:
+                r = (st.get("sessions") or {}).get(k)
+                if r is not None:
+                    r["retiring_at"] = stamp
+
+            def retired(st: RunState, outcome: EffectOutcome, at: datetime, k: str = key) -> None:
+                r = (st.get("sessions") or {}).get(k)
+                if r is None:
+                    return
+                r.pop("retiring_at", None)
+                if outcome.ok:
+                    r["status"] = SESSION_RETIRED
+                    r["retired_at"] = iso(at)
+                    r["retire_error"] = None
+                    return
+                res = outcome.result
+                r["retire_error"] = (((res.stderr or "") + (res.error or "")).strip()[-300:]) \
+                    if res is not None else "failed"
+                r["retire_error"] = r["retire_error"] or "failed"
+            self.add(DispatchOp(label=f"retire {name} (step done, quiet for {RETIRE_AFTER_S // 60} min)",
+                                mutate=retiring,
+                                effect=Effect(EFFECT_RETIRE, key, name, args=tuple(stop_args(name))),
+                                on_result=retired))
+
 
 def plan_dispatch(ledger: Ledger, state: RunState, recon: ReconcileResult, readings: Readings,
                   now: datetime, *, paths: RunPaths, selection: Optional[Selection] = None,
                   check_outcomes: Iterable[CheckOutcome] = (), items: Iterable[EventItem] = (),
                   worker_dirs: Optional[Dict[str, str]] = None, host: Optional[str] = None,
                   paused: bool = False, session_env: Optional[Dict[str, str]] = None) -> DispatchPlan:
-    """Tick step 6–7 (§23): every event, send, launch, key, reap and ping of this pass, as ops.
+    """Tick step 6–7 (§23): every event, send, launch, key, reap, retire and ping of this pass, as ops.
 
     ``state`` is the reconciled state (``recon.state``, after checks and
     ``advance_schedule``); it is not modified. Items: 50-05's (``recon.items``),
@@ -7239,6 +7421,7 @@ def plan_dispatch(ledger: Ledger, state: RunState, recon: ReconcileResult, readi
     for key in keys:
         d.session(key, by_key.get(key, []))
     d.reap()
+    d.retire()
     d.plan.preview = d.st
     return d.plan
 
@@ -7302,6 +7485,8 @@ def run_effect(world: World, effect: Effect) -> EffectOutcome:
         return EffectOutcome(effect, ran=True, result=world.resume(list(effect.args)))
     if effect.kind == EFFECT_REAP:
         return EffectOutcome(effect, ran=True, result=world.reap(list(effect.args)))
+    if effect.kind == EFFECT_RETIRE:
+        return EffectOutcome(effect, ran=True, result=world.stop(list(effect.args)))
     raise ValueError(f"unknown effect {effect.kind!r}")
 
 
@@ -7309,6 +7494,7 @@ def run_effect(world: World, effect: Effect) -> EffectOutcome:
 #: pane twice first). 50-08's deadline gate starts an effect only when this much time is left.
 EFFECT_MAX_S: Dict[str, float] = {
     EFFECT_SPAWN: SPAWN_TIMEOUT_S, EFFECT_RESUME: RESUME_TIMEOUT_S, EFFECT_REAP: REAP_TIMEOUT_S,
+    EFFECT_RETIRE: STOP_TIMEOUT_S,
     EFFECT_SEND: SEND_TIMEOUT_S + 2 * TMUX_READ_TIMEOUT_S, EFFECT_KEYS: KEYS_TIMEOUT_S + 2 * TMUX_READ_TIMEOUT_S,
 }
 
@@ -9155,7 +9341,8 @@ def status_data(world: World, active: Dict[str, Any], paths: RunPaths, ledger: O
                 "key": key, "name": rec.get("name"),
                 "state": session_status(reading) if reading is not None else str(rec.get("status")),
                 "cache": cache, "ctx": ctx, "cap": role.cap if role is not None else None, "gen": rec.get("gen"),
-                "model": "ok" if mv is True else "mismatch" if mv is False else "?"})
+                "model": "ok" if mv is True else "mismatch" if mv is False else "?",
+                "retired_at": rec.get("retired_at") if rec.get("status") == SESSION_RETIRED else None})
     for e in state.get("outbox") or []:
         sends = e.get("sends") or []
         data["outbox"].append({
@@ -9184,6 +9371,9 @@ def render_status(data: Dict[str, Any]) -> str:
         f"; inhibitor {'held' if inh['lock'] else 'NOT held'})"
     pause = "not paused" if not p else f"PAUSED since {p.get('at') or '?'}" + (f": {p['reason']}" if p.get("reason") else "")
     lines = [f"epic-driver {data['epic']} · run {data['run_id']} · {on} · {pause}"]
+    retired_rows = [r for r in data["sessions"] if r.get("retired_at")]
+    if retired_rows:
+        lines[0] += f" · {len(retired_rows)} retired"
     err = data.get("last_tick_error")
     err_text = "none" if not err else (f"{err.get('at')} {err.get('error')}" if isinstance(err, dict) else str(err))
     state_word = "never" if not data.get("last_tick_at") else ("ok" if not err else "ERROR")
@@ -9203,12 +9393,17 @@ def render_status(data: Dict[str, Any]) -> str:
     lines += ["", "STEPS", f"  {'id':<20} {'status':<11} {'since':<12} detail"]
     lines += [f"  {r['id']:<20} {r['status']:<11} {r['since']:<12} {r['detail']}" for r in data["steps"]] or ["  (none)"]
     lines += ["SESSIONS", f"  {'key':<16} {'name':<34} {'state':<9} {'cache':<10} {'ctx':<12} gen  model"]
-    for r in data["sessions"]:
+    live_rows = [r for r in data["sessions"] if not r.get("retired_at")]
+    for r in live_rows:
         ctx = "-" if r["ctx"] is None else f"{round(r['ctx'] / 1000)}K/{round((r['cap'] or 0) / 1000)}K"
         lines.append(f"  {r['key']:<16} {str(r['name']):<34} {r['state']:<9} {r['cache']:<10} {ctx:<12} "
                      f"{str(r['gen']):<4} {r['model']}")
-    if not data["sessions"]:
+    if not live_rows:
         lines.append("  (none)")
+    if retired_rows:
+        lines += ["RETIRED", f"  {'key':<16} {'name':<34} retired"]
+        for r in retired_rows:
+            lines.append(f"  {r['key']:<16} {str(r['name']):<34} {_short(r.get('retired_at'))}")
     lines.append("OUTBOX")
     for r in data["outbox"]:
         sent = f"sent {_short(r['sent'], '%H:%M:%S')}" if r["sent"] else f"queued ({r['deferrals']} deferrals)"

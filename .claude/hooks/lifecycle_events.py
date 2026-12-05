@@ -62,6 +62,10 @@ EVENT_STOP = "stop"
 EVENT_SUBAGENT_STOP = "subagent_stop"
 EVENT_PERMISSION_PROMPT = "permission_prompt"
 EVENT_SESSION_END = "session_end"
+#: Task 55: the marker ``amux-spawn stop`` appends. NOT a hook event (it is in no
+#: hook's vocabulary), so it stays out of EVENT_TYPES; the reducer counts it as an
+#: unknown type and its ``ts`` still advances the activity clock.
+EVENT_STOPPED = "stopped"
 
 EVENT_TYPES = frozenset({
     EVENT_TURN_START,
@@ -84,6 +88,7 @@ def make_event(
     background_tasks_count: int = 0,
     permission_pending: bool = False,
     last_state: str | None = None,
+    by: str | None = None,
 ) -> dict[str, Any]:
     """Build a lifecycle event record.
 
@@ -113,6 +118,8 @@ def make_event(
     record["permission_pending"] = permission_pending
     if last_state is not None:
         record["last_state"] = last_state
+    if by is not None:
+        record["by"] = by
     return record
 
 
@@ -220,6 +227,7 @@ def append_event(
     background_tasks_count: int = 0,
     permission_pending: bool = False,
     last_state: str | None = None,
+    by: str | None = None,
 ) -> None:
     """Append one lifecycle event to the log.  **Fail-soft: never raises.**
 
@@ -240,6 +248,7 @@ def append_event(
             background_tasks_count=background_tasks_count,
             permission_pending=permission_pending,
             last_state=last_state,
+            by=by,
         )
         data = serialize_bounded(record)
         # O_APPEND + O_CREAT: atomic append, auto-create, mode 0600.

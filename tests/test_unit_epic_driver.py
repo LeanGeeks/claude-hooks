@@ -3451,12 +3451,14 @@ class DispatchWorld(ReconWorld):
         super().__init__(**kw)
         self.tdir = tdir
         self.spawns, self.created, self.resumes, self.sends, self.keys, self.reaps = [], [], [], [], [], []
+        self.stops = []
         self.landed = []
         self.mode = {}
         self.reply = {}
         self.spawn_error = None
         self.resume_error = None
         self.key_error = None
+        self.stop_error = None
 
     def _stamp(self, seconds):
         return edl.iso(self.clock + timedelta(seconds=seconds))
@@ -3538,6 +3540,27 @@ class DispatchWorld(ReconWorld):
         self.handles = [h for h in self.handles if h.get("name") != name]
         self.amux = [n for n in self.amux if n != name]
         return edl.CommandResult(rc=0, stdout=f"amux-spawn rm: {name} (idle) removed\n")
+
+    def stop(self, args):
+        """Task 55: amux-spawn stop — the tmux session goes, the handle stays, and the
+        dying process writes its ``session_end`` (the producer hook's wording)."""
+        args = list(args)
+        name = args[1]
+        self.stops.append(args)
+        if self.stop_error:
+            return edl.CommandResult(rc=1, stderr=self.stop_error)
+        if not self.tmux.get(name, {}).get("present"):
+            return edl.CommandResult(rc=0, stdout=json.dumps(
+                {"name": name, "state_at_stop": "terminated", "stopped": False}))
+        self.tmux[name] = {"present": False}
+        t = self._stamp(0)
+        self.events.setdefault(name, []).append(ev("stopped", t, state="idle"))
+        self.events[name].append(ev("session_end", t, state="terminated"))
+        h = self._handle(name)
+        if h is not None:
+            h["state"] = "terminated"
+        return edl.CommandResult(rc=0, stdout=json.dumps(
+            {"name": name, "state_at_stop": "idle", "stopped": True}) + "\n")
 
     def amux_send(self, name, line):
         self.sends.append((name, line))
@@ -4928,6 +4951,229 @@ class TestCrashSafety(_Disp):
                               and "wait_expired" in Path(ln.split("read ", 1)[1]).read_text()]
                     self.assertEqual((wakes, len(landed)), ({"E-1"}, 1))
                     self.assertEqual(st["steps"]["A"]["status"], "verifying")
+
+
+# -- task 55 part A: retire finished worker sessions (D1) ----------------------------
+
+class TestRetire(_Disp):
+    WNAME = "t-w-t-impl-w-g1"
+
+    def worker_done(self, L, st, key="impl:W", name=WNAME, *, step_done=True,
+                    entries=None, events=None, **kw):
+        """A live, idle, detached worker session whose last turn ended at 08:30 (90 min before
+        NOW) — quiet past RETIRE_AFTER_S on both clocks (the 1 h bucket is expired too)."""
+        if step_done:
+            edl.mark_done(L, st, "W", T("2026-11-24T06:00:00Z"))
+        if entries is None:
+            entries = [u("2026-11-24T06:00:01Z", "EVENT E-0: read /x"), usage_entry("2026-11-24T08:30:00Z")]
+        if events is None:
+            events = [ev("turn_start", "2026-11-24T06:00:01Z"), ev("stop", "2026-11-24T08:30:00Z", state="idle")]
+        return self.live(st, key=key, name=name, entries=entries, events=events, **kw)
+
+    def decide(self, L, st, key="impl:W"):
+        res, readings = self.reconcile(L, st)
+        rec = res.state["sessions"].get(key)
+        reading = readings.by_name().get((rec or {}).get("name"))
+        return edl.choose_action(L, res.state, key, res.sessions.get(key), self.now(),
+                                 handoff_done=edl.handoff_complete(rec, reading))
+
+    def test_retire_happens_when_all_six_conditions_hold(self):
+        L, st = self.worker_ledger()
+        self.worker_done(L, st)
+        st2, plan, _, _ = self.tick(L, st)
+        self.assertEqual(self.world.stops, [["stop", self.WNAME, "--by", "epic-driver"]])
+        self.assertTrue(any(op.effect.kind == edl.EFFECT_RETIRE for op in plan.ops))
+        rec = st2["sessions"]["impl:W"]
+        self.assertEqual(rec["status"], edl.SESSION_RETIRED)
+        self.assertTrue(rec["retired_at"])
+        self.assertIsNone(rec["retire_error"])
+        # the next reconcile: retired and not alive stays retired, with no died fact
+        res, _ = self.reconcile(L, st2)
+        self.assertEqual(res.state["sessions"]["impl:W"]["status"], edl.SESSION_RETIRED)
+        self.assertFalse(res.sessions["impl:W"].died)
+
+    def test_a_retired_session_someone_started_again_reconciles_back_to_live(self):
+        L, st = self.worker_ledger()
+        self.worker_done(L, st)
+        st["sessions"]["impl:W"]["status"] = edl.SESSION_RETIRED
+        res, _ = self.reconcile(L, st)
+        self.assertEqual(res.state["sessions"]["impl:W"]["status"], edl.SESSION_LIVE)
+
+    def _blocked(self, why):
+        if why == "driver role":
+            L, st = self.ledger()
+            edl.mark_done(L, st, "A", T("2026-11-24T06:00:00Z"))
+            self.live(st)
+            return L, st
+        L, st = self.worker_ledger()
+        if why == "step not done":
+            rec, handle, tp = self.worker_done(L, st, step_done=False)
+        elif why == "busy":
+            rec, handle, tp = self.worker_done(L, st, events=[ev("turn_start", "2026-11-24T09:59:00Z")])
+        elif why == "attached":
+            rec, handle, tp = self.worker_done(L, st, display={"pane_dead": "0", "pane_in_mode": "0",
+                                                               "session_attached": "1", "pane_pid": "4242"})
+        elif why == "attachment unknown":
+            rec, handle, tp = self.worker_done(L, st, display={"pane_dead": "0", "pane_in_mode": "0",
+                                                               "session_attached": "", "pane_pid": "4242"})
+        elif why == "pane in a mode":
+            rec, handle, tp = self.worker_done(L, st, display=dict(IDLE_DISPLAY, pane_in_mode="1"))
+        elif why == "pane mode unknown":
+            rec, handle, tp = self.worker_done(L, st, display=dict(IDLE_DISPLAY, pane_in_mode=""))
+        elif why == "still warm":
+            rec, handle, tp = self.worker_done(
+                L, st, entries=[u("2026-11-24T06:00:01Z", "EVENT E-0: read /x"),
+                                usage_entry("2026-11-24T09:55:00Z")],
+                events=[ev("turn_start", "2026-11-24T06:00:01Z"),
+                        ev("stop", "2026-11-24T09:55:00Z", state="idle")])
+        else:
+            rec, handle, tp = self.worker_done(L, st)
+            if why == "inflight":
+                st["steps"]["W"]["inflight"] = {"step": "W", "event": "E-9",
+                                                "started_at": "2026-11-24T06:00:00Z",
+                                                "session": self.WNAME}
+            elif why == "unconfirmed outbox":
+                self.outbox(st, "E-9", name=self.WNAME, steps=["W"])
+            elif why == "queued":
+                entry = self.outbox(st, "E-9", name=self.WNAME, steps=["W"])
+                entry["to"], entry["sends"], entry["via"] = "impl:W", [], "send"
+            elif why == "rotation":
+                rec["rotation"] = {"event": "E-7", "requested_at": "2026-11-24T09:00:00Z",
+                                   "handoff_path": "/x/h.md", "ticks": 0}
+            else:
+                raise AssertionError(why)
+        return L, st
+
+    def test_each_condition_blocks_the_retire_on_its_own(self):
+        for why in ("driver role", "step not done", "busy", "attached", "attachment unknown",
+                    "pane in a mode", "pane mode unknown",
+                    "inflight", "unconfirmed outbox", "queued", "rotation", "still warm"):
+            with self.subTest(why=why):
+                self.world.stops = []
+                L, st = self._blocked(why)
+                st2, plan, _, _ = self.tick(L, st)
+                self.assertEqual(self.world.stops, [], why)
+                self.assertFalse(any(op.effect.kind == edl.EFFECT_RETIRE for op in plan.ops), why)
+                if why != "driver role":
+                    self.assertEqual(st2["sessions"]["impl:W"]["status"], edl.SESSION_LIVE, why)
+
+    def test_a_paused_pass_retires_nothing(self):
+        L, st = self.worker_ledger()
+        self.worker_done(L, st)
+        _, plan, _, _ = self.tick(L, st, paused=True)
+        self.assertEqual(self.world.stops, [])
+        self.assertFalse(any(op.effect.kind == edl.EFFECT_RETIRE for op in plan.ops))
+
+    def test_a_retire_failure_records_the_error_and_raises_no_alarm(self):
+        L, st = self.worker_ledger()
+        self.worker_done(L, st)
+        self.world.stop_error = "amux-spawn stop: error: amux failed\n"
+        st2, plan, _, _ = self.tick(L, st)
+        self.assertEqual(st2["sessions"]["impl:W"]["status"], edl.SESSION_LIVE)
+        self.assertEqual(st2["sessions"]["impl:W"]["retire_error"], "amux-spawn stop: error: amux failed")
+        self.assertEqual(self.conds(L, st2), [])               # no alarm, like reap_error
+        # the next tick tries again while the conditions hold
+        self.world.stop_error = None
+        st3, _, _, _ = self.tick(L, st2, advance=600)
+        self.assertEqual(st3["sessions"]["impl:W"]["status"], edl.SESSION_RETIRED)
+        self.assertIsNone(st3["sessions"]["impl:W"]["retire_error"])
+
+    def test_the_reconcile_copies_the_handle_identity_into_the_record(self):
+        L, st = self.worker_ledger()
+        rec, handle, tp = self.worker_done(L, st)
+        handle["session_id"] = "11111111-2222-3333-4444-555555555555"
+        res, _ = self.reconcile(L, st)
+        out = res.state["sessions"]["impl:W"]
+        self.assertEqual((out["session_id"], out["transcript_path"]),
+                         ("11111111-2222-3333-4444-555555555555", str(tp)))
+
+    def test_retired_with_a_handle_resumes_like_dead(self):
+        L, st = self.worker_ledger()
+        self.worker_done(L, st, alive=False)
+        st["sessions"]["impl:W"]["status"] = edl.SESSION_RETIRED
+        d = self.decide(L, st, key="impl:W")
+        self.assertEqual(d.action, edl.ACT_RESUME, d.reason)
+        # with a completed handoff it is spawn_next, exactly like a dead record
+        handoff = self.tmp / "h.md"
+        handoff.write_text("# Handoff\n")
+        os.utime(str(handoff), (self.epoch("2026-11-24T09:30:00Z"),) * 2)
+        st["sessions"]["impl:W"]["rotation"] = {
+            "event": "E-7", "requested_at": "2026-11-24T09:20:00Z", "handoff_path": str(handoff),
+            "ticks": 0, "handoff": {"path": str(handoff), "at": "2026-11-24T09:30:00Z", "event": "E-7"}}
+        self.assertEqual(self.decide(L, st, key="impl:W").action, edl.ACT_SPAWN_NEXT)
+
+    def _no_handle_record(self, L, st, status):
+        rec, handle, tp = self.worker_done(L, st, alive=False, handle=False)
+        rec["status"] = status
+        rec["session_id"] = "11111111-2222-3333-4444-555555555555"
+        rec["transcript_path"] = str(tp)
+        entry = self.outbox(st, "E-9", name=self.WNAME, steps=["W"])
+        entry["to"], entry["sends"], entry["via"] = "impl:W", [], "send"
+        return rec, tp
+
+    def test_dead_or_retired_without_a_handle_spawns_the_next_generation(self):
+        for status in (edl.SESSION_DEAD, edl.SESSION_RETIRED):
+            with self.subTest(status=status):
+                L, st = self.worker_ledger()
+                rec, tp = self._no_handle_record(L, st, status)
+                st2, plan, _, _ = self.tick(L, st)
+                self.assertIn("t-impl-w-g2", [s[1] for s in self.world.spawns])
+                worker = next(pe for pe in plan.events if pe.to == "impl:W")
+                self.assertIn(str(tp), worker.text)                  # the seed names the old transcript
+                self.assertIn("11111111-2222-3333-4444-555555555555", worker.text)
+                self.assertEqual(st2["sessions"]["impl:W"]["gen"], 2)
+                self.assertEqual(st2["sessions"]["impl:W"]["history"], [{
+                    "name": self.WNAME, "gen": 1, "session_id": "11111111-2222-3333-4444-555555555555",
+                    "transcript_path": str(tp), "retired_at": None}])
+
+    def test_a_record_with_no_recorded_identity_names_no_none_transcript(self):
+        """Review 55-1: the legacy records (037's hand-removed pair) carry neither
+        transcript_path nor session_id — the seed says so instead of pointing at ``None``."""
+        L, st = self.worker_ledger()
+        rec, _tp = self._no_handle_record(L, st, edl.SESSION_DEAD)
+        rec.pop("session_id")
+        rec.pop("transcript_path")
+        st2, plan, _, _ = self.tick(L, st)
+        self.assertIn("t-impl-w-g2", [s[1] for s in self.world.spawns])
+        worker = next(pe for pe in plan.events if pe.to == "impl:W")
+        self.assertNotIn("None", worker.text)
+        self.assertIn("No transcript pointer was recorded for the previous generation", worker.text)
+        self.assertIn("act on the items below", worker.text)
+
+    def test_the_new_generation_gets_the_new_handle_identity_at_the_next_reconcile(self):
+        L, st = self.worker_ledger()
+        rec, tp = self._no_handle_record(L, st, edl.SESSION_DEAD)
+        st2, _, _, _ = self.tick(L, st)
+        self.assertIsNone(st2["sessions"]["impl:W"]["session_id"])
+        new = self.world._handle("t-w-t-impl-w-g2")
+        new["session_id"] = "99999999-2222-3333-4444-555555555555"
+        res, _ = self.reconcile(L, st2)
+        self.assertEqual(res.state["sessions"]["impl:W"]["session_id"],
+                         "99999999-2222-3333-4444-555555555555")
+
+    def test_the_status_screen_has_its_own_retired_group_and_count(self):
+        data = {"enabled": True, "epic": "t", "run_id": "epic-t",
+                "timer": {"active": True, "next": "x"}, "inhibitor": {"active": True, "lock": True},
+                "paused": None, "last_tick_at": "2026-11-24T10:00:00Z", "last_tick_ago_s": 60,
+                "last_tick_ok_at": None, "last_tick_error": None, "tick_seq": 1,
+                "tmux": {"pid": 1, "scope": "x"}, "listener": "active",
+                "stamps": {"checked": True, "ok": True, "problem": None, "revision": "r"},
+                "phase": None, "ledger_problem": None,
+                "steps": [], "outbox": [], "questions": [], "grants": [], "alarms": [],
+                "notify_failures": [],
+                "sessions": [
+                    {"key": "driver", "name": "ws-t-driver-g1", "state": "idle", "cache": "warm 9m",
+                     "ctx": 100000, "cap": 250000, "gen": 1, "model": "ok", "retired_at": None},
+                    {"key": "impl:W", "name": self.WNAME, "state": "dead", "cache": "-", "ctx": None,
+                     "cap": None, "gen": 1, "model": "?", "retired_at": "2026-12-05T09:00:00Z"},
+                    {"key": "rev:W", "name": "t-w-t-rev-w-g1", "state": "dead", "cache": "-", "ctx": None,
+                     "cap": None, "gen": 1, "model": "?", "retired_at": "2026-12-05T09:10:00Z"}]}
+        text = edl.render_status(data)
+        self.assertIn("· 2 retired", text.splitlines()[0])
+        self.assertIn("RETIRED", text)
+        self.assertIn(f"impl:W           {self.WNAME}", text)
+        self.assertIn("12-05 09:00", text)
+        self.assertNotIn(f"rev:W", text.split("SESSIONS", 1)[1].split("RETIRED", 1)[0])
 
 
 class TestDispatchContract(_Disp):

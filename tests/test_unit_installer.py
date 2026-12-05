@@ -5395,9 +5395,13 @@ class TestEpicDriverFeature(InstallerTestBase):
         unit_dir = self.tmp_home / ".config" / "systemd" / "user"
         for name, lines in _EPIC_DRIVER_UNITS.items():
             self.assertEqual((unit_dir / name).read_text().splitlines(), lines, name)
-        # daemon-reload went through the seam; no unit was enabled or started
+        # daemon-reload went through the seam; no EPIC-DRIVER unit was enabled or started.
+        # Whitelist instead of enumerate (review 55-7): the ONLY enable this run may
+        # issue is the promoted amux prerequisite's gc timer, so a future default-on
+        # sub-toggle elsewhere cannot widen this silently.
         self.assertIn("ext_systemd_daemon_reload", out)
-        self.assertNotIn("ext_systemd_enable", out)
+        enables = [ln for ln in out.splitlines() if "ext_systemd_enable" in ln]
+        self.assertEqual([ln for ln in enables if "claude-amux-gc.timer" not in ln], [], enables)
         self.assertEqual([p.name for p in unit_dir.iterdir() if p.is_dir() or p.is_symlink()], [])
         self.assertFalse((self.tmp_home / ".local" / "state" / "epic-driver").exists())
         # the probe sees it, and the manifest records it
@@ -5524,6 +5528,146 @@ class TestEpicDriverFeature(InstallerTestBase):
             self.assertIn(f"ext_systemd_disable: would disable {name}", out)
         self.assertTrue((state / "state.json").is_file(), "the run state must survive an uninstall")
         self.assertFalse(run_probe(self.tmp_home, "epic-driver"))
+
+
+# =============================================================================
+# Task 55 part D — the amux-gc timer units and sub-toggle
+# =============================================================================
+
+_AMUX_GC_SERVICE_LINES = [
+    "[Unit]",
+    "Description=Claude amux state garbage collector",
+    "",
+    "[Service]",
+    "Type=oneshot",
+    "Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin",
+    "ExecStart=%h/.local/bin/amux-spawn gc --registrations",
+]
+
+_AMUX_GC_TIMER_LINES = [
+    "[Unit]",
+    "Description=Claude amux state garbage collector timer",
+    "",
+    "[Timer]",
+    "OnCalendar=daily",
+    "Persistent=true",
+    "RandomizedDelaySec=1h",
+    "Unit=claude-amux-gc.service",
+    "",
+    "[Install]",
+    "WantedBy=timers.target",
+]
+
+
+class TestAmuxGcFeature(InstallerTestBase):
+    """The gc timer rides the amux feature (task 55 D); the sub-toggle is on by default."""
+
+    def _install(self, *extra):
+        result = run_installer(self.tmp_home, ["--only", "amux", "--yes", *extra])
+        self.assertEqual(result.returncode, 0, result.stdout[-600:] + result.stderr[-600:])
+        return result
+
+    def _unit_dir(self) -> Path:
+        return self.tmp_home / ".config" / "systemd" / "user"
+
+    def test_install_writes_the_units_and_enables_the_timer_by_default(self):
+        result = self._install()
+        out = result.stdout + result.stderr
+        service = self._unit_dir() / "claude-amux-gc.service"
+        timer = self._unit_dir() / "claude-amux-gc.timer"
+        self.assertEqual(service.read_text().splitlines(), _AMUX_GC_SERVICE_LINES)
+        self.assertEqual(timer.read_text().splitlines(), _AMUX_GC_TIMER_LINES)
+        # C.3 is wired ON in the timer: dropping it later is a one-line unit edit
+        self.assertIn("ExecStart=%h/.local/bin/amux-spawn gc --registrations", service.read_text())
+        # enabled by default: the seam was asked (and only logged, under NO_EXTERNAL)
+        self.assertIn("[NO_EXTERNAL] ext_systemd_enable: would enable and restart "
+                      "claude-amux-gc.timer", out)
+        self.assertEqual(read_manifest(self.tmp_home)["features"]["amux"]["options"]["amux-gc"], True)
+
+    def test_a_recorded_false_keeps_the_timer_off(self):
+        self._install()
+        manifest = self.tmp_home / ".claude" / "install-manifest.json"
+        data = json.loads(manifest.read_text())
+        data["features"]["amux"]["options"]["amux-gc"] = False
+        manifest.write_text(json.dumps(data))
+        result = self._install()           # manifest replay
+        out = result.stdout + result.stderr
+        self.assertIn("amux-gc not enabled", out)
+        self.assertNotIn("ext_systemd_enable: would enable and restart claude-amux-gc.timer", out)
+        self.assertEqual(read_manifest(self.tmp_home)["features"]["amux"]["options"]["amux-gc"], False)
+        # the units themselves are still written and refreshed
+        self.assertTrue((self._unit_dir() / "claude-amux-gc.timer").exists())
+
+    def test_a_manifest_without_the_key_replays_the_timer_on(self):
+        """A manifest that predates amux-gc carries no decision: the replay loop's
+        absent→default branch applies the sub-toggle's default (on), so the timer
+        is enabled on a plain `--yes` replay (review 55-5)."""
+        self._install()
+        manifest = self.tmp_home / ".claude" / "install-manifest.json"
+        data = json.loads(manifest.read_text())
+        del data["features"]["amux"]["options"]["amux-gc"]
+        manifest.write_text(json.dumps(data))
+        result = run_installer(self.tmp_home, ["--yes"])           # no selection → true replay
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("ext_systemd_enable: would enable and restart claude-amux-gc.timer", out)
+        self.assertEqual(read_manifest(self.tmp_home)["features"]["amux"]["options"]["amux-gc"], True)
+
+    def test_uninstall_disables_and_removes_the_units(self):
+        self._install()
+        result = run_installer(self.tmp_home, ["--uninstall", "amux", "--yes"])
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        for name in ("claude-amux-gc.service", "claude-amux-gc.timer"):
+            self.assertFalse((self._unit_dir() / name).exists(), name)
+            self.assertIn(f"ext_systemd_disable: would disable {name}", out)
+
+    def test_the_probe_reads_the_enabled_state_of_the_timer(self):
+        text = INSTALL_SH.read_text()
+
+        def fn(name):
+            m = _re.search(rf"^{name}\(\) \{{.*?^\}}$", text, _re.DOTALL | _re.MULTILINE)
+            self.assertIsNotNone(m, f"{name} not found in install.sh")
+            return m.group(0)
+
+        for enabled_rc in (0, 3):
+            with self.subTest(enabled_rc=enabled_rc):
+                script = self.tmp_home / f"_gc_probe_{enabled_rc}.sh"
+                script.write_text(
+                    "#!/bin/bash\nset -uo pipefail\n"
+                    "CLAUDE_INSTALL_NO_EXTERNAL=0\n"     # the real seam path; systemctl is stubbed
+                    "export CLAUDE_INSTALL_NO_EXTERNAL\n"
+                    "systemctl() { return " + str(enabled_rc) + "; }\n"
+                    "log_info() { :; }\n"
+                    + fn("ext_systemd_user") + "\n"
+                    + fn("ext_systemd_is_enabled") + "\n"
+                    + fn("feature_amux_gc_probe") + "\n"
+                    + "feature_amux_gc_probe\n"
+                )
+                script.chmod(0o755)
+                proc = subprocess.run(["bash", str(script)], capture_output=True, text=True)
+                self.assertEqual(proc.returncode == 0, enabled_rc == 0,
+                                 f"probe exit {proc.returncode}: {proc.stdout}{proc.stderr}")
+
+    def test_enable_disable_subcommands_manage_the_toggle(self):
+        self._install()
+        result = run_installer(self.tmp_home, ["disable", "amux-gc"])
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("ext_systemd_disable: would disable claude-amux-gc.timer", out)
+        self.assertEqual(read_manifest(self.tmp_home)["features"]["amux"]["options"]["amux-gc"], False)
+        result = run_installer(self.tmp_home, ["enable", "amux-gc"])
+        out = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, out)
+        self.assertIn("ext_systemd_enable: would enable and restart claude-amux-gc.timer", out)
+        self.assertEqual(read_manifest(self.tmp_home)["features"]["amux"]["options"]["amux-gc"], True)
+
+    def test_the_toggle_ids_and_parent_mapping_cover_amux_gc(self):
+        text = INSTALL_SH.read_text()
+        self.assertIn("amux-gc", _re.search(r"VALID_SUBOPTIONS=\(([^)]*)\)", text).group(1))
+        self.assertIn("amux-gc)             parent=\"amux\"", text)
+        self.assertIn("feature_amux_suboptions() { echo \"amux-autowrap amux-gc\"; }", text)
+        self.assertIn("suboption_amux_gc_default()            { echo \"true\"; }", text)
 
 
 if __name__ == "__main__":

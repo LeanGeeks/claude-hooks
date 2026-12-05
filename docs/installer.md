@@ -97,7 +97,7 @@ Twelve features, in registry (execution) order. The registry order matters:
 | `permission-hooks` | Permission hooks (PreToolUse, PermissionRequest, PostToolUse) | install | — | — |
 | `telegram` | Telegram integration (approvals, notifications, reply-injection) | install | user-site `.pth`, `~/.local/bin/claude-roles` | `permission-hooks` |
 | `profiles` | Model profiles (`~/.claude/profiles.toml`) | install | — | — |
-| `amux` | amux integration (launcher, tmux options, bash completion) | install | `/usr/local/bin/amux`, `~/.tmux.conf` + live tmux server, `~/.local/bin/amux-spawn`, bash-completion dir | `profiles` |
+| `amux` | amux integration (launcher, tmux options, bash completion) | install | `/usr/local/bin/amux`, `~/.tmux.conf` + live tmux server, `~/.local/bin/amux-spawn`, bash-completion dir, 2 systemd unit files (gc timer) | `profiles` |
 | `keep-awake` | Keep the machine awake while agents work (logind inhibitor per working session) | install | — (takes a logind lock at runtime) | `systemd-inhibit` on PATH (else a no-op) |
 | `permissions-allowlist` | Global permissions allowlist (union or overwrite mode) | install | — | — |
 | `context-mcp` | MCP: context-usage (registers `uv --script` MCP server) | install | `~/.claude.json` | `uv` on PATH |
@@ -162,6 +162,8 @@ to install.
 - `~/.local/bin/amux-spawn` and bash-completion symlinks
 - `~/.tmux.conf` — marked tmux options block (focus-events, set-titles)
 - Live `tmux set -g` commands applied to any running tmux server
+- `~/.config/systemd/user/claude-amux-gc.{service,timer}` — the daily amux-state
+  garbage collector (task 55); enabled by the `amux-gc` sub-toggle (on by default)
 - Sub-toggle `amux-autowrap`: writes one sourcing line to `~/.bashrc`
 
 **`keep-awake`**
@@ -267,13 +269,16 @@ When `stamps.json` is (re)written:
 
 ## Sub-toggles
 
-Four nested opt-ins. Each is off by default and must be explicitly enabled after
-the parent feature is installed.
+Five nested opt-ins. Each is off by default and must be explicitly enabled after
+the parent feature is installed — except `amux-gc`, which is **on by default**
+(task 55 D3: a new machine gets the daily amux-state garbage collector from the
+normal install; turn it off with `./install.sh disable amux-gc`).
 
 | id | Parent | Default | What it writes |
 |----|--------|---------|----------------|
 | `profiles-autosource` | `profiles` | off | `~/.bashrc` — one marked sourcing line |
 | `amux-autowrap` | `amux` | off | `~/.bashrc` — one marked sourcing line |
+| `amux-gc` | `amux` | **on** | `systemctl --user enable` + `restart claude-amux-gc.timer`, `loginctl enable-linger`; `disable` also stops it. The timer runs `amux-spawn gc --registrations` daily |
 | `questions-listen` | `questions` | off | `systemctl --user enable` + `restart claude-questions-listen`, `loginctl enable-linger`; `disable` also stops it |
 | `daily-review-cron` | `daily-review` | off | crontab — one marked `15 6 * * *` line |
 
@@ -345,7 +350,7 @@ install.sh disable <toggle-id>
 
 | Flag | Description |
 |------|-------------|
-| `--all` | Install every feature; sub-toggles at their defaults (all off) |
+| `--all` | Install every feature; sub-toggles at their defaults (`amux-gc` on, the rest off) |
 | `--only a,b,c` | Install exactly these features (comma-separated ids) |
 | `--with x` | Add feature `x` to the selection (repeatable) |
 | `--without y` | Remove feature `y` from the selection |
@@ -414,8 +419,8 @@ what the developer previously chose to skip.
 Flip one sub-toggle with a narrow blast radius — no full re-install needed. The
 parent feature must already be installed.
 
-Valid toggle ids: `amux-autowrap`, `profiles-autosource`, `questions-listen`,
-`daily-review-cron`.
+Valid toggle ids: `amux-autowrap`, `amux-gc`, `profiles-autosource`,
+`questions-listen`, `daily-review-cron`.
 
 ```bash
 # Enable the questions-listen systemd unit (parent 'questions' must be installed)

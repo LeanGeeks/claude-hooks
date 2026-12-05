@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for ``amux-spawn rm`` (task 10-06).
+"""Unit tests for ``amux-spawn rm`` (task 10-06), ``stop`` and ``gc`` (task 55).
 
 Covers refuse-live, force-kill, idle-reap, unknown-handle, terminated-reap,
 and JSON output — with ``tmux has-session`` and ``_amux_rm`` stubbed.
@@ -12,6 +12,15 @@ Done-criteria coverage (task 10-06):
 - rm on idle/terminated: registry file gone; ls --all no longer lists it; exit 0.
 - rm on running/stuck: refuses without --force; with --force kills and removes.
 - rm on unknown handle: exit 1 with a stderr message.
+
+Task 55 (stop, part B): the handle/registration/meta survive a stop; a live
+session is refused without --force; the ``stopped`` lifecycle event records the
+caller; a terminated session is a no-op success.
+
+Task 55 (gc, part C): only stopped handles older than the cutoff go; orphan
+logs go; plain registrations go only with --registrations; nothing with a tmux
+session and nothing an enabled driver run lists as live is ever touched;
+--dry-run changes nothing.
 """
 
 import importlib.machinery
@@ -24,6 +33,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -32,6 +42,7 @@ _BIN = Path(__file__).parent.parent / ".claude" / "bin" / "amux-spawn"
 sys.path.insert(0, str(_HOOKS))
 
 import amux_spawn_lib as lib  # noqa: E402
+import lifecycle_events  # noqa: E402
 
 
 def _load_cli():
@@ -549,6 +560,374 @@ class TestAmuxRmWarningBehavior(unittest.TestCase):
                 self.assertFalse(lib.handle_path("p-fail").exists())
                 # Warning must have been emitted.
                 self.assertIn("warning", stderr.getvalue())
+
+
+# ── stop (task 55, part B) ─────────────────────────────────────────────────────
+
+
+def _iso_old(days: float) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+
+
+class TestStop(unittest.TestCase):
+    """``stop`` retires a session: the process ends, everything resumable stays."""
+
+    def _idle_handle(self, tmp: Path, name="p-2"):
+        tpath = tmp / "p" / "sid.jsonl"
+        m = _write_transcript(tpath, [_assistant_text("done")])
+        return _seed_handle(name, "/ws/p", str(tpath), state="idle",
+                            mtime_at_stop=m, background_tasks=[])
+
+    def test_stop_keeps_handle_registration_and_meta(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            with _redirect_amux_home(tmp):
+                lib.ensure_dirs()
+                self._idle_handle(tmp)
+                (tmp / "sessions").mkdir(exist_ok=True)
+                (tmp / "sessions" / "p-2.env").write_text('CC_NAME="p-2"\n')
+                (tmp / "sessions" / "p-2.meta.json").write_text("{}\n")
+                live = {"p-2"}
+                stdout = io.StringIO()
+                with patch.object(lib, "tmux_has_session", side_effect=lambda n: n in live), \
+                        patch.object(cli, "_amux_stop", side_effect=lambda n: live.discard(n)):
+                    with patch("sys.stdout", stdout), patch("sys.stderr", io.StringIO()):
+                        rc = cli.main(["stop", "p-2", "--by", "epic-driver"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(lib.handle_path("p-2").exists())          # the handle stays
+                self.assertTrue((tmp / "sessions" / "p-2.env").exists())   # so does the registration
+                self.assertTrue((tmp / "sessions" / "p-2.meta.json").exists())
+                events = lifecycle_events.read_events(lib.SPAWN_DIR, "p-2")
+                self.assertEqual([e.get("event") for e in events[-1:]], ["stopped"])
+                self.assertEqual(events[-1].get("by"), "epic-driver")
+
+    def test_stop_json_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            with _redirect_amux_home(tmp):
+                lib.ensure_dirs()
+                self._idle_handle(tmp)
+                live = {"p-2"}
+                stdout = io.StringIO()
+                with patch.object(lib, "tmux_has_session", side_effect=lambda n: n in live), \
+                        patch.object(cli, "_amux_stop", side_effect=lambda n: live.discard(n)):
+                    with patch("sys.stdout", stdout), patch("sys.stderr", io.StringIO()):
+                        rc = cli.main(["stop", "p-2", "--json"])
+                self.assertEqual(rc, 0)
+                data = json.loads(stdout.getvalue())
+                self.assertEqual(data, {"name": "p-2", "state_at_stop": "idle", "stopped": True})
+
+    def test_stop_refuses_running_without_force(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            with _redirect_amux_home(tmp):
+                lib.ensure_dirs()
+                tpath = tmp / "p" / "sid.jsonl"
+                bg = [{"type": "shell", "status": "running", "id": "t1", "command": "sleep 30"}]
+                m = _write_transcript(tpath, [_assistant_text("working")])
+                _seed_handle("p-2", "/ws/p", str(tpath), state="running",
+                             mtime_at_stop=m, background_tasks=bg)
+                stderr = io.StringIO()
+                with patch.object(lib, "tmux_has_session", return_value=True):
+                    with patch.object(cli, "_amux_stop") as amux_stop:
+                        with patch("sys.stdout", io.StringIO()), patch("sys.stderr", stderr):
+                            rc = cli.main(["stop", "p-2"])
+                self.assertEqual(rc, 1)
+                self.assertIn("running", stderr.getvalue())
+                amux_stop.assert_not_called()
+                self.assertTrue(lib.handle_path("p-2").exists())
+                self.assertEqual(lifecycle_events.read_events(lib.SPAWN_DIR, "p-2"), [])
+
+    def test_stop_force_stops_a_running_session(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            with _redirect_amux_home(tmp):
+                lib.ensure_dirs()
+                tpath = tmp / "p" / "sid.jsonl"
+                bg = [{"type": "shell", "status": "running", "id": "t1", "command": "sleep 30"}]
+                m = _write_transcript(tpath, [_assistant_text("working")])
+                _seed_handle("p-2", "/ws/p", str(tpath), state="running",
+                             mtime_at_stop=m, background_tasks=bg)
+                live = {"p-2"}
+                with patch.object(lib, "tmux_has_session", side_effect=lambda n: n in live), \
+                        patch.object(cli, "_amux_stop", side_effect=lambda n: live.discard(n)):
+                    with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+                        rc = cli.main(["stop", "p-2", "--force", "--json"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(lib.handle_path("p-2").exists())
+                self.assertEqual(lifecycle_events.read_events(lib.SPAWN_DIR, "p-2")[-1].get("event"),
+                                 "stopped")
+
+    def test_stop_writes_no_lifecycle_marker_for_a_codex_handle(self):
+        """Review 55-2: the lifecycle log is a Claude artifact — a Codex stop must not
+        create one where none exists."""
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            with _redirect_amux_home(tmp):
+                lib.ensure_dirs()
+                log = tmp / "codex" / "cx-1.jsonl"
+                log.parent.mkdir(parents=True)
+                # A failed turn: the derived state (terminated) passes the refusal gate,
+                # so the stop really goes through the marker's write path.
+                log.write_text('{"type":"thread.started","thread_id":"th-1"}\n'
+                               '{"type":"turn.started"}\n'
+                               '{"type":"turn.failed","error":{"message":"boom"}}\n')
+                _seed_handle("cx-1", "/ws/cx", None, provider="codex", session_id=None,
+                             activity_path=str(log),
+                             result_path=str(tmp / "codex" / "cx-1.txt"), state="running")
+                live = {"cx-1"}
+                stdout = io.StringIO()
+                with patch.object(lib, "tmux_has_session", side_effect=lambda n: n in live), \
+                        patch.object(cli, "_amux_stop", side_effect=lambda n: live.discard(n)):
+                    with patch("sys.stdout", stdout), patch("sys.stderr", io.StringIO()):
+                        rc = cli.main(["stop", "cx-1", "--json"])
+                self.assertEqual(rc, 0)
+                self.assertTrue(lib.handle_path("cx-1").exists())       # the handle still stays
+                self.assertFalse((lib.SPAWN_DIR / "cx-1.lifecycle.jsonl").exists())
+
+    def test_stop_on_a_terminated_session_is_a_no_op_success(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            with _redirect_amux_home(tmp):
+                lib.ensure_dirs()
+                self._idle_handle(tmp)
+                stdout = io.StringIO()
+                with patch.object(lib, "tmux_has_session", return_value=False):
+                    with patch.object(cli, "_amux_stop") as amux_stop:
+                        with patch("sys.stdout", stdout), patch("sys.stderr", io.StringIO()):
+                            rc = cli.main(["stop", "p-2", "--json"])
+                self.assertEqual(rc, 0)
+                amux_stop.assert_not_called()
+                data = json.loads(stdout.getvalue())
+                self.assertEqual((data["state_at_stop"], data["stopped"]), ("terminated", False))
+                self.assertEqual(lifecycle_events.read_events(lib.SPAWN_DIR, "p-2"), [])
+
+    def test_stop_falls_back_to_killing_the_pane(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            with _redirect_amux_home(tmp):
+                lib.ensure_dirs()
+                self._idle_handle(tmp)
+                live = {"p-2"}
+
+                def fake_kill(name):
+                    live.discard(name)
+
+                with patch.object(lib, "tmux_has_session", side_effect=lambda n: n in live), \
+                        patch.object(cli, "_amux_stop"), \
+                        patch.object(lib, "tmux_kill_session", side_effect=fake_kill) as kill:
+                    with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+                        rc = cli.main(["stop", "p-2"])
+                self.assertEqual(rc, 0)
+                kill.assert_called_once_with("p-2")
+                self.assertTrue(lib.handle_path("p-2").exists())
+
+    def test_stop_unknown_handle_exits_1(self):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            with _redirect_amux_home(tmp):
+                lib.ensure_dirs()
+                stderr = io.StringIO()
+                with patch("sys.stdout", io.StringIO()), patch("sys.stderr", stderr):
+                    rc = cli.main(["stop", "ghost"])
+                self.assertEqual(rc, 1)
+                self.assertIn("ghost", stderr.getvalue())
+
+
+# ── gc (task 55, part C) ───────────────────────────────────────────────────────
+
+
+class TestGc(unittest.TestCase):
+    """``gc`` prunes the three stores; never a live session, never a driver's."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self._redirect = _redirect_amux_home(self.tmp)
+        self._redirect.start()
+        lib.ensure_dirs()
+        (self.tmp / "sessions").mkdir(exist_ok=True)
+        # an isolated epic-driver state root: no run is enabled unless a test writes one
+        self._env = patch.dict(os.environ, {cli.EPIC_DRIVER_STATE_ROOT_ENV: str(self.tmp / "ed-state")})
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        self._redirect.stop()
+        self._tmp.cleanup()
+
+    # -- staging helpers -------------------------------------------------------
+
+    def stage_handle(self, name, *, days_old=20.0, transcript_days=None, last_event_days=None,
+                     run_id="rid"):
+        tpath = self.tmp / "t" / f"{name}.jsonl"
+        m = _write_transcript(tpath, [_assistant_text("x")])
+        os.utime(tpath, (tpath.stat().st_mtime - (transcript_days if transcript_days is not None
+                                                  else days_old) * 86400,) * 2)
+        h = _seed_handle(name, "/ws/x", str(tpath), state="idle", run_id=run_id)
+        if last_event_days is not None:
+            lifecycle_events.append_event(
+                lib.SPAWN_DIR, name, event="stop", state="idle",
+                session_id=h["session_id"],
+                last_message=None)
+            # rewrite the event's ts: append_event stamps now, the test wants an age
+            path = lib.SPAWN_DIR / f"{name}.lifecycle.jsonl"
+            lines = path.read_text().splitlines()
+            record = json.loads(lines[-1])
+            record["ts"] = _iso_old(last_event_days)
+            lines[-1] = json.dumps(record)
+            path.write_text("\n".join(lines) + "\n")
+        hp = lib.handle_path(name)
+        os.utime(hp, (hp.stat().st_mtime - days_old * 86400,) * 2)
+        return h
+
+    def stage_registration(self, name, *, days_old=20.0, meta=True):
+        env = self.tmp / "sessions" / f"{name}.env"
+        env.write_text(f'CC_NAME="{name}"\nCC_DIR="/ws/{name}"\n')
+        os.utime(env, (env.stat().st_mtime - days_old * 86400,) * 2)
+        if meta:
+            mp = self.tmp / "sessions" / f"{name}.meta.json"
+            mp.write_text("{}\n")
+            os.utime(mp, (mp.stat().st_mtime - days_old * 86400,) * 2)
+
+    def stage_driver_run(self, live=(), any_record=()):
+        """An enabled epic-driver run whose state.json lists these session names."""
+        root = self.tmp / "ed-state"
+        (root / "epic-t").mkdir(parents=True, exist_ok=True)
+        sessions = {}
+        for name in set(live) | set(any_record):
+            sessions[f"s:{name}"] = {"name": name, "gen": 1,
+                                     "status": "live" if name in live else "dead"}
+        (root / "active.json").write_text(json.dumps(
+            {"run_id": "epic-t", "ledger": "/x", "state_dir": str(root / "epic-t")}))
+        (root / "epic-t" / "state.json").write_text(json.dumps({"sessions": sessions}))
+
+    def run_gc(self, *args, live_tmux=(), attached=None):
+        live = set(live_tmux)
+        attached_map = dict(attached or {})
+
+        def fake_attached(name):
+            return attached_map.get(name, 0)
+
+        with patch.object(lib, "tmux_has_session", side_effect=lambda n: n in live), \
+                patch.object(cli, "_tmux_attached", side_effect=fake_attached), \
+                patch.object(cli, "_amux_rm") as amux_rm:
+            stdout = io.StringIO()
+            with patch("sys.stdout", stdout), patch("sys.stderr", io.StringIO()):
+                rc = cli.main(["gc", "--json", *args])
+        return rc, json.loads(stdout.getvalue()), amux_rm
+
+    # -- the three stores ------------------------------------------------------
+
+    def test_removes_only_stopped_handles_past_the_cutoff(self):
+        self.stage_handle("old-dead", days_old=20)
+        self.stage_handle("recent-dead", days_old=2)
+        self.stage_handle("old-live", days_old=20)
+        rc, data, _ = self.run_gc(live_tmux=("old-live",))
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["removed"], ["old-dead"])
+        self.assertFalse(lib.handle_path("old-dead").exists())
+        self.assertTrue(lib.handle_path("recent-dead").exists())
+        self.assertTrue(lib.handle_path("old-live").exists())
+
+    def test_handle_activity_is_the_newest_of_the_three_clocks(self):
+        # an old file mtime but a RECENT lifecycle event and transcript: still active
+        self.stage_handle("recent-event", days_old=20, last_event_days=0.1)
+        self.stage_handle("recent-transcript", days_old=20, transcript_days=0.1)
+        rc, data, _ = self.run_gc()
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["removed"], [])
+
+    def test_deletes_orphan_logs_past_the_cutoff(self):
+        log = lib.SPAWN_DIR / "gone.lifecycle.jsonl"
+        log.write_text(json.dumps({"seq": 1, "ts": _iso_old(30), "event": "stop",
+                                   "state": "idle", "session_id": None}) + "\n")
+        os.utime(log, (log.stat().st_mtime - 30 * 86400,) * 2)
+        fresh = lib.SPAWN_DIR / "fresh.lifecycle.jsonl"
+        fresh.write_text(json.dumps({"seq": 1, "ts": _iso_old(1), "event": "stop",
+                                     "state": "idle", "session_id": None}) + "\n")
+        # a log WITH a handle is not an orphan, however old
+        self.stage_handle("tracked", days_old=30, last_event_days=30)
+        rc, data, _ = self.run_gc()
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["orphans"], ["gone"])
+        self.assertFalse(log.exists())
+        self.assertTrue(fresh.exists())
+        self.assertTrue((lib.SPAWN_DIR / "tracked.lifecycle.jsonl").exists())
+
+    def test_registrations_only_with_the_flag(self):
+        self.stage_registration("plain-old", days_old=20)
+        rc, data, amux_rm = self.run_gc()
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["registrations"], [])          # the key is always there
+        self.assertTrue((self.tmp / "sessions" / "plain-old.env").exists())
+        amux_rm.assert_not_called()
+        rc, data, amux_rm = self.run_gc("--registrations")
+        self.assertEqual(data["registrations"], ["plain-old"])
+        amux_rm.assert_called_with("plain-old")
+
+    def test_a_registration_with_a_live_tmux_session_is_never_pruned(self):
+        self.stage_registration("plain-live", days_old=20)
+        rc, data, amux_rm = self.run_gc("--registrations", live_tmux=("plain-live",))
+        self.assertEqual(data["registrations"], [])
+        amux_rm.assert_not_called()
+
+    def test_a_handle_a_live_driver_run_lists_is_never_removed(self):
+        self.stage_handle("drv-live", days_old=20)
+        self.stage_handle("drv-dead", days_old=20)
+        self.stage_registration("plain-drv", days_old=20)
+        self.stage_driver_run(live=("drv-live", "plain-drv"),
+                              any_record=("drv-live", "drv-dead"))
+        rc, data, amux_rm = self.run_gc("--registrations")
+        self.assertEqual(data["removed"], ["drv-dead"])      # dead-listed: fair game
+        self.assertEqual(data["registrations"], [])          # live-listed: protected
+        self.assertTrue(lib.handle_path("drv-live").exists())
+
+    def test_dry_run_changes_nothing(self):
+        self.stage_handle("old-dead", days_old=20)
+        self.stage_registration("plain-old", days_old=20)
+        log = lib.SPAWN_DIR / "gone.lifecycle.jsonl"
+        log.write_text(json.dumps({"seq": 1, "ts": _iso_old(30), "event": "stop",
+                                   "state": "idle", "session_id": None}) + "\n")
+        os.utime(log, (log.stat().st_mtime - 30 * 86400,) * 2)
+        rc, data, amux_rm = self.run_gc("--dry-run", "--registrations")
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["removed"], ["old-dead"])
+        self.assertEqual(data["registrations"], ["plain-old"])
+        self.assertEqual(data["orphans"], ["gone"])
+        self.assertTrue(data["dry_run"])
+        self.assertTrue(lib.handle_path("old-dead").exists())
+        self.assertTrue((self.tmp / "sessions" / "plain-old.env").exists())
+        self.assertTrue((lib.SPAWN_DIR / "gone.lifecycle.jsonl").exists())
+        amux_rm.assert_not_called()
+
+    def test_the_idle_report_names_detached_idle_sessions(self):
+        self.stage_handle("sleeper", days_old=2)
+        self.stage_handle("attached-one", days_old=2)
+        self.stage_handle("busy-recent", days_old=0.1)
+        self.stage_registration("plain-idle", days_old=3)
+        self.stage_driver_run(any_record=("sleeper",))
+        rc, data, _ = self.run_gc(live_tmux=("sleeper", "attached-one", "busy-recent", "plain-idle"),
+                                  attached={"attached-one": 1})
+        self.assertEqual(rc, 0)
+        names = {e["name"]: e for e in data["idle"]}
+        self.assertEqual(set(names), {"sleeper", "plain-idle"})
+        self.assertEqual(names["sleeper"]["driver_owned"], True)
+        self.assertEqual(names["plain-idle"]["driver_owned"], False)
+        self.assertEqual(names["plain-idle"]["workspace"], "/ws/plain-idle")
+        self.assertGreater(names["sleeper"]["idle_s"], 24 * 3600)
+
+    def test_nothing_to_do_exits_0(self):
+        rc, data, amux_rm = self.run_gc()
+        self.assertEqual(rc, 0)
+        self.assertEqual(data, {"removed": [], "orphans": [], "registrations": [],
+                                "idle": [], "dry_run": False})
+        amux_rm.assert_not_called()
+
+    def test_a_bad_duration_is_a_usage_error(self):
+        with patch("sys.stdout", io.StringIO()), patch("sys.stderr", io.StringIO()):
+            rc = cli.main(["gc", "--older-than", "bogus"])
+        self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":

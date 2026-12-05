@@ -6,7 +6,7 @@ a subprocess. Everything behind its public process boundary is faked on PATH:
 
 ``amux``     a faithful stand-in for the pinned amux CLI contract surface the
              launcher uses (``docs/codex-provider.md`` in the sibling repo):
-             ``exec``/``start --resume``/``rm``/``ls``, persisted
+             ``exec``/``start --resume``/``rm``/``stop``/``ls``, persisted
              ``<name>.env`` keys, ``codex_session_id`` capture into
              ``<name>.meta.json``, bounded-run artifact preparation, provider
              argv construction (including the --yolo expansion), and rc-66
@@ -499,6 +499,17 @@ def cmd_rm(name):
         die(f"session '{name}' not found")
 
 
+def cmd_stop(name):
+    """Task 55: the real `amux stop` — the tmux session goes, the registration
+    and meta.json stay, so a later `amux start` (amux-spawn resume) works."""
+    env_path = SESSIONS / f"{name}.env"
+    meta_path = SESSIONS / f"{name}.meta.json"
+    if not (env_path.exists() or meta_path.exists() or tmux_has(name)):
+        die(f"session '{name}' not found")
+    tmux_kill(name)
+    print(f"stopped {name}")
+
+
 def cmd_ls():
     i = 0
     for env_file in sorted(SESSIONS.glob("*.env")):
@@ -523,6 +534,8 @@ def main():
         cmd_start(name, rest)
     elif cmd == "rm":
         cmd_rm(name)
+    elif cmd == "stop":
+        cmd_stop(name)
     elif cmd == "ls":
         cmd_ls()
     else:
