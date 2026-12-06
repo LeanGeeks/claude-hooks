@@ -1,6 +1,6 @@
 # Task 57 — Acking (answering) an async message destroys its body
 
-**Status:** todo · **Type:** fix · **Created:** 2026-12-06 · **Rev:** 1
+**Status:** todo · **Type:** fix · **Created:** 2026-12-06 · **Rev:** 2
 
 Reported by the operator: an epic-driver alarm notification (`notify(ack=True)`,
 acdn-workspace) is acked in Telegram and the message that carried the alarm is
@@ -49,6 +49,24 @@ epic driver's state — keeps its own copy, but nothing links back to it.)
 For answered questions the loss is softer — the queue entry keeps question and
 answer — but the chat still cannot show what was asked, which the blocking path
 demonstrates is not a deliberate chat-cleanliness policy.
+
+## Operator impact (reported with the filing, 2026-12-06)
+
+The operator's stated reason for leaving alarms un-acked: "I didn't want to lose
+the content." A destructive ack trains the human not to use it, and an un-acked
+ack-notification then:
+
+- keeps its own nudge ladder (`1d,3d,7d*`) — the received alarm re-pings the
+  operator forever (#10092's next rung: 2026-12-07T09:00Z, then every 7 active
+  days);
+- keeps the `#unanswered` tag, so received alarms masquerade as pending work in
+  the hashtag index the operator uses to find what is left;
+- has no non-destructive exit: `withdraw` replaces the text too
+  (`questions_ops.withdrawn_text` keeps at most a clipped title; a `qid=None`
+  entry has no title to keep, so an ack-notification withdraw leaves only
+  `🚫 Withdrawn` + reason). Ack loses everything, withdraw loses nearly
+  everything — the operator's rational move today is exactly what was observed:
+  do nothing, and absorb the nudges.
 
 ## Fix
 
