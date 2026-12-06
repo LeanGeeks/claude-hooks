@@ -1,0 +1,89 @@
+# Task 57 — Acking (answering) an async message destroys its body
+
+**Status:** todo · **Type:** fix · **Created:** 2026-12-06 · **Rev:** 1
+
+Reported by the operator: an epic-driver alarm notification (`notify(ack=True)`,
+acdn-workspace) is acked in Telegram and the message that carried the alarm is
+edited down to a two-line stub — the alarm text is gone. The same happens to
+answered async questions; only ack-notifications lose the information entirely.
+
+## Evidence (relay DB, 2026-12-06)
+
+| Row | What | Current canonical text after the tap |
+|---|---|---|
+| #10051, #10068 | ack-notifications, acked | `✅ Acknowledge` + `<i>acdn-workspace</i>` — body destroyed |
+| #10103 (Q-668), #10095, #10176 | async asks, answered | `✅ <option>` + `<i>Q-NNN · ws</i>` — question body destroyed in the chat |
+| #9970 (AskUserQuestion push), #10173/#10174 (permission requests) | blocking path, answered | **original body preserved**, tag dropped |
+
+The alarm the operator pasted (#10092, `[epic-driver 037] ALARM step_timeout
+h01-export-go`) is still open with its text; acking it today destroys it the same
+way.
+
+## Cause
+
+1. The listener's finalize builds **only** `✅ <answer>` plus a provenance line
+   (`questions_listen_lib.py:1728-1755` `_finalize_text`) and PATCHes it as the
+   message text (`_finalize`, `:1718-1720`). The answer feed row carries no body,
+   so the listener *cannot* preserve what it never had.
+2. The relay's PATCH makes the client's text the new canonical body — "stored
+   untagged, displayed through the one renderer" (`app.py:873-879`) — and clears
+   `render_dirty` (`:907-913`). That flag was set by the webhook's
+   `_record_answer` and would have driven a body-preserving re-render through the
+   reaper's cleanup sweep; the listener's PATCH lands first and forecloses it.
+3. Contrast, twice over: the blocking router composes `body_text + "\n\n" + ✅
+   <answer>` from its own copy of the body (`telegram_permission_router.py:1147`
+   `finalize_message`), and the webhook-side render path preserves the payload
+   text (the #9970/#10174 rows). The async listener is the only finalize in the
+   system that replaces the body.
+
+## Why the ack case is the worst case
+
+An ack carries no information ("Acknowledge" is a constant), and an
+ack-notification writes no queue entry anywhere — brd D7: "the listener finalises
+the Telegram message without touching any file". The Telegram message **is** the
+record. Alarms are exactly the messages an operator revisits ("what was that
+about?"); after the ack there is nothing to revisit, and the overwrite of
+`payload_json` means the relay cannot restore it either. (The sending side — the
+epic driver's state — keeps its own copy, but nothing links back to it.)
+
+For answered questions the loss is softer — the queue entry keeps question and
+answer — but the chat still cannot show what was asked, which the blocking path
+demonstrates is not a deliberate chat-cleanliness policy.
+
+## Fix
+
+Decide where the body comes from, then make every finalize compose
+`original body + "✅ <answer>"` instead of replacing:
+
+- **(a) Server-side render (recommended).** The answered-state render appends the
+  answer line to the payload text (answer is already in `answer_json`; the relay
+  learns nothing about roles). The listener stops PATCHing text for terminal
+  states and lets the `render_dirty` sweep produce the edit — the same path that
+  already preserves the blocking messages' bodies. Keyboard strip unchanged.
+- **(b) Feed carries the body.** The answer row (or a `GET /v1/messages/{id}`)
+  exposes the current body; the listener composes and PATCHes as the router does.
+  More API surface, same result, still client-raced.
+- **(c) Stopgap for acks only.** For `qid=None` entries send no text PATCH at all:
+  the ack is already durable in the relay row, and the sweep drops the tag. The
+  message keeps its text but shows no "acked" marker — acceptable only until (a)
+  or (b) lands.
+
+Whichever is chosen, the provenance line (`Q-NNN · workspace`) moves below the
+preserved body, and the `late` note likewise appends rather than replaces.
+
+## Tests
+
+- Listener/sweep: an acked notification keeps its body, gains an ack marker, loses
+  the tag and the keyboard; an answered question keeps body + answer line; a late
+  answer appends its note.
+- Relay: PATCH-of-record still works for callers that own their body (router);
+  the answered render never invents text the chat did not show.
+- Regression: expiry and cancel edits remain body-preserving as today.
+
+## Done when
+
+- Acking the #10092 alarm (or any notification) leaves the alarm readable in the
+  chat with an ack marker.
+- Answering a question leaves the question text and the answer visible together,
+  as the blocking path already does.
+- No path overwrites `payload_json` text with a stub.
