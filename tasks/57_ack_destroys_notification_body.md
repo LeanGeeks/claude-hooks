@@ -1,6 +1,6 @@
 # Task 57 — Acking (answering) an async message destroys its body
 
-**Status:** todo · **Type:** fix · **Created:** 2026-12-06 · **Rev:** 2
+**Status:** todo · **Type:** fix · **Created:** 2026-12-06 · **Rev:** 3
 
 Reported by the operator: an epic-driver alarm notification (`notify(ack=True)`,
 acdn-workspace) is acked in Telegram and the message that carried the alarm is
@@ -32,16 +32,21 @@ way.
    reaper's cleanup sweep; the listener's PATCH lands first and forecloses it.
 3. Contrast, twice over: the blocking router composes `body_text + "\n\n" + ✅
    <answer>` from its own copy of the body (`telegram_permission_router.py:1147`
-   `finalize_message`), and the webhook-side render path preserves the payload
-   text (the #9970/#10174 rows). The async listener is the only finalize in the
-   system that replaces the body.
+   `finalize_message`) — that is what preserved the #9970/#10174 rows — and every
+   relay-side render is body-preserving by construction: `render_body` only
+   strips the tag, and the losing escalated copy is cancelled through
+   `cancel_escalated_children` with `final_text=None`
+   (`reaper.py:363-394`), which renders the original text minus the tag. The
+   async listener's `_finalize` is the **only** body-destroying path in the
+   system.
 
 ## Why the ack case is the worst case
 
 An ack carries no information ("Acknowledge" is a constant), and an
-ack-notification writes no queue entry anywhere — brd D7: "the listener finalises
-the Telegram message without touching any file". The Telegram message **is** the
-record. Alarms are exactly the messages an operator revisits ("what was that
+ack-notification writes no queue entry anywhere — brd D7: "an entry with a `qid`
+writes to a file; one without only finalizes" (`tasks/23_async_questions/brd.md`
+D7; the `notify` docstring in `questions_mcp_lib.py` says the same). The Telegram
+message **is** the record. Alarms are exactly the messages an operator revisits ("what was that
 about?"); after the ack there is nothing to revisit, and the overwrite of
 `payload_json` means the relay cannot restore it either. (The sending side — the
 epic driver's state — keeps its own copy, but nothing links back to it.)
@@ -89,6 +94,27 @@ Decide where the body comes from, then make every finalize compose
 Whichever is chosen, the provenance line (`Q-NNN · workspace`) moves below the
 preserved body, and the `late` note likewise appends rather than replaces.
 
+**Idempotence (the one trap).** Under (a) the appended `✅` line must be derived
+fresh from `payload["text"]` + `answer_json` on every render and never written
+back into `payload["text"]` — otherwise the sweep's next render appends it again.
+`cancel_escalated_children`'s no-`final_text` path is the in-repo pattern to
+follow.
+
+## Deployment and ordering
+
+- Relay half (a): redeploy `relay-server-relay-1` on h02, the 55-06 procedure.
+- Listener half: `./install.sh --yes` + `questions-listen` restart, on each
+  machine that runs the listener.
+- Mixed versions, both directions: an **old listener against the new relay**
+  keeps stubbing until it is updated (no regression, fix incomplete); a **new
+  listener against an old relay** stops PATCHing but no `✅` line is appended —
+  body preserved, tag dropped by the old sweep, no ack marker. Acceptable
+  degradation; note it in the release notes.
+- Coordinates with task 56 (both edit reaper/app render paths): 56's banner is
+  prepended at the escalation *send*, 57's answer line at the answered *render*;
+  neither may strip the other. Land 56 first or together, not interleaved
+  half-applied.
+
 ## Tests
 
 - Listener/sweep: an acked notification keeps its body, gains an ack marker, loses
@@ -100,8 +126,8 @@ preserved body, and the `late` note likewise appends rather than replaces.
 
 ## Done when
 
-- Acking the #10092 alarm (or any notification) leaves the alarm readable in the
-  chat with an ack marker.
+- Acking a live alarm notification (the #10092 class, if it is still open when
+  this lands) leaves the alarm readable in the chat with an ack marker.
 - Answering a question leaves the question text and the answer visible together,
   as the blocking path already does.
 - No path overwrites `payload_json` text with a stub.
