@@ -18,7 +18,7 @@ land together, not interleaved half-applied. 58 is taken (retire-and-gc). The tw
 | 57-04 | [Relay: eager terminal edit at tap time](./57-04-eager-terminal-edit_opus.md) | done | 57-03 | Task 57 webhook half. The concurrency-flavoured one. |
 | 57-05 | [Clients stop authoring terminal text](./57-05-clients-stop-text-edits_sonnet.md) | done | 57-04 | Listener + router + MCP. Required with 57-04, not a follow-up. |
 | 57-06 | [Deploy the relay, install on h02](./57-06-deploy-relay-h02.md) | done | 57-01..57-05 | **Orchestrator.** Relay redeploy needs operator consent (3 users). |
-| 57-07 | [Listener rollout, other machines](./57-07-other-machines_human.md) | todo | 57-06 | **human** (operator). Release notes incl. amux-gc coupling. |
+| 57-07 | [Listener rollout, other machines](./57-07-other-machines_human.md) | todo | 57-06 | **human** (operator). Release notes incl. amux-gc coupling. Awaiting operator rollout; material below. |
 
 ## Phase 0 — decisions locked before any task agent
 
@@ -179,3 +179,22 @@ should be on the relay side"; "bundle it, make it a single epic"):
     listener stub their messages against this relay until they run 57-07.
   - Optional leftover offered to the operator: a stale #10092-class alarm as final
     proof (not exercised; the three live checks above cover D1/D2/D3).
+  - Committed as `87ac67f`, pushed.
+- **2026-12-07 — 57-07 handed to the operator.** Per-machine procedure is the task
+  file's (`git pull` → `./install.sh --yes` → `systemctl --user restart
+  claude-questions-listen.service`). Release notes to send with it (assembled from the
+  57-05/57-06 reports):
+  1. Terminal edits are relay-side and immediate: ✅/✍️ + button strip land at tap
+     time; the sweep is only a failure net. Until a machine updates, its old listener
+     still stubs — a missing ✅ there means "not updated yet", never "answer lost".
+  2. The install also brings task 58's `claude-amux-gc` timer, on by default;
+     `./install.sh disable amux-gc` opts out. (Landed on h02 2026-12-07, next run
+     00:31 CET.)
+  3. Escalated copies now carry a banner ("⏳ No answer in 24h — this is an escalated
+     copy…"); answers on them record as operator decisions
+     (`**Answered by:** @role (answered by <title>) · …`).
+  4. Agent decisions and losing groups in the blocking flow now show the intact body
+     with the keyboard stripped and no marker — by design (the webhook owns markers
+     where an answer exists relay-side).
+  Done-when per task file: every listener machine reports the new version live (an
+  answered test message per machine shows body + marker within seconds).
