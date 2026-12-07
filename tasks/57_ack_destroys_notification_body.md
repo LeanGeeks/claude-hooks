@@ -1,6 +1,14 @@
 # Task 57 — Acking (answering) an async message destroys its body
 
-**Status:** todo · **Type:** fix · **Created:** 2026-12-06 · **Rev:** 3
+**Status:** todo · **Type:** fix · **Created:** 2026-12-06 · **Rev:** 4
+
+This is an epic folder: [`57_ack_destroys_notification_body/`](./57_ack_destroys_notification_body/).
+Start with its [state.md](./57_ack_destroys_notification_body/state.md). The epic also
+discharges task 56 (rows 57-01/57-02); this file and
+[`56_unmarked_escalation_copy.md`](./56_unmarked_escalation_copy.md) remain as the
+problem records. Where the epic's brd.md differs from the Fix section below, the brd
+wins (it records two rev-4 decisions: the router finalize retirement is in-epic, not a
+follow-up; the late-answer note is dropped from the chat and kept in the queue only).
 
 Reported by the operator: an epic-driver alarm notification (`notify(ack=True)`,
 acdn-workspace) is acked in Telegram and the message that carried the alarm is
@@ -78,11 +86,34 @@ ack-notification then:
 Decide where the body comes from, then make every finalize compose
 `original body + "✅ <answer>"` instead of replacing:
 
-- **(a) Server-side render (recommended).** The answered-state render appends the
-  answer line to the payload text (answer is already in `answer_json`; the relay
-  learns nothing about roles). The listener stops PATCHing text for terminal
-  states and lets the `render_dirty` sweep produce the edit — the same path that
-  already preserves the blocking messages' bodies. Keyboard strip unchanged.
+- **(a) Server-side render, at tap time (recommended; rev 4).** The answered-state
+  render appends the answer line to the payload text (answer is already in
+  `answer_json`; the relay learns nothing about roles). The **webhook performs
+  the edit in the same request as the answer flip** — `_record_answer` (or its
+  caller in `_handle_callback_query`) renders body + `✅` line and issues one
+  `editMessageText` with `keyboard=None`, clearing `render_dirty` only once
+  Telegram accepts. The listener stops PATCHing text for terminal states and
+  makes no Telegram-visible edit at all. The `render_dirty` sweep is demoted
+  back to what it was designed as — the net for an edit that failed or never
+  ran (`reaper.py:676-679`), not the mechanism.
+  **Latency is why the render is eager, not sweep-ridden (operator, rev 4):**
+  the sweep ticks every 30 s (`reaper_loop`, `reaper.py:1330`), so sweep-driven
+  finalize would put the ✅ and the button removal up to 30 s after the tap —
+  a regression against today's ~1 s (the webhook wakes the answer long-poll in
+  milliseconds, `app.py:1551`, and the listener PATCH lands within a second).
+  This reverses the "do not reintroduce" note at `app.py:1521-1524`: its
+  rationale ("buys nothing the sweep does not") assumed the client PATCH
+  arrives within a second of the flip; once the listener stops PATCHing, the
+  eager render *is* the mechanism. The edit count is unchanged — one
+  `editMessageText` per answered message, exactly what the listener's PATCH
+  path performs today; no new rate-limit surface (brd §2.7 budget untouched).
+  With this, every Telegram edit in the system is relay-originated: send,
+  nudge, expiry, cancel, escalation, and now answer-finalize. The blocking
+  router's finalize compose+PATCH (`telegram_permission_router.py:1147`) is
+  **retired in the same epic, not a follow-up**: once the webhook renders
+  eagerly, a second client-authored edit is at best a conflicting author and
+  at worst (via PATCH-of-record) persists the marker into `payload_json`,
+  which the next render would append again — a double `✅`.
 - **(b) Feed carries the body.** The answer row (or a `GET /v1/messages/{id}`)
   exposes the current body; the listener composes and PATCHes as the router does.
   More API surface, same result, still client-raced.
@@ -92,7 +123,11 @@ Decide where the body comes from, then make every finalize compose
   or (b) lands.
 
 Whichever is chosen, the provenance line (`Q-NNN · workspace`) moves below the
-preserved body, and the `late` note likewise appends rather than replaces.
+preserved body. The `late` note does not survive the server-side decision
+(rev 4): lateness is queue-side state the relay cannot know, and a chat note
+would need the body-carrying API of option (b) on a cold path — the late
+answer stays recorded in the queue entry, and the chat shows the ordinary
+answered render.
 
 **Idempotence (the one trap).** Under (a) the appended `✅` line must be derived
 fresh from `payload["text"]` + `answer_json` on every render and never written

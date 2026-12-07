@@ -1,6 +1,12 @@
 # Task 56 — An escalated copy of an async question is indistinguishable from a misroute
 
-**Status:** todo · **Type:** fix · **Created:** 2026-12-06 · **Rev:** 1
+**Status:** todo · **Type:** fix · **Created:** 2026-12-06 · **Rev:** 2
+
+Executed as rows 57-01/57-02 of the epic
+[`57_ack_destroys_notification_body/`](./57_ack_destroys_notification_body/) — bundled
+with task 57 because both edit the same relay render paths and must land together (57's
+ordering note). Start with the epic's [state.md](./57_ack_destroys_notification_body/state.md);
+this file remains as the problem record and the wording source for the banner.
 
 Found from live use in hyppie-flow. Q-663 (`docs/questions/for-designer.md`, routed
 `@ux`) escalated on schedule, and the operator read the copy in his own chat as a

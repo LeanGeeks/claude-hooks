@@ -1,0 +1,67 @@
+# Epic 57 — State & orchestration
+
+Read [brd.md](./brd.md) and [architecture.md](./architecture.md) first.
+
+**Numbering.** This epic discharges two filed tasks: [56](../56_unmarked_escalation_copy.md)
+(rows 57-01/57-02) and [57](../57_ack_destroys_notification_body.md) (rows 57-03..57-07).
+They are bundled because both edit the relay's render paths and 57's doc requires they
+land together, not interleaved half-applied. 58 is taken (retire-and-gc). The two filed
+`.md` files stay as problem records; where they differ from this epic's brd, the brd wins.
+
+## Tasks
+
+| # | Task | Status | Depends on | Notes |
+|---|------|--------|------------|-------|
+| 57-01 | [Relay: escalation banner + answer marker](./57-01-escalation-banner_sonnet.md) | todo | — | Task 56 relay half. `relay-server/` only. |
+| 57-02 | [Client: escalated-answer provenance](./57-02-answer-provenance_sonnet.md) | todo | 57-01 | Task 56 client half. Works against an old relay. |
+| 57-03 | [Relay: the answered render composes](./57-03-answered-render_sonnet.md) | todo | — | Task 57 render half. `render.py` + send-time field. |
+| 57-04 | [Relay: eager terminal edit at tap time](./57-04-eager-terminal-edit_opus.md) | todo | 57-03 | Task 57 webhook half. The concurrency-flavoured one. |
+| 57-05 | [Clients stop authoring terminal text](./57-05-clients-stop-text-edits_sonnet.md) | todo | 57-04 | Listener + router + MCP. Required with 57-04, not a follow-up. |
+| 57-06 | [Deploy the relay, install on h02](./57-06-deploy-relay-h02.md) | todo | 57-01..57-05 | **Orchestrator.** Relay redeploy needs operator consent (3 users). |
+| 57-07 | [Listener rollout, other machines](./57-07-other-machines_human.md) | todo | 57-06 | **human** (operator). Release notes incl. amux-gc coupling. |
+
+## Phase 0 — decisions locked before any task agent
+
+Locked by the orchestrating session on 2026-12-07 with the operator ("all message edits
+should be on the relay side"; "bundle it, make it a single epic"):
+
+- **P0-1 — Compose, never replace.** Every terminal chat render derives from the
+  canonical `payload_json` text plus row state (plus `answer_json` for answered rows).
+  No path — client or relay — overwrites the body with a stub.
+- **P0-2 — The `✅` line is derived, never persisted.** The answered-state render
+  computes `marker + answer` fresh from `payload["text"]` + `answer_json` on every
+  render and never writes it back into `payload["text"]`. The only writer of
+  `payload["text"]` remains PATCH-of-record, and after 57-05 no client PATCHes terminal
+  text at all.
+- **P0-3 — The webhook owns the terminal edit, eagerly.** The answer tap performs the
+  render + `editMessageText(text, keyboard=None)` inside the webhook request; one edit
+  per answer, `render_dirty` cleared only after Telegram accepts (`is_not_modified`
+  counts as accepted). The reaper sweep stays the failure net it was designed as. This
+  reverses the "do not reintroduce" note at `app.py:1521-1524` — that note assumed a
+  client PATCH within a second of the flip; 57-05 removes it. **Rewrite the comment,
+  do not leave it contradicting the code.**
+- **P0-4 — The banner is baked at escalation send.** `_escalation_pass` prepends the
+  generic banner to the child's `body_text` before sending; `render_body` itself is not
+  touched (nudges and edits share it). The relay learns no roles (23-02 invariant 4).
+- **P0-5 — No schema change.** `answer_json`, `payload_json`, and the feed shape absorb
+  everything; new fields are optional and absent-on-old-relay.
+- **P0-6 — The late-answer note is queue-only.** Lateness is queue-side state the relay
+  cannot know; the chat shows the ordinary answered render and the queue entry records
+  the lateness. (Supersedes 57 rev 3's "late note appends".)
+- **P0-7 — The withdraw tombstone is out of scope.** `questions_ops.withdrawn_text`
+  still replaces; a body-preserving withdrawn render is a follow-up task, not an epic row.
+
+## Cross-task invariants
+
+1. **Byte-idempotent re-render.** Rendering any terminal row twice, or after any
+   interleaving of eager edit / sweep / (retired) client edit, yields byte-identical
+   text. No double `✅`, no double banner.
+2. **One renderer.** All body text flows through `render.py`; the relay never learns
+   roles or qids (an optional send-time `provenance` string excepted — it is opaque).
+3. **One edit per answer.** brd §2.7 budget (~1 msg/s per chat) untouched; the eager
+   edit replaces the listener's PATCH and the router's edit, it does not add to them.
+4. **Degradation matrix holds** (57 doc "Deployment and ordering"): old listener + new
+   relay ends stubbed until the listener updates; new listener + old relay keeps the
+   body, drops the tag, shows no `✅`.
+5. **56's "not changed" list holds**: same-chat escalation still suppressed (51-02),
+   the child inherits no nudge ladder, the banner stays on a cancelled copy.
