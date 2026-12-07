@@ -13,7 +13,7 @@ land together, not interleaved half-applied. 58 is taken (retire-and-gc). The tw
 | # | Task | Status | Depends on | Notes |
 |---|------|--------|------------|-------|
 | 57-01 | [Relay: escalation banner + answer marker](./57-01-escalation-banner_sonnet.md) | done | — | Task 56 relay half. `relay-server/` only. |
-| 57-02 | [Client: escalated-answer provenance](./57-02-answer-provenance_sonnet.md) | todo | 57-01 | Task 56 client half. Works against an old relay. |
+| 57-02 | [Client: escalated-answer provenance](./57-02-answer-provenance_sonnet.md) | done | 57-01 | Task 56 client half. Works against an old relay. |
 | 57-03 | [Relay: the answered render composes](./57-03-answered-render_sonnet.md) | todo | — | Task 57 render half. `render.py` + send-time field. |
 | 57-04 | [Relay: eager terminal edit at tap time](./57-04-eager-terminal-edit_opus.md) | todo | 57-03 | Task 57 webhook half. The concurrency-flavoured one. |
 | 57-05 | [Clients stop authoring terminal text](./57-05-clients-stop-text-edits_sonnet.md) | todo | 57-04 | Listener + router + MCP. Required with 57-04, not a follow-up. |
@@ -78,3 +78,17 @@ should be on the relay side"; "bundle it, make it a single epic"):
   - Env note: `relay-server/.venv` rebuilt (python 3.14 upgrade had removed 3.12);
     suite green on the rebuild.
   - Reports: `agents_output/57-01_{implementation,review,fix}_report.md`.
+  - Committed as `0be464b` (9 files, +995/−21, with the three reports).
+- **2026-12-07 — 57-02 done.** Listener module 185 → 195 (+10); full hooks suite 3636 OK
+  (4 pre-existing environmental skips). Effective against an old relay (marker key
+  absent → today's behavior).
+  - Queue line: `**Answered by:** @hpl (answered by Product lead) · …` — the existing
+    label kept (task/brd's `**Answer:**` was the problem record's shorthand; renaming
+    would break the byte-identical-unmarked requirement), suffix matches 15-05 §3
+    byte-for-byte; chat finalize stays unannotated per 15-05's chat/record split.
+    Marker carried through pending retries, sidecar, and `answer_row` reconcile;
+    `PendingApply.escalated` serializes only when True (old index files parse).
+  - Review PASS (2 LOW): exact-line pins tightened in the fix pass; **accepted LOW** —
+    unconditional `existing.escalated` overwrite on pending refresh mirrors the adjacent
+    `option_idx` pattern, reachable only via a relay downgrade mid-flight. Not fixed.
+  - Reports: `agents_output/57-02_{implementation,review,fix}_report.md`.

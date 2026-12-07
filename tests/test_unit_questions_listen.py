@@ -210,14 +210,16 @@ class FakeRelayClient:
             if int(row["id"]) != mid:
                 continue
             key = "label" if row.get("via") == "button" else "text"
-            response = {
-                "state": "answered",
-                "answer": {
-                    key: row.get("answer_text"),
-                    "via": row.get("via"),
-                    "option_idx": row.get("option_idx"),
-                },
+            answer = {
+                key: row.get("answer_text"),
+                "via": row.get("via"),
+                "option_idx": row.get("option_idx"),
             }
+            if row.get("escalated"):
+                # 57-02: the new relay stores the copy marker inside
+                # ``answer_json``, so the per-id endpoint returns it there.
+                answer["escalated"] = True
+            response = {"state": "answered", "answer": answer}
             if not self.old_relay:
                 response["answered_at"] = row.get("answered_at")
                 response["answer_seq"] = self._seq(position, row)
@@ -243,8 +245,14 @@ def _answered(label: str = "Ship it", *, answered_at="2026-11-25T12:35:00Z", ans
     return response
 
 
-def _answer_row(message_id: int, text: str = "Ship it", kind: str = "question"):
-    return {
+def _answer_row(
+    message_id: int,
+    text: str = "Ship it",
+    kind: str = "question",
+    *,
+    escalated: bool = False,
+):
+    row = {
         "id": message_id,
         "kind": kind,
         "answer_text": text,
@@ -252,6 +260,11 @@ def _answer_row(message_id: int, text: str = "Ship it", kind: str = "question"):
         "option_idx": 0,
         "answered_at": "2026-08-27T09:00:00Z",
     }
+    if escalated:
+        # 57-02: the feed's copy marker — the key stays absent otherwise,
+        # exactly as the relay emits it.
+        row["escalated"] = True
+    return row
 
 
 class ListenerTestCase(unittest.TestCase):
@@ -439,6 +452,169 @@ class TestApplyPipeline(ListenerTestCase):
         entries = store.entries_in(self.ws / REL_PATH)
         self.assertEqual([e.qid for e in entries], ["Q-001", "Q-002"])
         self.assertEqual(self.marker_count(99), 0)
+
+
+# ── Escalated-answer provenance (57-02) ───────────────────────────────────────
+
+
+#: A roles.toml with ``[questions]`` but no resolvable ``default`` role: the
+#: store still works, but no catalog resolves a default-role title.
+ROLES_TOML_NO_DEFAULT = """\
+workspace_id = "test-ws"
+
+[role.hpl]
+title = "Product lead"
+
+[questions]
+dir    = "docs/questions"
+anchor = "repo"
+
+[questions.queue]
+hpl = "for-product-lead.md"
+"""
+
+
+class TestEscalatedAnswerProvenance(ListenerTestCase):
+    """The feed's ``escalated`` marker (57-01) names the decider in the queue.
+
+    A copy-answer keeps both facts on the record — the asked-of role (the
+    entry's, as today) and who actually decided (the default role's title,
+    15-05 §3's attribution) — while the chat's finalize text stays
+    byte-identical and every unmarked shape (explicit False, the key absent
+    on an old relay) renders exactly today's line.
+    """
+
+    def answer_line(self) -> str:
+        """The queue's single ``**Answered by:**`` line, extracted whole."""
+        return next(
+            l for l in self.queue_text().split("\n") if l.startswith("**Answered by:**")
+        )
+
+    def test_marked_event_writes_the_suffixed_line(self):
+        self.add_index_entry(4187, qid="Q-001")
+        client = self.client_for()
+        client.rows.append(_answer_row(4187, "Ship it", escalated=True))
+
+        self.make_listener().run_cycle()
+
+        self.assertEqual(
+            self.answer_line(),
+            "**Answered by:** @hpl (answered by Product lead) · "
+            "2026-08-27T09:00:00Z · relay #4187",
+        )
+        # The chat render is unchanged by the marker (56's listener bullet).
+        self.assertEqual(len(client.edits), 1)
+        finalize = client.edits[0][1]
+        self.assertTrue(finalize.startswith("✅ Ship it"))
+        self.assertNotIn("answered by", finalize)
+
+    def test_unmarked_event_writes_todays_line(self):
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().rows.append(dict(_answer_row(4187, "Ship it"), escalated=False))
+        self.make_listener().run_cycle()
+
+        self.assertIn(
+            "**Answered by:** @hpl · 2026-08-27T09:00:00Z · relay #4187",
+            self.queue_text(),
+        )
+        self.assertNotIn("(answered by", self.queue_text())
+
+    def test_row_without_marker_field_is_byte_identical_to_unmarked(self):
+        """An old relay sends no ``escalated`` key at all: today's render."""
+        self.add_index_entry(4187, qid="Q-001")
+        self.client_for().rows.append(_answer_row(4187, "Ship it"))
+        self.make_listener().run_cycle()
+
+        self.assertIn(
+            "**Answered by:** @hpl · 2026-08-27T09:00:00Z · relay #4187",
+            self.queue_text(),
+        )
+        self.assertNotIn("(answered by", self.queue_text())
+
+    def test_reconcile_row_carries_the_marker_from_the_per_id_endpoint(self):
+        """``answer_row`` shapes the raw ``answer_json`` like the feed does."""
+        listener = self.make_listener()
+        marked = _answered()
+        marked["answer"]["escalated"] = True
+        row = listener.answer_row(4187, marked)
+        self.assertTrue(row["escalated"])
+        self.assertNotIn("escalated", listener.answer_row(4188, _answered()))
+
+    def test_per_id_settle_applies_the_suffixed_line(self):
+        """The reconcile/``--apply-relay`` path suffixes exactly like the feed."""
+        entry = self.add_index_entry(4187, qid="Q-001")
+        self.client_for().rows.append(_answer_row(4187, "Ship it", escalated=True))
+        listener = self.make_listener()
+
+        self.assertEqual(listener.settle_from_relay(4187, entry)["result"], "applied")
+        self.assertEqual(
+            self.answer_line(),
+            "**Answered by:** @hpl (answered by Product lead) · "
+            "2026-08-27T09:00:00Z · relay #4187",
+        )
+
+    def test_pending_record_carries_the_marker_through_a_retry(self):
+        self.add_index_entry(4187, qid="Q-777")
+        self.client_for().rows.append(_answer_row(4187, "Ship it", escalated=True))
+        listener = self.make_listener()
+        listener.run_cycle()
+        self.assertEqual(len(self.index().pending), 1)
+        self.assertTrue(self.index().pending[0].escalated)
+
+        # The branch carrying Q-777 is merged into the checkout; the retry
+        # must attribute the answer exactly as the first attempt would have.
+        path = self.ws / REL_PATH
+        path.write_text(
+            path.read_text(encoding="utf-8") + "\n## Q-777 — Late arrival  [open]\n\nBody.\n",
+            encoding="utf-8",
+        )
+        self.now += 3600
+        self.assertEqual(listener.retry_pending(), 1)
+
+        self.assertEqual(
+            self.answer_line(),
+            "**Answered by:** @hpl (answered by Product lead) · "
+            "2026-08-27T09:00:00Z · relay #4187",
+        )
+
+    def test_pending_record_serialization_of_the_marker(self):
+        """The key appears only on marked records, so old files parse as today."""
+        marked = qll.PendingApply(message_id=1, answer="a", escalated=True).to_dict()
+        self.assertEqual(marked["escalated"], True)
+        self.assertTrue(qll.PendingApply.from_dict(marked).escalated)
+        plain = qll.PendingApply(message_id=1, answer="a").to_dict()
+        self.assertNotIn("escalated", plain, "unmarked records stay byte-identical")
+        self.assertFalse(qll.PendingApply.from_dict(plain).escalated)
+
+    def test_escalated_sidecar_keeps_the_suffix(self):
+        entry = self.add_index_entry(4187, qid="Q-777")
+        listener = self.make_listener()
+        pending = qll.PendingApply(
+            message_id=4187, answer="Ship it", attempts=1,
+            first_failed_at="2026-08-27T09:00:00Z", last_error="not_found",
+            answered_at="2026-08-27T09:00:00Z", escalated=True,
+        )
+        ok, err = listener._sidecar(entry, pending)
+        self.assertTrue(ok, err)
+        text = (self.ws / "docs/questions/answered/Q-777.md").read_text(encoding="utf-8")
+        self.assertIn("**Answered by:** @hpl (answered by Product lead)", text)
+
+    def test_title_falls_back_to_operator_without_a_resolvable_default(self):
+        self.add_index_entry(4187, qid="Q-001")
+        (self.ws / ".claude" / "roles.toml").write_text(
+            ROLES_TOML_NO_DEFAULT, encoding="utf-8"
+        )
+        self.client_for().rows.append(_answer_row(4187, "Ship it", escalated=True))
+        self.make_listener().run_cycle()
+
+        self.assertEqual(
+            self.answer_line(),
+            "**Answered by:** @hpl (answered by Operator) · "
+            "2026-08-27T09:00:00Z · relay #4187",
+        )
+
+    def test_default_role_title_helper_degrades_to_operator(self):
+        self.assertEqual(qll.Listener._default_role_title(None), "Operator")
 
 
 class TestWatermarkDiscipline(ListenerTestCase):

@@ -276,6 +276,9 @@ class PendingApply:
     finalise the Telegram message with.  ``option_idx`` (epic 51 D8, optional)
     is the button index the relay reported, so a retry resolves the full option
     text as the first attempt would; absent means a text reply.
+    ``escalated`` (57-02, optional) is the feed's copy marker, so a retry and
+    the sidecar attribute the answer exactly as the first attempt would have;
+    absent means an unmarked answer.
     """
 
     message_id: int
@@ -287,6 +290,7 @@ class PendingApply:
     last_attempt_at: str = ""
     token_fp: str = ""
     option_idx: int | None = None
+    escalated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -302,6 +306,10 @@ class PendingApply:
         if self.option_idx is not None:
             # Omitted for a text reply, so its pending record is unchanged.
             out["option_idx"] = self.option_idx
+        if self.escalated:
+            # Omitted for an unmarked answer, so old records serialize
+            # byte-identically (P0-5, the same rule as the relay's feed key).
+            out["escalated"] = True
         return out
 
     @classmethod
@@ -316,6 +324,7 @@ class PendingApply:
             last_attempt_at=str(d.get("last_attempt_at", "")),
             token_fp=str(d.get("token_fp", "")),
             option_idx=_opt_int(d.get("option_idx")),
+            escalated=bool(d.get("escalated")),
         )
 
 
@@ -1385,6 +1394,10 @@ class Listener:
         answered_at = str(row.get("answered_at") or "") or self._now_iso()
         answer_seq = _row_answer_seq(row)
         option_idx = _opt_int(row.get("option_idx"))
+        # 57-02: an answer given on an escalated copy.  The key is absent on
+        # every other row — old relay, old answer, the parent's own — so an
+        # absent or falsy marker is today's behaviour exactly.
+        escalated = bool(row.get("escalated"))
 
         # ── step 1: index lookup ──
         entry = read_index(self.index_path).messages.get(str(message_id))
@@ -1425,7 +1438,8 @@ class Listener:
 
         # ── steps 3 + 4: re-resolve now, then apply ──
         error, late, already, written = self._apply(
-            entry, message_id, answer_text, answered_at, option_idx
+            entry, message_id, answer_text, answered_at, option_idx,
+            escalated=escalated,
         )
 
         # ── step 5: finalize the Telegram message (never for ``already``) ──
@@ -1446,6 +1460,7 @@ class Listener:
             answer=answer_text,
             answered_at=answered_at,
             option_idx=option_idx,
+            escalated=escalated,
             advance_watermarks=advance_watermarks,
         )
         if error is not None:
@@ -1554,6 +1569,8 @@ class Listener:
         answer_text: str,
         answered_at: str,
         option_idx: int | None = None,
+        *,
+        escalated: bool = False,
     ) -> tuple[str | None, bool, bool, str]:
         """Steps 3 + 4.  Returns ``(error, late, already, written)``.
 
@@ -1619,7 +1636,7 @@ class Listener:
                 return s.apply_answer(
                     qid,
                     answer_text,
-                    self._answered_by(entry),
+                    self._answered_by(entry, escalated=escalated, store=store),
                     message_id,
                     rel_path=entry.rel_path or None,
                     role=entry.role,
@@ -1686,9 +1703,49 @@ class Listener:
         return f"not_found: no entry for {qid} in {entry.rel_path or '(queue set)'}", False, False, answer_text
 
     @staticmethod
-    def _answered_by(entry: IndexEntry) -> str:
-        """The provenance field: the index entry's role rendered as its alias."""
-        return f"@{entry.role}" if entry.role else "telegram"
+    def _answered_by(
+        entry: IndexEntry,
+        *,
+        escalated: bool = False,
+        store: qs.QuestionsStore | None = None,
+    ) -> str:
+        """The provenance field: the index entry's role rendered as its alias.
+
+        An answer recorded on an **escalated copy** — the feed's ``escalated``
+        marker (57-02) — keeps the asked-of role and names the decider, the
+        way the blocking path does (15-05 §3): ``@ux (answered by Operator)``,
+        with the default role's title from the workspace's roles.toml.  An
+        unmarked event renders exactly as before.
+        """
+        base = f"@{entry.role}" if entry.role else "telegram"
+        if not escalated:
+            return base
+        return f"{base} (answered by {Listener._default_role_title(store)})"
+
+    @staticmethod
+    def _default_role_title(store: qs.QuestionsStore | None) -> str:
+        """The default role's title, resolved the way 15-05 resolves it.
+
+        The blocking path's authority is ``resolve_destination(catalog,
+        bindings, None)``'s title; the title alone is read off the same
+        catalog — the workspace's roles.toml via :mod:`roles_config`, the one
+        parser every hook shares.  ``store`` is ``None`` only when a caller
+        had nothing to resolve against, and the resolution itself never
+        raises: no roles config, an unparseable one, or a catalog with no
+        default role degrades to the literal ``Operator``.  ``roles_path`` is
+        required so the resolution keys on the workspace alone —
+        ``load_catalog`` with no path would honour ``CLAUDE_PROJECT_DIR``,
+        which the listener deliberately never does (:func:`_find_roles_toml`).
+        """
+        if store is not None and store.config.roles_path:
+            catalog = roles_config.load_catalog(
+                str(store.root), path=store.config.roles_path
+            )
+            if catalog is not None:
+                role = catalog.roles.get(catalog.default_role)
+                if role is not None and role.title:
+                    return role.title
+        return "Operator"
 
     def _finalize(
         self,
@@ -1851,6 +1908,7 @@ class Listener:
         answer_seq: int | None = None,
         outcome: str | None = None,
         option_idx: int | None = None,
+        escalated: bool = False,
         advance_watermarks: bool = True,
     ) -> None:
         """Record the terminal outcome **and** advance the watermarks, atomically.
@@ -1882,6 +1940,7 @@ class Listener:
                 existing.answer = answer
                 existing.answered_at = answered_at or existing.answered_at
                 existing.option_idx = option_idx
+                existing.escalated = escalated
                 existing.token_fp = fingerprint
             else:
                 idx.pending.append(
@@ -1895,6 +1954,7 @@ class Listener:
                         last_attempt_at=now_iso,
                         token_fp=fingerprint,
                         option_idx=option_idx,
+                        escalated=escalated,
                     )
                 )
             self._mark_entry(
@@ -1969,6 +2029,7 @@ class Listener:
                 pending.answer,
                 pending.answered_at or self._now_iso(),
                 pending.option_idx,
+                escalated=pending.escalated,
             )
             if error is None:
                 if not already:
@@ -2122,7 +2183,9 @@ class Listener:
                 store.fmt,
                 qid=qid,
                 answer_text=pending.answer,
-                answered_by=self._answered_by(entry),
+                answered_by=self._answered_by(
+                    entry, escalated=pending.escalated, store=store
+                ),
                 message_id=pending.message_id,
                 answered_at=pending.answered_at or self._now_iso(),
             )
@@ -2376,7 +2439,9 @@ class Listener:
         to now for an older relay, which does not send it, as
         :meth:`process_answer` does for a feed row without one.
         ``answer_seq`` is carried when present; a reconcile row never moves
-        the cursor with it.
+        the cursor with it.  The ``escalated`` copy marker (57-02) is carried
+        the same way the feed shapes it — a top-level key, absent when
+        unmarked.
         """
         answer = response.get("answer")
         if not isinstance(answer, dict):
@@ -2388,6 +2453,10 @@ class Listener:
             "option_idx": answer.get("option_idx"),
             "answered_at": str(response.get("answered_at") or "") or self._now_iso(),
         }
+        if answer.get("escalated"):
+            # 57-02: the raw ``answer_json`` carries the copy marker; the feed
+            # shapes it as a top-level key, so the reconcile row does too.
+            row["escalated"] = True
         answer_seq = _row_answer_seq(response)
         if answer_seq is not None:
             row["answer_seq"] = answer_seq
