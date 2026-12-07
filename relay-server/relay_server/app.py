@@ -1511,23 +1511,32 @@ async def _record_answer(
     Returns True if the row moved to ``answered`` (we did the write), False if
     it was no longer open (already answered, expired, cancelled, or missing).
 
-    This is brd §2.2's fifth terminal path and the only one that makes **no
-    Telegram call at all** — it flips ``state`` in SQLite and returns. So it
-    cannot remove the ``#unanswered`` tag itself; it records that the tag needs
-    removing (``render_dirty``) in the very same ``UPDATE`` as the state flip,
-    so the flag and the state cannot diverge, and the reaper's cleanup sweep
-    finishes the job if the hook's PATCH never arrives (state.md 2026-08-16,
-    invariant 10).
+    This is brd §2.2's fifth terminal path: it flips ``state`` in SQLite and
+    makes no Telegram call *itself* — the caller performs the eager terminal
+    edit (:func:`_eager_terminal_edit`) once this returns True. What the flip
+    implies for the chat (``#unanswered`` tag off, keyboard gone) is recorded
+    via ``render_dirty`` in the very same ``UPDATE`` as the state flip, so the
+    flag and the state cannot diverge; the eager edit clears the flag on
+    Telegram accept, and the reaper's cleanup sweep remains the net for an
+    edit that failed or never ran (state.md 2026-08-16, invariant 10).
 
     ``render_dirty`` comes from the **caller**, which has the row and computes
     it with 19-03's ``awaits_human``: a row that carried no tag is never
     flagged, so the sweep never edits a message that needs no edit. Deliberately
     keyword-only and required — the value is not this function's to guess.
 
-    An eager render-after-flip ``editMessageText`` here was considered and
-    rejected: it costs an edit on the hottest path in the system for every
-    ungrouped answer, against brd §2.7's ~1 msg/s per chat, and buys nothing the
-    sweep does not (state.md 2026-08-16). Do not reintroduce it.
+    History — an eager render-after-flip ``editMessageText`` was considered and
+    rejected (2026-08-16): it costs an edit on the hottest path in the system
+    for every ungrouped answer, against brd §2.7's ~1 msg/s per chat, and was
+    said to buy nothing the sweep does not. **Reversed 2026-12-07 (epic 57,
+    P0-3):** that reasoning leaned on the client's PATCH landing within a
+    second of the flip to finalize the chat — 57-05 removes that PATCH, so
+    without an eager edit every ✅ and button strip would wait on the sweep's
+    30 s cadence. The eager edit *is* the mechanism now and the sweep is the
+    net; the budget is unchanged — one ``editMessageText`` per answered message
+    (state.md invariant 3), the eager edit replacing the listener's PATCH and
+    the router's compose+edit rather than adding to them. Do not remove it
+    again.
 
     ``answer_waiters`` is the installation-keyed registry for GET /v1/answers
     long-pollers.  Woken here (same site as the message-level wake) so the feed
@@ -1557,6 +1566,109 @@ async def _record_answer(
         await answer_waiters.notify(installation_id)
         return True
     return False
+
+
+async def _eager_terminal_edit(
+    conn: sqlite3.Connection,
+    backend: TelegramBackend,
+    message_id: int,
+) -> None:
+    """The eager terminal edit (epic 57, architecture §3 / P0-3).
+
+    Called by every webhook path right after ``_record_answer`` returns True —
+    typed reply and button tap, direct and parent-attributed (``message_id`` is
+    the row that was *answered*, i.e. the parent for a tap on an escalated
+    copy, so the edit lands on the parent's chat message). One
+    ``editMessageText`` with the 57-03 compose and ``keyboard=None``, inside
+    the webhook request itself: the ✅ and the vanishing button strip are
+    relay-side and prompt (D3), with no dependency on any client machine being
+    awake.
+
+    Needs-edit predicate (architecture §3): the row carried a keyboard **or**
+    ``render_dirty`` was set. Ack-notifications are ``kind="notification"`` →
+    ``awaits_human`` false → never ``render_dirty``, but their keyboard must
+    go; an untagged, keyboard-less row (an idle notification answered by text)
+    needs no edit at all and gets none — the sweep's own predicate, so the two
+    never disagree.
+
+    The row is re-read *after* the flip: the compose is a pure function of the
+    row's ``answer_json`` + terminal state, which only exist once
+    ``_record_answer``'s UPDATE has landed (the same read-after-write ordering
+    the cancel path uses — a pre-flip row would render the tag straight back
+    on).
+
+    Failure containment: the answer is already durable, so a failed edit never
+    fails the webhook answer or the toast that follows it. On any rejection
+    other than ``is_not_modified`` — the *expected* outcome of a race with the
+    sweep or a client PATCH (architecture §7) — ``render_dirty`` stays set for
+    the reaper's cleanup sweep to retry, *when the row carried the flag*;
+    keyboard-only rows (ack-notifications) have none, so a rejected eager edit
+    leaves them no retry net — the keyboard simply persists, accepted
+    (pre-57-04 that class got no terminal edit at all). On accept
+    (``is_not_modified`` included) the flag is cleared, by whoever edited
+    last-successfully.
+    """
+    fresh = await _load_open_message_any(conn, message_id)
+    if fresh is None:
+        return
+    dirty = bool(fresh["render_dirty"])
+    if not dirty and not _payload_keyboard_for(fresh):
+        return
+
+    # A row with no readable body gets no edit — an empty ``editMessageText``
+    # is a guaranteed Telegram rejection (the sweep's rule; the net clears the
+    # flag for such a row itself).
+    body = render_body_row(fresh)
+    if not body.strip():
+        return
+
+    try:
+        await backend.edit_message(
+            chat_id=int(fresh["telegram_chat_id"]),
+            telegram_message_id=int(fresh["telegram_message_id"]),
+            text=body,
+            keyboard=None,
+        )
+    except TelegramApiError as exc:
+        if not _is_not_modified(exc):
+            logger.warning(
+                "eager terminal edit failed for message %s (%s)"
+                " (render_dirty left for the sweep)",
+                message_id,
+                exc.description,
+            )
+            return
+        # ``is_not_modified``: the message already reads exactly this way —
+        # a race's expected outcome, counted as accepted. Fall through to the
+        # flag clear.
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "eager terminal edit failed for message %s"
+            " (render_dirty left for the sweep)",
+            message_id,
+            exc_info=True,
+        )
+        return
+
+    if not dirty:
+        # A keyboard-only row (an ack-notification) had no flag to clear.
+        return
+
+    def _clear_flag() -> None:
+        with conn:
+            conn.execute(
+                "UPDATE messages SET render_dirty = 0 WHERE id = ?", (message_id,)
+            )
+
+    try:
+        await run_in_thread(_clear_flag)
+    except Exception:
+        # Telegram already accepted the right body; the sweep re-derives it
+        # byte-identically and clears the flag on its pass.
+        logger.exception(
+            "failed to clear render_dirty after the eager edit for message %s",
+            message_id,
+        )
 
 
 async def _load_open_message_any(
@@ -2878,6 +2990,10 @@ async def _apply_text_answer(
                 render_dirty=awaits_human(_payload_for(parent), "open"),
             )
             if wrote:
+                # P0-3: the edit targets the parent — the row that was
+                # answered — and precedes the child copies' cancellation
+                # edits, which keep their existing call site and order.
+                await _eager_terminal_edit(conn, backend, int(parent["id"]))
                 await _cancel_escalated_children(conn, backend, int(parent["id"]))
         else:
             # Parent already terminal — cancel this copy silently.
@@ -2904,6 +3020,7 @@ async def _apply_text_answer(
         render_dirty=awaits_human(_payload_for(row), row["state"]),
     )
     if wrote:
+        await _eager_terminal_edit(conn, backend, int(row["id"]))
         await _cancel_escalated_children(conn, backend, int(row["id"]))
 
 
@@ -3013,6 +3130,10 @@ async def _handle_callback_query(
                 render_dirty=awaits_human(_payload_for(parent), "open"),
             )
             if wrote:
+                # P0-3: the edit targets the parent — the row that was
+                # answered — and precedes the child copies' cancellation
+                # edits, which keep their existing call site and order.
+                await _eager_terminal_edit(conn, backend, int(parent["id"]))
                 await _cancel_escalated_children(conn, backend, int(parent["id"]))
         else:
             wrote = False
@@ -3049,6 +3170,7 @@ async def _handle_callback_query(
         render_dirty=awaits_human(_payload_for(row), row["state"]),
     )
     if wrote:
+        await _eager_terminal_edit(conn, backend, parsed.message_id)
         await _cancel_escalated_children(conn, backend, parsed.message_id)
 
     if cb_id:

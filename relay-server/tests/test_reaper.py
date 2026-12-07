@@ -1245,18 +1245,19 @@ async def test_group_finalize_deletes_the_nudge(nudge_app) -> None:
         assert row["render_dirty"] == 0
 
 
-# ---- The _record_answer hole (state.md 2026-08-16) -------------------------
+# ---- The _record_answer hole, closed by the eager edit (epic 57) ------------
 #
-# The leak is silent: the row goes 'answered' with a live tag and a live nudge,
-# and nothing raises. These two tests are the ones written first.
+# The leak was silent: the row went 'answered' with a live tag and a live
+# nudge, and nothing raised. Since 57-04 the tap/reply performs the eager
+# terminal edit itself; what remains for the sweep is the net's own job — the
+# nudge, and any edit the eager path could not land.
 
 
 @pytest.mark.asyncio
 async def test_record_answer_hole_button_tap_is_swept(nudge_app) -> None:
-    """Ungrouped button tap, then the machine sleeps: no PATCH, no cancel.
-
-    One tick must remove the tag and the nudge.
-    """
+    """Ungrouped button tap: the eager edit (57-04) renders the terminal body
+    and clears the flag inside the webhook request, so the sweep's remaining
+    job is the nudge. One tick must delete the nudge and edit nothing."""
     ctx = nudge_app
     _set_recipient(ctx.db, ctx.chat_id, nudge_enabled=True)
     mid = await _create(ctx, text="Allow the deploy?")
@@ -1268,22 +1269,22 @@ async def test_record_answer_hole_button_tap_is_swept(nudge_app) -> None:
 
     await _tap_button(ctx, mid)
 
-    # The flip itself reaches Telegram not at all — that is the hole.
     row = _row(ctx.db, mid)
     assert row["state"] == "answered"
-    assert row["render_dirty"] == 1
+    assert row["render_dirty"] == 0
     assert row["next_nudge_at"] is None
-    assert _edits(ctx.backend) == []
-
-    await reaper_tick(ctx.db, ctx.backend, ctx.waiters, ctx.config)
-
+    # 57-04: the tap itself performed the terminal edit — body, then the
+    # answer line derived from answer_json (never body-only, never a stub).
     edits = _edits(ctx.backend)
     assert len(edits) == 1
     assert edits[0].kwargs["telegram_message_id"] == tg_id
-    # 57-03: the sweep composes the answered render — body, then the answer
-    # line derived from answer_json (never body-only, never a stub).
     assert edits[0].kwargs["text"] == "Allow the deploy?\n\n✅ Yes"
+    assert edits[0].kwargs["keyboard"] is None
     assert TAG not in edits[0].kwargs["text"]
+
+    await reaper_tick(ctx.db, ctx.backend, ctx.waiters, ctx.config)
+
+    assert _edits(ctx.backend) == edits, "the sweep re-edited a cleared row"
     assert [c.kwargs["telegram_message_id"] for c in _deletes(ctx.backend)] == [7171]
     row = _row(ctx.db, mid)
     assert row["render_dirty"] == 0
@@ -1297,7 +1298,10 @@ async def test_record_answer_hole_button_tap_is_swept(nudge_app) -> None:
 
 @pytest.mark.asyncio
 async def test_record_answer_hole_plain_text_reply_is_swept(nudge_app) -> None:
-    """The same hole through the other door: an ungrouped plain-text reply."""
+    """The same door with the one body Telegram refuses to edit: a question
+    with no buttons goes out with the force_reply prompt, so the eager edit
+    cannot land. The flag stays set — the net's reason to exist — and the
+    sweep retries the compose and clears it."""
     ctx = nudge_app
     _set_recipient(ctx.db, ctx.chat_id, nudge_enabled=True)
     mid = await _create(
@@ -1313,16 +1317,19 @@ async def test_record_answer_hole_plain_text_reply_is_swept(nudge_app) -> None:
 
     row = _row(ctx.db, mid)
     assert row["state"] == "answered"
+    # The eager edit was attempted (recorded) and refused — "message can't be
+    # edited" — so the flag it leaves is the sweep's to clear.
     assert row["render_dirty"] == 1
-    assert _edits(ctx.backend) == []
+    edits = _edits(ctx.backend)
+    assert len(edits) == 1
+    assert edits[0].kwargs["text"] == "What should I name it?\n\n✍️ call it foo"
+    assert TAG not in edits[0].kwargs["text"]
 
     await reaper_tick(ctx.db, ctx.backend, ctx.waiters, ctx.config)
 
     edits = _edits(ctx.backend)
-    assert len(edits) == 1
-    # 57-03: the sweep composes the answered render (body + typed answer line).
-    assert edits[0].kwargs["text"] == "What should I name it?\n\n✍️ call it foo"
-    assert TAG not in edits[0].kwargs["text"]
+    assert len(edits) == 2
+    assert edits[1].kwargs["text"] == edits[0].kwargs["text"]
     assert [c.kwargs["telegram_message_id"] for c in _deletes(ctx.backend)] == [7272]
     row = _row(ctx.db, mid)
     assert row["render_dirty"] == 0
@@ -1333,17 +1340,18 @@ async def test_record_answer_hole_plain_text_reply_is_swept(nudge_app) -> None:
 async def test_patch_after_the_flip_costs_the_sweep_no_telegram_call(
     nudge_app,
 ) -> None:
-    """The normal case must not reach the sweep: flip, PATCH, tick → no edit.
+    """The normal case must not reach the sweep: flip → eager edit → PATCH →
+    tick → no sweep edit.
 
     This is what keeps the sweep a net rather than a second cost on the hot
-    path — the hook's PATCH lands within a second of the flip and clears the
-    flag before the reaper ever looks.
+    path — the eager edit clears the flag inside the webhook request, and even
+    a mixed-version client PATCH landing on top cannot resurrect it.
     """
     ctx = nudge_app
     mid = await _create(ctx, text="Allow the deploy?")
 
     await _tap_button(ctx, mid)
-    assert _row(ctx.db, mid)["render_dirty"] == 1
+    assert _row(ctx.db, mid)["render_dirty"] == 0
 
     r = await ctx.client.patch(
         f"/v1/messages/{mid}",

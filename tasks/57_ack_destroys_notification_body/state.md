@@ -15,7 +15,7 @@ land together, not interleaved half-applied. 58 is taken (retire-and-gc). The tw
 | 57-01 | [Relay: escalation banner + answer marker](./57-01-escalation-banner_sonnet.md) | done | — | Task 56 relay half. `relay-server/` only. |
 | 57-02 | [Client: escalated-answer provenance](./57-02-answer-provenance_sonnet.md) | done | 57-01 | Task 56 client half. Works against an old relay. |
 | 57-03 | [Relay: the answered render composes](./57-03-answered-render_sonnet.md) | done | — | Task 57 render half. `render.py` + send-time field. |
-| 57-04 | [Relay: eager terminal edit at tap time](./57-04-eager-terminal-edit_opus.md) | todo | 57-03 | Task 57 webhook half. The concurrency-flavoured one. |
+| 57-04 | [Relay: eager terminal edit at tap time](./57-04-eager-terminal-edit_opus.md) | done | 57-03 | Task 57 webhook half. The concurrency-flavoured one. |
 | 57-05 | [Clients stop authoring terminal text](./57-05-clients-stop-text-edits_sonnet.md) | todo | 57-04 | Listener + router + MCP. Required with 57-04, not a follow-up. |
 | 57-06 | [Deploy the relay, install on h02](./57-06-deploy-relay-h02.md) | todo | 57-01..57-05 | **Orchestrator.** Relay redeploy needs operator consent (3 users). |
 | 57-07 | [Listener rollout, other machines](./57-07-other-machines_human.md) | todo | 57-06 | **human** (operator). Release notes incl. amux-gc coupling. |
@@ -112,3 +112,24 @@ should be on the relay side"; "bundle it, make it a single epic"):
     sizes against the untrimmed body (matches the locked order's letter). Unreachable-LOW
     (empty-string `answer_json` divergence) recorded, not fixed.
   - Reports: `agents_output/57-03_{implementation,review,fix,review_2,fix_2}_report*.md`.
+  - Committed as `2826aa4` (14 files, +1159/−48, with the reports and the 57-01/57-02
+    commit reports).
+- **2026-12-07 — 57-04 done (opus).** Relay suite 482 → 492 (+10 in
+  `tests/test_eager_terminal_edit.py`; three reaper tests + one render test reworked to
+  the new flow).
+  - `_eager_terminal_edit(conn, backend, message_id)` re-reads the answered row (enforces
+    read-after-write by construction), wired at all four `_record_answer` flip sites;
+    parent-attributed branches edit the parent's message; eager edit →
+    `_cancel_escalated_children` → toast, order pinned. `render_dirty` cleared only on
+    accept incl. `is_not_modified`; ack-notifications skip the pointless flag write.
+    Failure containment verified against the backend's raise-based contract. The
+    app.py "do not reintroduce" comment rewritten per P0-3 (old reasoning kept, reversal
+    dated 2026-12-07). reaper.py/render.py diffs empty.
+  - Review PASS (3 LOW): docstring qualified for keyboard-only acks (fixed); **accepted** —
+    force_reply rows now make two doomed edit calls vs one (spec-compliant per §3's
+    letter, rate-safe); **accepted** — flip/re-read PATCH interleaving covered indirectly,
+    no direct mid-request injection test.
+  - Review handoff to 57-05: reaper.py sweep docstring (~:732-735, "the hook's PATCH
+    lands within a second") goes stale once 57-05 lands — fold a comment-only touch into
+    57-05.
+  - Reports: `agents_output/57-04_{implementation,review,fix}_report.md`.

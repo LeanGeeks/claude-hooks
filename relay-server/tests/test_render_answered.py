@@ -10,10 +10,11 @@ Two layers are exercised:
 
 * the render functions directly (``render_body`` / ``render_body_row`` on
   dict-shaped rows — both subscript by key, like ``sqlite3.Row``);
-* the cleanup sweep (``reaper._cleanup_sweep`` via ``reaper_tick``), the
-  render's first live consumer: a real button tap through the webhook sets
-  ``render_dirty``, and the sweep must edit the message to body + answer line
-  with the keyboard stripped.
+* the terminal edit end to end: a real button tap through the webhook performs
+  57-04's eager edit (body + answer line, keyboard stripped) inside the webhook
+  request, and the cleanup sweep (``reaper._cleanup_sweep`` via ``reaper_tick``)
+  ships the byte-identical compose whenever it is left holding the flag — the
+  net, not the mechanism.
 """
 
 from __future__ import annotations
@@ -375,10 +376,12 @@ async def test_sweep_edits_answered_row_to_body_plus_answer_line(
     backend: FakeTelegramBackend,
     db_path: str,
 ) -> None:
-    """Button tap → answer recorded, ``render_dirty`` set, no Telegram call
-    (the eager edit is 57-04); the next reaper tick's sweep must edit the
-    message to body + answer line + provenance with the keyboard stripped, and
-    clear the flag so no later tick re-edits (byte-idempotence end to end)."""
+    """Button tap → answer recorded and the *eager* terminal edit (57-04)
+    already ships the compose — body + answer line + provenance, keyboard
+    stripped — inside the webhook request, clearing ``render_dirty``. The next
+    reaper tick's sweep must then find nothing to do, and no later tick may
+    re-edit (byte-idempotence end to end). The sweep's own compose is pinned by
+    forcing a row back into its net below."""
     token = seeded["token"]
     chat_id = int(seeded["chat_id"])
     body_text = "Deploy h02 to prod?"
@@ -409,14 +412,10 @@ async def test_sweep_edits_answered_row_to_body_plus_answer_line(
         (msg_id,),
     ).fetchone()
     assert row["state"] == "answered"
-    assert row["render_dirty"] == 1
     assert json.loads(row["answer_json"])["label"] == "Yes"
-    # The tap itself made no Telegram call (architecture §1: the terminal edit
-    # is 57-04's eager edit; today only the sweep renders).
-    assert not any(c.method == "edit_message" for c in backend.calls)
-
-    await reaper_tick(conn, backend, WaiterRegistry(), make_test_config(db_path))
-
+    # 57-04: the eager edit already ran inside the webhook request and cleared
+    # the flag — the sweep is the net, not the mechanism.
+    assert row["render_dirty"] == 0
     edits = [
         c
         for c in backend.calls
@@ -429,13 +428,8 @@ async def test_sweep_edits_answered_row_to_body_plus_answer_line(
     )
     assert edits[0].kwargs["keyboard"] is None
 
-    flag = conn.execute(
-        "SELECT render_dirty FROM messages WHERE id = ?", (msg_id,)
-    ).fetchone()
-    assert flag["render_dirty"] == 0
-
-    # A second tick finds nothing to do: the flag is gone, so the answered
-    # render is never stacked onto itself.
+    # A tick finds nothing to do: the flag is gone, so the answered render is
+    # never stacked onto itself.
     await reaper_tick(conn, backend, WaiterRegistry(), make_test_config(db_path))
     edits_after = [
         c
@@ -444,6 +438,28 @@ async def test_sweep_edits_answered_row_to_body_plus_answer_line(
         and c.kwargs.get("telegram_message_id") == tg_id
     ]
     assert len(edits_after) == 1
+
+    # The sweep as *net*, pinned the other way round: a row whose eager edit
+    # never landed (render_dirty forced back on) is re-rendered by the sweep to
+    # the byte-identical compose — the same text the eager edit shipped above.
+    with conn:
+        conn.execute(
+            "UPDATE messages SET render_dirty = 1 WHERE id = ?", (msg_id,)
+        )
+    await reaper_tick(conn, backend, WaiterRegistry(), make_test_config(db_path))
+    edits_swept = [
+        c
+        for c in backend.calls
+        if c.method == "edit_message"
+        and c.kwargs.get("telegram_message_id") == tg_id
+    ]
+    assert len(edits_swept) == 2
+    assert edits_swept[1].kwargs["text"] == edits[0].kwargs["text"]
+    assert edits_swept[1].kwargs["keyboard"] is None
+    flag = conn.execute(
+        "SELECT render_dirty FROM messages WHERE id = ?", (msg_id,)
+    ).fetchone()
+    assert flag["render_dirty"] == 0
     conn.close()
 
 
