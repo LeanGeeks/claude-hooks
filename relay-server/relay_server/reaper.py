@@ -76,7 +76,7 @@ from .availability import (
 from .config import RelayConfig
 from .db import RecipientRow, load_recipient, run_in_thread
 from .models import NEVER_EXPIRES
-from .render import TAG, awaits_human, payload_for, render_body, strip_tag
+from .render import TAG, awaits_human, payload_for, render_body, render_body_row, strip_tag
 from .telegram_backend import (
     TelegramApiError,
     TelegramBackend,
@@ -719,9 +719,13 @@ async def _cleanup_sweep(conn, backend: TelegramBackend) -> None:  # noqa: ANN00
     in the codebase looks at:
 
     * ``render_dirty = 1`` → re-render from the canonical payload and edit. The
-      row is terminal, so :func:`render.render_body` emits no tag. The edit also
-      drops the keyboard, which is correct for a row nobody can answer any more
-      and matches what expiry and cancel do.
+      row is terminal, so :func:`render.render_body` emits no tag, and an
+      *answered* row composes its answer line (and optional provenance) from
+      the row's own ``answer_json`` — the same render the eager terminal edit
+      produces, so the net catches exactly what the eager edit would have
+      shipped (epic 57, architecture §2). The edit also drops the keyboard,
+      which is correct for a row nobody can answer any more and matches what
+      expiry and cancel do.
     * ``nudge_tg_message_id IS NOT NULL`` → delete the nudge. No flag needed;
       the id is its own predicate.
 
@@ -734,7 +738,7 @@ async def _cleanup_sweep(conn, backend: TelegramBackend) -> None:  # noqa: ANN00
     def _fetch_stale() -> list:
         return conn.execute(
             "SELECT id, telegram_chat_id, telegram_message_id, payload_json,"
-            " state, render_dirty, nudge_tg_message_id"
+            " answer_json, state, render_dirty, nudge_tg_message_id"
             " FROM messages"
             " WHERE state != 'open'"
             "   AND (render_dirty = 1 OR nudge_tg_message_id IS NOT NULL)"
@@ -749,7 +753,10 @@ async def _cleanup_sweep(conn, backend: TelegramBackend) -> None:  # noqa: ANN00
         chat_id = int(row["telegram_chat_id"])
 
         if row["render_dirty"]:
-            body = render_body(payload_for(row), row["state"])
+            # One renderer for every terminal re-render: an answered row gets
+            # body + answer line + provenance here, a cancelled/expired row
+            # its plain untagged body — exactly what the row's state says.
+            body = render_body_row(row)
             # A row with no readable body gets no edit — an empty
             # ``editMessageText`` is a guaranteed Telegram rejection.
             if body.strip():

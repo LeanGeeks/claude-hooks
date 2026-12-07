@@ -14,7 +14,7 @@ land together, not interleaved half-applied. 58 is taken (retire-and-gc). The tw
 |---|------|--------|------------|-------|
 | 57-01 | [Relay: escalation banner + answer marker](./57-01-escalation-banner_sonnet.md) | done | — | Task 56 relay half. `relay-server/` only. |
 | 57-02 | [Client: escalated-answer provenance](./57-02-answer-provenance_sonnet.md) | done | 57-01 | Task 56 client half. Works against an old relay. |
-| 57-03 | [Relay: the answered render composes](./57-03-answered-render_sonnet.md) | todo | — | Task 57 render half. `render.py` + send-time field. |
+| 57-03 | [Relay: the answered render composes](./57-03-answered-render_sonnet.md) | done | — | Task 57 render half. `render.py` + send-time field. |
 | 57-04 | [Relay: eager terminal edit at tap time](./57-04-eager-terminal-edit_opus.md) | todo | 57-03 | Task 57 webhook half. The concurrency-flavoured one. |
 | 57-05 | [Clients stop authoring terminal text](./57-05-clients-stop-text-edits_sonnet.md) | todo | 57-04 | Listener + router + MCP. Required with 57-04, not a follow-up. |
 | 57-06 | [Deploy the relay, install on h02](./57-06-deploy-relay-h02.md) | todo | 57-01..57-05 | **Orchestrator.** Relay redeploy needs operator consent (3 users). |
@@ -92,3 +92,23 @@ should be on the relay side"; "bundle it, make it a single epic"):
     unconditional `existing.escalated` overwrite on pending refresh mirrors the adjacent
     `option_idx` pattern, reachable only via a relay downgrade mid-flight. Not fixed.
   - Reports: `agents_output/57-02_{implementation,review,fix}_report.md`.
+  - Committed as `f90f221` (6 files, +507/−17, with the three reports).
+- **2026-12-07 — 57-03 done.** Relay suite 457 → 482 (+16 answered-render tests, +9 clip
+  give-up/hardening tests).
+  - `render_body` gained keyword-only `answer`; the compose is a pure function of the row
+    (`strip_tag(body)` + blank + `✅ label`/`✍️ text` + optional italic provenance,
+    clipped per brd §2.6). Nothing writes `payload["text"]`; byte-idempotent. Send-time
+    `provenance` is optional on the create model, stored in `payload_json` (no schema
+    change). Sweep is the only new consumer: SELECT gains `answer_json`, render via
+    `render_body_row`. Grouped finalize consolidated onto the shared renderer — review
+    diffed old `_answer_line` against the compose over 12 shapes: byte-identical (D8).
+  - Review 1 PASS + MEDIUM: escaped-inflation clip hole could silently drop the marker
+    (all-`&` answer ≥819 chars, provenance ≳4085). Fixed with the locked give-up order —
+    marker never drops, provenance drops whole, answer hard-clips last (floored positive).
+    Review 2 PASS, probes reproduced; its LOW (detector misfire on a stub-shaped near-cap
+    body — plausible for legacy stub rows) hardened with the `_safe_cut is not None`
+    conjunct. **Accepted observations (review 2):** a no-safe-cut near-cap body now fails
+    its edit loudly instead of silently dropping (answer safe in `answer_json`); tier 3
+    sizes against the untrimmed body (matches the locked order's letter). Unreachable-LOW
+    (empty-string `answer_json` divergence) recorded, not fixed.
+  - Reports: `agents_output/57-03_{implementation,review,fix,review_2,fix_2}_report*.md`.

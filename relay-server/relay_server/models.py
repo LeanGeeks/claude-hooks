@@ -61,6 +61,12 @@ class CreateMessageRequest(BaseModel):
     # installation; an unbound token is rejected at send time (architecture §2.2).
     escalate_after_sec: int | None = Field(default=None, gt=0)
     escalate_to_token: str | None = None
+    # Send-time provenance, e.g. ``Q-NNN · workspace`` (epic 57, architecture
+    # §2). Opaque to the relay — it never parses roles or qids out of it; the
+    # answered render shows it as an italic line below the answer. Optional and
+    # absent on old messages and old clients, which render without the line;
+    # stored in payload_json, so no schema change (P0-5).
+    provenance: str | None = None
 
 
 class CreateMessageResponse(BaseModel):

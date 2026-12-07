@@ -1280,7 +1280,9 @@ async def test_record_answer_hole_button_tap_is_swept(nudge_app) -> None:
     edits = _edits(ctx.backend)
     assert len(edits) == 1
     assert edits[0].kwargs["telegram_message_id"] == tg_id
-    assert edits[0].kwargs["text"] == "Allow the deploy?"
+    # 57-03: the sweep composes the answered render — body, then the answer
+    # line derived from answer_json (never body-only, never a stub).
+    assert edits[0].kwargs["text"] == "Allow the deploy?\n\n✅ Yes"
     assert TAG not in edits[0].kwargs["text"]
     assert [c.kwargs["telegram_message_id"] for c in _deletes(ctx.backend)] == [7171]
     row = _row(ctx.db, mid)
@@ -1318,7 +1320,8 @@ async def test_record_answer_hole_plain_text_reply_is_swept(nudge_app) -> None:
 
     edits = _edits(ctx.backend)
     assert len(edits) == 1
-    assert edits[0].kwargs["text"] == "What should I name it?"
+    # 57-03: the sweep composes the answered render (body + typed answer line).
+    assert edits[0].kwargs["text"] == "What should I name it?\n\n✍️ call it foo"
     assert TAG not in edits[0].kwargs["text"]
     assert [c.kwargs["telegram_message_id"] for c in _deletes(ctx.backend)] == [7272]
     row = _row(ctx.db, mid)

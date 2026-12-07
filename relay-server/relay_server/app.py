@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-import html
 import json
 import logging
 import os
@@ -54,6 +53,9 @@ from .models import (
     PatchMessageRequest,
 )
 from .render import (
+    _esc,
+    _REPLY_PREFIX,
+    _SELECTED_PREFIX,
     awaits_human,
     payload_for as _payload_for,
     render_body,
@@ -1674,9 +1676,11 @@ def _payload_keyboard_for(row: sqlite3.Row) -> list[list[dict[str, Any]]] | None
 # and re-render the keyboard with the selection marked — until every sibling
 # has an answer, at which point the relay finalizes the whole group: strips all
 # keyboards and bakes each choice into the message text. See models.py.
+#
+# ``_esc`` and the ✅/✍️ prefixes come from render.py (the one renderer owns
+# the answer-line markers and the HTML escaping); only the keyboard-only
+# checkbox prefix stays local here.
 
-_SELECTED_PREFIX = "✅ "
-_REPLY_PREFIX = "✍️ "
 # Empty-checkbox prefix on unticked multi-select options (must match
 # ``QUESTION_UNCHECKED_PREFIX`` in the hook's telegram_permission_router.py).
 _UNSELECTED_PREFIX = "⬜ "
@@ -1689,14 +1693,6 @@ _QUESTION_SUBMIT_VALUE = "qa_submit"
 # answer for group finalization until the Submit button flips it to
 # ``button_multi``.
 _MULTI_PENDING_VIA = "multi_pending"
-
-
-def _esc(s: str) -> str:
-    """Escape user/option text baked into a message body. All outbound text is
-    sent with ``parse_mode=HTML`` (see telegram_backend.PARSE_MODE), so a stray
-    ``<``/``>``/``&`` in an option label or a typed reply would otherwise make
-    the edit fail as malformed HTML and leave the keyboard un-stripped."""
-    return html.escape(s or "", quote=False)
 
 
 def _is_multi_select(row: sqlite3.Row) -> bool:
@@ -1773,17 +1769,6 @@ def _multi_highlighted_keyboard(
             flat += 1
         out.append(out_row)
     return out
-
-
-def _answer_line(answer: dict[str, Any]) -> str:
-    """The trailing line baked into a message body when its group finalizes."""
-    if answer.get("via") == "button_multi":
-        labels = answer.get("labels") or []
-        joined = ", ".join(_esc(str(label)) for label in labels)
-        return f"\n\n{_SELECTED_PREFIX}{joined}"
-    if answer.get("via") == "button":
-        return f"\n\n{_SELECTED_PREFIX}{_esc(answer.get('label', ''))}"
-    return f"\n\n{_REPLY_PREFIX}{_esc(answer.get('text', ''))}"
 
 
 async def _record_provisional(
@@ -1922,9 +1907,11 @@ async def _finalize_group_if_complete(
     # render the terminal view: answer baked into the text, keyboard removed.
     members = await _load_group_members(conn, chat_id, group_id)
     for m in members:
-        answer = json.loads(m["answer_json"]) if m["answer_json"] else {}
-        # Members were re-loaded after the flip, so they render untagged.
-        body = render_body_row(m) + _answer_line(answer)
+        # Members were re-loaded after the flip, so render_body_row composes
+        # the terminal view itself — untagged body plus the answer line derived
+        # from the row's own answer_json (epic 57, architecture §2). It is the
+        # same render the cleanup sweep would produce for this row.
+        body = render_body_row(m)
         try:
             await backend.edit_message(
                 chat_id=chat_id,
