@@ -1,4 +1,7 @@
-# Task 55 — Retire finished driver sessions, and garbage-collect old amux state
+# Task 58 — Retire finished driver sessions, and garbage-collect old amux state
+
+> Renumbered from task 55 to task 58 on 2026-12-07: the number collided with epic 55 (limits
+> tracking, `tasks/55_limits_tracking.md`). Its commits (`06e3f23`, `45f16d6`, `ec7bad9`) still say task 55.
 
 **Status:** implemented and reviewed; awaiting operator rollout (install between ticks, first `gc --dry-run`, C.3 confirm-or-strike) · **Type:** feature (epic driver + amux-spawn + installer) · **Created:** 2026-12-05 · **Rev:** 1
 

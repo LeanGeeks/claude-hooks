@@ -1273,7 +1273,7 @@ class TestClaudeResumeRefusals(_ClaudeResumeBase):
         self._refused(name, ["--session-env", "NVM_AUTH_HEADER=x", "--", "go"], "credential")
 
 
-# ── Task 55 part B: stop → resume → running (the 50-02 terminated-latch check) ─
+# ── Task 58 part B: stop → resume → running (the 50-02 terminated-latch check) ─
 
 class TestStopResumeRunning(_ClaudeResumeBase):
     """A stopped session resumes to `running` even though its dying process wrote

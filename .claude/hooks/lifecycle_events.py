@@ -62,7 +62,7 @@ EVENT_STOP = "stop"
 EVENT_SUBAGENT_STOP = "subagent_stop"
 EVENT_PERMISSION_PROMPT = "permission_prompt"
 EVENT_SESSION_END = "session_end"
-#: Task 55: the marker ``amux-spawn stop`` appends. NOT a hook event (it is in no
+#: Task 58: the marker ``amux-spawn stop`` appends. NOT a hook event (it is in no
 #: hook's vocabulary), so it stays out of EVENT_TYPES; the reducer counts it as an
 #: unknown type and its ``ts`` still advances the activity clock.
 EVENT_STOPPED = "stopped"

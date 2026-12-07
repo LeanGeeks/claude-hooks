@@ -5396,7 +5396,7 @@ class TestEpicDriverFeature(InstallerTestBase):
         for name, lines in _EPIC_DRIVER_UNITS.items():
             self.assertEqual((unit_dir / name).read_text().splitlines(), lines, name)
         # daemon-reload went through the seam; no EPIC-DRIVER unit was enabled or started.
-        # Whitelist instead of enumerate (review 55-7): the ONLY enable this run may
+        # Whitelist instead of enumerate (review 58-7): the ONLY enable this run may
         # issue is the promoted amux prerequisite's gc timer, so a future default-on
         # sub-toggle elsewhere cannot widen this silently.
         self.assertIn("ext_systemd_daemon_reload", out)
@@ -5533,7 +5533,7 @@ class TestEpicDriverFeature(InstallerTestBase):
 
 
 # =============================================================================
-# Task 55 part D — the amux-gc timer units and sub-toggle
+# Task 58 part D — the amux-gc timer units and sub-toggle
 # =============================================================================
 
 _AMUX_GC_SERVICE_LINES = [
@@ -5562,7 +5562,7 @@ _AMUX_GC_TIMER_LINES = [
 
 
 class TestAmuxGcFeature(InstallerTestBase):
-    """The gc timer rides the amux feature (task 55 D); the sub-toggle is on by default."""
+    """The gc timer rides the amux feature (task 58 D); the sub-toggle is on by default."""
 
     def _install(self, *extra):
         result = run_installer(self.tmp_home, ["--only", "amux", "--yes", *extra])
@@ -5603,7 +5603,7 @@ class TestAmuxGcFeature(InstallerTestBase):
     def test_a_manifest_without_the_key_replays_the_timer_on(self):
         """A manifest that predates amux-gc carries no decision: the replay loop's
         absent→default branch applies the sub-toggle's default (on), so the timer
-        is enabled on a plain `--yes` replay (review 55-5)."""
+        is enabled on a plain `--yes` replay (review 58-5)."""
         self._install()
         manifest = self.tmp_home / ".claude" / "install-manifest.json"
         data = json.loads(manifest.read_text())

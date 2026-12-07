@@ -5,7 +5,7 @@ This is the CLI: the ``spawn`` subcommand (task 10-01), the read subcommands
 ``status`` / ``last`` / ``ls`` (task 10-03), the supervise flag
 ``--wait`` / ``--notify`` (task 10-04), attach / quick-switch ``a|attach``
 (task 10-05), the end-of-life ``rm`` subcommand (task 10-06), the Codex
-second-turn ``resume`` subcommand (epic 20, task 20-04), and task 55's
+second-turn ``resume`` subcommand (epic 20, task 20-04), and task 58's
 ``stop`` (retire a session, everything resumable kept) and ``gc`` (prune
 stale amux state across every workspace).
 
@@ -82,7 +82,7 @@ except Exception:  # noqa: BLE001
     claude_reducer = None
 
 # The lifecycle-log writer (epic 37, task 37-01) — same layout, same fail-soft
-# convention.  ``stop`` (task 55) uses it to append the ``stopped`` marker; a
+# convention.  ``stop`` (task 58) uses it to append the ``stopped`` marker; a
 # missing module degrades to a stop without the marker, never to a failure.
 try:
     import lifecycle_events  # noqa: E402
@@ -3332,7 +3332,7 @@ def cmd_rm(args: argparse.Namespace) -> int:
 
 
 def _reap_handle(name: str, handle: dict[str, Any]) -> None:
-    """cmd_rm's removal core (its steps 1-3), reused by ``gc`` (task 55 C.1).
+    """cmd_rm's removal core (its steps 1-3), reused by ``gc`` (task 58 C.1).
 
     ``amux rm`` (stop tmux + deregister + delete meta.json), the registry
     handle, and — for a Codex handle — exactly the event/result artifacts the
@@ -3354,7 +3354,7 @@ def _reap_handle(name: str, handle: dict[str, Any]) -> None:
         )
 
 
-# ── stop: retire a tracked session, handle kept (task 55, part B) ────────────
+# ── stop: retire a tracked session, handle kept (task 58, part B) ────────────
 
 
 def _amux_stop(name: str) -> None:
@@ -3394,7 +3394,7 @@ def _amux_stop(name: str) -> None:
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
-    """``stop <handle>`` — stop the session, keep everything resumable (task 55 B).
+    """``stop <handle>`` — stop the session, keep everything resumable (task 58 B).
 
     Stops the tmux session (``amux stop <name>``, falling back to killing the
     pane) and keeps the handle, the amux registration and ``meta.json``, so
@@ -3460,7 +3460,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
                 )
                 return 1
             if lifecycle_events is not None and not lib.is_codex_handle(handle):
-                # Review 55-2: the lifecycle log is a Claude artifact (the
+                # Review 58-2: the lifecycle log is a Claude artifact (the
                 # reducer and gc read it) — a Codex stop must not create one.
                 lifecycle_events.append_event(
                     lib.SPAWN_DIR,
@@ -3480,7 +3480,7 @@ def cmd_stop(args: argparse.Namespace) -> int:
     return 0
 
 
-# ── gc: prune old amux state across every workspace (task 55, part C) ────────
+# ── gc: prune old amux state across every workspace (task 58, part C) ────────
 
 #: Default cutoffs (D2): handles and registrations go 14 days after their last
 #: activity; the idle report names sessions untouched for a day.
@@ -3555,7 +3555,7 @@ def _lifecycle_last_epoch(spawn_dir: Path, name: str) -> float | None:
 
 
 def _handle_activity_epoch(name: str, handle: dict[str, Any]) -> float | None:
-    """Task 55 C.1: the handle's last activity — the newest of the handle file's
+    """Task 58 C.1: the handle's last activity — the newest of the handle file's
     mtime, the last lifecycle event's timestamp, and the transcript's mtime."""
     epochs: list[float] = []
     try:
@@ -3640,7 +3640,7 @@ def _format_age(seconds: float) -> str:
 
 
 def cmd_gc(args: argparse.Namespace) -> int:
-    """``gc`` — prune old amux state across every workspace (task 55 C).
+    """``gc`` — prune old amux state across every workspace (task 58 C).
 
     Three stores (handles are name-global, so this is not workspace-scoped):
 

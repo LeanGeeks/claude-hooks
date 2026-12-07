@@ -1,4 +1,7 @@
-# Implementation Report — Task 55: Retire finished driver sessions, and garbage-collect old amux state
+# Implementation Report — Task 58: Retire finished driver sessions, and garbage-collect old amux state
+
+> Renumbered from task 55 to task 58 on 2026-12-07: the number collided with epic 55 (limits
+> tracking, `tasks/55_limits_tracking.md`). Its commits (`06e3f23`, `45f16d6`, `ec7bad9`) still say task 55.
 
 ## Summary
 
@@ -82,7 +85,7 @@ None (the task is single-file plus edits; the report file itself aside).
     tests … OK (skipped=2)"**, exit 0 — no failures. (The count includes the uncommitted
     cache-probe module registered in `tests/run_all_tests.py` by parallel work, 60 tests, plus
     this task's 35 new tests; the 2026-11-25 baseline of 3100 predates other landed commits.)
-- Installed (install.sh --yes re-run): **no — not applicable / deliberately not done.** Task 55's
+- Installed (install.sh --yes re-run): **no — not applicable / deliberately not done.** Task 58's
   own rollout section and the operating constraints forbid running install.sh (epic-037 runs live
   on the installed driver; the operator installs between ticks). Everything install-related is
   verified under `CLAUDE_INSTALL_NO_EXTERNAL=1` with a throwaway HOME.

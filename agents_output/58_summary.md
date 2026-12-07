@@ -1,4 +1,7 @@
-# Task 55 — summary for the operator
+# Task 58 — summary for the operator
+
+> Renumbered from task 55 to task 58 on 2026-12-07: the number collided with epic 55 (limits
+> tracking, `tasks/55_limits_tracking.md`). Its commits (`06e3f23`, `45f16d6`, `ec7bad9`) still say task 55.
 
 **Retire finished driver sessions, and garbage-collect old amux state.**
 Implemented 2026-12-05/06 in the working tree and committed (single commit, `feat(amux):
@@ -49,14 +52,14 @@ the previous install (`dcaa9d5-dirty` stamps); the operator installs between tic
 
 Implementer (opus) → Review (sonnet: PASS, 1 MEDIUM + 6 LOW + doc-drift note, mutation-tested)
 → Fixer (sonnet: all fixed, 3 new tests) → re-review (sonnet: PASS, no new issues, fixes
-mutation-verified). Reports: `55_implementation_report.md`, `55_review_report.md`,
-`55_fix_report.md`, `55_review_report_2.md` in this directory.
+mutation-verified). Reports: `58_implementation_report.md`, `58_review_report.md`,
+`58_fix_report.md`, `58_review_report_2.md` in this directory.
 
 ## Test results
 
 - Full suite, `CLAUDE_INSTALL_NO_EXTERNAL=1 python3 tests/run_all_tests.py`: **3447 tests, OK,
   2 skipped, exit 0** (baseline 3444 = pre-task tree incl. the uncommitted cache-probe module's
-  60 tests; +38 new task-55 tests: 35 implementer + 3 fixer). Run independently by implementer,
+  60 tests; +38 new task-58 tests: 35 implementer + 3 fixer). Run independently by implementer,
   fixer and reviewer; reviewer's final run was after its last tree write, with sha256-verified
   mutation restores.
 - Modules: unit_epic_driver 597 OK · unit_amux_rm 40 OK · unit_amux_resume 68 OK ·

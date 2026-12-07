@@ -164,7 +164,7 @@ to install.
 - `~/.tmux.conf` — marked tmux options block (focus-events, set-titles)
 - Live `tmux set -g` commands applied to any running tmux server
 - `~/.config/systemd/user/claude-amux-gc.{service,timer}` — the daily amux-state
-  garbage collector (task 55); enabled by the `amux-gc` sub-toggle (on by default)
+  garbage collector (task 58); enabled by the `amux-gc` sub-toggle (on by default)
 - Sub-toggle `amux-autowrap`: writes one sourcing line to `~/.bashrc`
 
 **`keep-awake`**
@@ -291,7 +291,7 @@ When `stamps.json` is (re)written:
 
 Five nested opt-ins. Each is off by default and must be explicitly enabled after
 the parent feature is installed — except `amux-gc`, which is **on by default**
-(task 55 D3: a new machine gets the daily amux-state garbage collector from the
+(task 58 D3: a new machine gets the daily amux-state garbage collector from the
 normal install; turn it off with `./install.sh disable amux-gc`).
 
 | id | Parent | Default | What it writes |

@@ -1,4 +1,7 @@
-# Fix Report — Task 55 review follow-up (Issues 1-7, Note 10)
+# Fix Report — Task 58 review follow-up (Issues 1-7, Note 10)
+
+> Renumbered from task 55 to task 58 on 2026-12-07: the number collided with epic 55 (limits
+> tracking, `tasks/55_limits_tracking.md`). Its commits (`06e3f23`, `45f16d6`, `ec7bad9`) still say task 55.
 
 All seven review issues were valid on inspection and were fixed as specified; Note 10's doc
 touch-up is done. No issue turned out to be wrong. Everything below is in the uncommitted
@@ -114,7 +117,7 @@ rerun once with full output captured to confirm the number.)
 Static checks: `python3 -m py_compile` clean on all 5 changed Python files. `install.sh` untouched,
 so no `bash -n` was required (and per constraint 1 install.sh was never executed in any mode).
 
-**Final git status gate:** the dirty set is exactly the 10 in-scope task-55 files from the review
+**Final git status gate:** the dirty set is exactly the 10 in-scope task-58 files from the review
 (.claude/bin/amux-spawn, .claude/hooks/epic_driver_lib.py, .claude/hooks/lifecycle_events.py,
 docs/installer.md, install.sh, tasks/50_epic_driver/50-12-evidence-reconstructed.md,
 tests/fake_amux_env.py, tests/run_all_tests.py, tests/test_unit_amux_resume.py,

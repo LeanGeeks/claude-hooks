@@ -3542,7 +3542,7 @@ class DispatchWorld(ReconWorld):
         return edl.CommandResult(rc=0, stdout=f"amux-spawn rm: {name} (idle) removed\n")
 
     def stop(self, args):
-        """Task 55: amux-spawn stop — the tmux session goes, the handle stays, and the
+        """Task 58: amux-spawn stop — the tmux session goes, the handle stays, and the
         dying process writes its ``session_end`` (the producer hook's wording)."""
         args = list(args)
         name = args[1]
@@ -4953,7 +4953,7 @@ class TestCrashSafety(_Disp):
                     self.assertEqual(st["steps"]["A"]["status"], "verifying")
 
 
-# -- task 55 part A: retire finished worker sessions (D1) ----------------------------
+# -- task 58 part A: retire finished worker sessions (D1) ----------------------------
 
 class TestRetire(_Disp):
     WNAME = "t-w-t-impl-w-g1"
@@ -5127,7 +5127,7 @@ class TestRetire(_Disp):
                     "transcript_path": str(tp), "retired_at": None}])
 
     def test_a_record_with_no_recorded_identity_names_no_none_transcript(self):
-        """Review 55-1: the legacy records (037's hand-removed pair) carry neither
+        """Review 58-1: the legacy records (037's hand-removed pair) carry neither
         transcript_path nor session_id — the seed says so instead of pointing at ``None``."""
         L, st = self.worker_ledger()
         rec, _tp = self._no_handle_record(L, st, edl.SESSION_DEAD)

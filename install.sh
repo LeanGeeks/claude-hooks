@@ -677,7 +677,7 @@ feature_amux_install() {
     _install_tmux_options
     AMUX_CODEX_STATUS="${AMUX_CODEX_STATUS:-not probed}"
 
-    # Task 55 D: the gc timer units + the amux-gc sub-toggle (enabled by default).
+    # Task 58 D: the gc timer units + the amux-gc sub-toggle (enabled by default).
     _install_amux_gc_units
 
     # Build amux hooks: Notification[permission_prompt], UserPromptSubmit, Stop,
@@ -750,7 +750,7 @@ feature_amux_uninstall() {
     # Remove amux-autowrap bashrc line if present
     ext_bashrc_remove "amux-autowrap"
 
-    # Disable and remove the gc timer units (task 55 D)
+    # Disable and remove the gc timer units (task 58 D)
     local systemd_user_dir="$HOME/.config/systemd/user"
     for unit in claude-amux-gc.timer claude-amux-gc.service; do
         ext_systemd_disable "$unit"
@@ -776,12 +776,12 @@ feature_amux_autowrap_probe() {
     [[ -f "$HOME/.bashrc" ]] && grep -Fxq "$marker" "$HOME/.bashrc" 2>/dev/null
 }
 
-# Sub-toggle probe: amux-gc (task 55 D) — the timer's enabled state, like questions-listen.
+# Sub-toggle probe: amux-gc (task 58 D) — the timer's enabled state, like questions-listen.
 feature_amux_gc_probe() {
     ext_systemd_is_enabled "claude-amux-gc.timer"
 }
 
-# _install_amux_gc_units — task 55 part D: write claude-amux-gc.{service,timer} as part of
+# _install_amux_gc_units — task 58 part D: write claude-amux-gc.{service,timer} as part of
 # the amux feature (the same heredoc style as _epic_driver_write_units) and enable the
 # timer when the amux-gc sub-toggle is on. The sub-toggle is ENABLED BY DEFAULT: a machine
 # with no recorded decision (no manifest entry, no selector state) gets the timer, so D3's
@@ -1611,7 +1611,7 @@ suboption_daily_review_cron_writes()   { echo "crontab"; }
 
 # Sub-toggle DEFAULTS for the paths that seed a state when neither the probe nor
 # the manifest decides (selector init, manifest replay). Only amux-gc overrides
-# the implicit false: task 55 D3 — the gc timer is on unless turned off.
+# the implicit false: task 58 D3 — the gc timer is on unless turned off.
 suboption_amux_gc_default()            { echo "true"; }
 
 # =============================================================================
@@ -3824,7 +3824,7 @@ _compute_plan_manifest_replay() {
 
     # Replay sub-toggle states from manifest options. A key the manifest does not
     # carry (a sub-toggle it predates) is NOT a "false" decision: the sub-toggle's
-    # own default applies (amux-gc is on by default, task 55).
+    # own default applies (amux-gc is on by default, task 58).
     for id in "${FEATURES[@]}"; do
         local sopts_fn="feature_${id//-/_}_suboptions"
         declare -f "$sopts_fn" >/dev/null 2>&1 || continue
@@ -4357,7 +4357,7 @@ _selector_init() {
     done
 
     # Init sub-toggles: probe → manifest options → the sub-toggle's default (false
-    # unless a suboption_<id>_default helper says otherwise — amux-gc is true, task 55)
+    # unless a suboption_<id>_default helper says otherwise — amux-gc is true, task 58)
     local suboptions_fn subopts subopt_id subopt_probe_fn subopt_val
     for id in "${FEATURES[@]}"; do
         suboptions_fn="feature_${id//-/_}_suboptions"
@@ -4587,7 +4587,7 @@ _selector_render() {
 
         # Sub-toggles. Only the FIRST one of a feature carries the <n>a toggle key
         # (_selector_toggle_suboption_by_num toggles the first); the rest show their
-        # state and the CLI control that flips them (amux has two since task 55).
+        # state and the CLI control that flips them (amux has two since task 58).
         suboptions_fn="feature_${id//-/_}_suboptions"
         if declare -f "$suboptions_fn" >/dev/null 2>&1; then
             subopts="$($suboptions_fn)"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for ``amux-spawn rm`` (task 10-06), ``stop`` and ``gc`` (task 55).
+"""Unit tests for ``amux-spawn rm`` (task 10-06), ``stop`` and ``gc`` (task 58).
 
 Covers refuse-live, force-kill, idle-reap, unknown-handle, terminated-reap,
 and JSON output — with ``tmux has-session`` and ``_amux_rm`` stubbed.
@@ -13,11 +13,11 @@ Done-criteria coverage (task 10-06):
 - rm on running/stuck: refuses without --force; with --force kills and removes.
 - rm on unknown handle: exit 1 with a stderr message.
 
-Task 55 (stop, part B): the handle/registration/meta survive a stop; a live
+Task 58 (stop, part B): the handle/registration/meta survive a stop; a live
 session is refused without --force; the ``stopped`` lifecycle event records the
 caller; a terminated session is a no-op success.
 
-Task 55 (gc, part C): only stopped handles older than the cutoff go; orphan
+Task 58 (gc, part C): only stopped handles older than the cutoff go; orphan
 logs go; plain registrations go only with --registrations; nothing with a tmux
 session and nothing an enabled driver run lists as live is ever touched;
 --dry-run changes nothing.
@@ -562,7 +562,7 @@ class TestAmuxRmWarningBehavior(unittest.TestCase):
                 self.assertIn("warning", stderr.getvalue())
 
 
-# ── stop (task 55, part B) ─────────────────────────────────────────────────────
+# ── stop (task 58, part B) ─────────────────────────────────────────────────────
 
 
 def _iso_old(days: float) -> str:
@@ -659,7 +659,7 @@ class TestStop(unittest.TestCase):
                                  "stopped")
 
     def test_stop_writes_no_lifecycle_marker_for_a_codex_handle(self):
-        """Review 55-2: the lifecycle log is a Claude artifact — a Codex stop must not
+        """Review 58-2: the lifecycle log is a Claude artifact — a Codex stop must not
         create one where none exists."""
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
@@ -734,7 +734,7 @@ class TestStop(unittest.TestCase):
                 self.assertIn("ghost", stderr.getvalue())
 
 
-# ── gc (task 55, part C) ───────────────────────────────────────────────────────
+# ── gc (task 58, part C) ───────────────────────────────────────────────────────
 
 
 class TestGc(unittest.TestCase):

@@ -500,7 +500,7 @@ def cmd_rm(name):
 
 
 def cmd_stop(name):
-    """Task 55: the real `amux stop` — the tmux session goes, the registration
+    """Task 58: the real `amux stop` — the tmux session goes, the registration
     and meta.json stay, so a later `amux start` (amux-spawn resume) works."""
     env_path = SESSIONS / f"{name}.env"
     meta_path = SESSIONS / f"{name}.meta.json"

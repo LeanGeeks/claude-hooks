@@ -1,7 +1,10 @@
-# Review Report 2 — Task 55 fix round (Issues 1-7 + Note 10)
+# Review Report 2 — Task 58 fix round (Issues 1-7 + Note 10)
+
+> Renumbered from task 55 to task 58 on 2026-12-07: the number collided with epic 55 (limits
+> tracking, `tasks/55_limits_tracking.md`). Its commits (`06e3f23`, `45f16d6`, `ec7bad9`) still say task 55.
 
 Focused re-review of the fixer's changes on top of my round-1 review
-(`agents_output/55_review_report.md`). Fix report treated as a map; every fix verified against the
+(`agents_output/58_review_report.md`). Fix report treated as a map; every fix verified against the
 code. Scope: the fix deltas on `.claude/hooks/epic_driver_lib.py`, `.claude/bin/amux-spawn`,
 `docs/amux-spawn-agent-reference.md` (new in-scope file, deliberate), and the three test modules.
 
@@ -66,7 +69,7 @@ were mutation-verified red against the corresponding breakage. No new BLOCKER/HI
   `claude-amux-gc.timer` and the option is recorded back `True`. This is exactly the branch my
   round-1 mutation exposed as unpinned, and it is load-bearing: in replay mode the loop's seeded
   `FEATURE_SUBOPTION_STATES` **overrides** `_install_amux_gc_units`'s own manifest re-read, so a
-  pre-55 manifest replayed with `--yes` depends on it. (This also corrects a nuance of my round-1
+  pre-58 manifest replayed with `--yes` depends on it. (This also corrects a nuance of my round-1
   analysis, which credited only the install function's reader.)
 - **Mutation-verified**: with the replay-loop jq reverted to `'… // false'` (my round-1 mutation),
   `unit_installer` went from 231 OK to 231 FAILED(1), and a targeted single-test run under the
@@ -134,14 +137,14 @@ were mutation-verified red against the corresponding breakage. No new BLOCKER/HI
  M docs/amux-spawn-agent-reference.md      ← new in-scope file (Note 10), deliberate
  M architecture.md                         ┐
  M docs/improvement-opportunities.md       │
- M docs/installer.md                       │ in-scope (task 55)
+ M docs/installer.md                       │ in-scope (task 58)
  M install.sh                              │
  M tasks/50_epic_driver/50-12-evidence-reconstructed.md ─┤ (this one is known out-of-scope)
  M tests/fake_amux_env.py                  │
  M tests/run_all_tests.py                  ┘ (out-of-scope)
  M tests/test_unit_amux_resume.py          ┐
  M tests/test_unit_amux_rm.py              │
- M tests/test_unit_epic_driver.py          ├ in-scope (task 55)
+ M tests/test_unit_epic_driver.py          ├ in-scope (task 58)
  M tests/test_unit_installer.py            ┘
 ?? .claude/bin/cache-probe                 ┐
 ?? .claude/hooks/cache_probe_lib.py        │

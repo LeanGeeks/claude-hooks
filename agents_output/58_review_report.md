@@ -1,9 +1,12 @@
-# Review Report — Task 55: Retire finished driver sessions, and garbage-collect old amux state
+# Review Report — Task 58: Retire finished driver sessions, and garbage-collect old amux state
 
-Reviewed: the uncommitted working-tree implementation of `tasks/55_retire_and_gc_idle_sessions.md`,
+> Renumbered from task 55 to task 58 on 2026-12-07: the number collided with epic 55 (limits
+> tracking, `tasks/55_limits_tracking.md`). Its commits (`06e3f23`, `45f16d6`, `ec7bad9`) still say task 55.
+
+Reviewed: the uncommitted working-tree implementation of `tasks/58_retire_and_gc_idle_sessions.md`,
 diff taken as `git diff -- <in-scope files>` (the unrelated cache-probe / architecture /
 improvement-opportunities work in the tree was ignored throughout, per the brief). The implementer's
-`agents_output/55_implementation_report.md` was treated as a map only; every claim was checked
+`agents_output/58_implementation_report.md` was treated as a map only; every claim was checked
 against the code.
 
 ## Verdict: PASS
@@ -255,7 +258,7 @@ before that run.
 ?? tests/test_unit_cache_probe.py
 ```
 
-Exactly the 10 in-scope task-55 files plus the 10 known out-of-scope files from the session-start
+Exactly the 10 in-scope task-58 files plus the 10 known out-of-scope files from the session-start
 snapshot — nothing missing, nothing unexpectedly clean, no destroyed work. (This report itself is
 under the gitignored `agents_output/` and does not appear.)
 

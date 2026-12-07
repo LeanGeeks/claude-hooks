@@ -219,7 +219,7 @@ AMUX_SPAWN_BIN = "amux-spawn"        # spawn / resume / rm (RealWorld._amux_spaw
 SPAWN_TIMEOUT_S = 60
 RESUME_TIMEOUT_S = 60                # *default*: the resume waits up to 30 s for transcript growth
 REAP_TIMEOUT_S = 60
-STOP_TIMEOUT_S = 60                  # task 55: ``amux-spawn stop`` (the retire effect)
+STOP_TIMEOUT_S = 60                  # task 58: ``amux-spawn stop`` (the retire effect)
 SEND_TIMEOUT_S = 30
 KEYS_TIMEOUT_S = 10
 REUSE_MIN_TTL_S = 5 * 60             # §11.2: Reuse needs ≥ 5 min of prompt cache left
@@ -241,7 +241,7 @@ KEEP_WARM_MIN_AGE_S = 40 * 60        # §11.5: the last assistant entry is 40–
 KEEP_WARM_MAX_AGE_S = 50 * 60
 KEEP_WARM_K_OPUS = 40                # §11.5 / D4: Opus $8 write / $0.20 hit
 KEEP_WARM_K_FABLE = 80               # Fable $16 / $0.20
-#: Task 55 (D1): a finished worker session is retired only after this long a quiet stretch (the
+#: Task 58 (D1): a finished worker session is retired only after this long a quiet stretch (the
 #: 1 h cache bucket): the cache it would keep warm is gone by then, so stopping it wastes nothing.
 RETIRE_AFTER_S = 3600
 #: §9.3: rows below the input box's closing rule (mode line, status line, hints); more ⇒ unreadable.
@@ -555,7 +555,7 @@ class World:
         raise NotImplementedError("World.reap")
 
     def stop(self, args: Sequence[str]) -> CommandResult:
-        """``amux-spawn <args>`` where ``args`` starts with ``stop`` (:func:`stop_args`, task 55)."""
+        """``amux-spawn <args>`` where ``args`` starts with ``stop`` (:func:`stop_args`, task 58)."""
         raise NotImplementedError("World.stop")
 
     def amux_send(self, name: str, line: str) -> CommandResult:
@@ -4786,7 +4786,7 @@ class SessionFacts:
     alive: bool
     status: str                         # ST_DEAD / ST_STARTING / ST_BUSY / ST_IDLE
     died: bool = False                  # was live last pass, dead now (§12.1)
-    has_handle: bool = False            # task 55: the amux-spawn handle still exists (gc may remove it)
+    has_handle: bool = False            # task 58: the amux-spawn handle still exists (gc may remove it)
     came_up: bool = False               # a spawning/resuming record whose session now exists
     turn_open: bool = False
     permission_pending: bool = False
@@ -4991,7 +4991,7 @@ def _reconcile_liveness(p: _Pass) -> None:
         elif old == "live":
             rec["status"] = "dead"
             facts.died = True
-        # Task 55: ``retired`` and not alive stays ``retired`` with no ``died`` fact (the branch
+        # Task 58: ``retired`` and not alive stays ``retired`` with no ``died`` fact (the branch
         # above only takes ``live`` records); ``retired`` and alive (someone started it by hand)
         # became ``live`` above. Copy the identity fields off the handle while it exists: once gc
         # prunes it (D2) they are the only pointer left to the conversation.
@@ -5673,7 +5673,7 @@ ITEM_RESUME = "resume"
 ITEM_ROTATE = "rotate"
 #: Structural items: the role prompt (§19), the handoff of a rotation (§11.3), a queued
 #: event folded into a later one (rotation, resume, a new event for a busy session), and the
-#: previous generation's transcript (task 55: the no-handle spawn of a dead/retired record).
+#: previous generation's transcript (task 58: the no-handle spawn of a dead/retired record).
 ITEM_ROLE = "role"
 ITEM_HANDOFF = "handoff"
 ITEM_QUEUED = "queued"
@@ -5687,7 +5687,7 @@ SESSION_SPAWNING = "spawning"
 SESSION_RESUMING = "resuming"
 SESSION_LIVE = "live"
 SESSION_DEAD = "dead"
-#: Task 55 (D1): a finished worker session the tick stopped with ``amux-spawn stop``. The handle is
+#: Task 58 (D1): a finished worker session the tick stopped with ``amux-spawn stop``. The handle is
 #: kept, so the same conversation is resumable until gc prunes the handle (D2); a record that is
 #: retired and alive again (someone started it by hand) reconciles back to ``live``.
 SESSION_RETIRED = "retired"
@@ -5813,7 +5813,7 @@ def reap_args(name: str) -> List[str]:
 
 
 def stop_args(name: str) -> List[str]:
-    """``stop <name> --by epic-driver`` (task 55, D1): never ``--force`` — the retire conditions
+    """``stop <name> --by epic-driver`` (task 58, D1): never ``--force`` — the retire conditions
     already require an idle session, and a live one is left to the next tick."""
     return ["stop", name, "--by", "epic-driver"]
 
@@ -6107,7 +6107,7 @@ def _item_lines(i: int, item: EventItem) -> List[str]:
             out.append("- This record has no amux-spawn handle (it was pruned or removed), so the new session "
                        "starts fresh: read back what you need from that transcript before acting.")
         else:
-            # Review 55-1: the record carries no identity (the legacy 037 records predate the
+            # Review 58-1: the record carries no identity (the legacy 037 records predate the
             # feature) — say so instead of pointing a fresh session at ``None``.
             sid = (f"its Claude session id is {d['session_id']}" if d.get("session_id")
                    else "neither a transcript path nor a session id was recorded")
@@ -6184,7 +6184,7 @@ def choose_action(ledger: Ledger, state: RunState, key: str, facts: Optional[Ses
     Order: a limited model holds everything; no record ⇒ spawn; a launch not up
     yet ⇒ wait; dead ⇒ spawn gen + 1 with a completed handoff, else resume (even
     cold); dead or retired with no handle ⇒ spawn gen + 1 seeded with the prior
-    transcript (task 55: the resume would be doomed); not idle ⇒ wait; a rotation
+    transcript (task 58: the resume would be doomed); not idle ⇒ wait; a rotation
     under way ⇒ wait for it (or spawn gen + 1 once ready); compacted or
     ``C ≥ cap`` ⇒ rotate; ≥ 5 min of cache ⇒ reuse; cold only because of the 5m
     bucket ⇒ reuse in place (m2: rotation is for over-cap sessions); cold on the
@@ -6236,7 +6236,7 @@ def retire_blocked(ledger: Ledger, state: RunState, key: str, rec: Dict[str, Any
                     facts: Optional[SessionFacts], reading: Optional[SessionReading],
                     now: datetime, queued: Optional[List[Dict[str, Any]]] = None,
                     *, sent: bool = False) -> Optional[str]:
-    """Task 55 part A: why the tick may NOT retire session ``key`` yet, or None when it may (D1).
+    """Task 58 part A: why the tick may NOT retire session ``key`` yet, or None when it may (D1).
 
     All six conditions of the design, as one pure check over this pass's facts:
 
@@ -6410,7 +6410,7 @@ EFFECT_KEYS = "keys"        # tmux send-keys (a listed startup dialog); the dial
 EFFECT_SPAWN = "spawn"      # amux-spawn spawn …
 EFFECT_RESUME = "resume"    # amux-spawn resume <name> --json -- "<line>"
 EFFECT_REAP = "reap"        # amux-spawn rm <name>
-EFFECT_RETIRE = "retire"    # amux-spawn stop <name> --by epic-driver (task 55: the handle is kept)
+EFFECT_RETIRE = "retire"    # amux-spawn stop <name> --by epic-driver (task 58: the handle is kept)
 
 
 @dataclass(frozen=True)
@@ -6814,7 +6814,7 @@ class _Dispatch:
         parked = list((old or {}).get("parked") or [])
         if handoff and old is not None:
             parked.append({"name": old.get("name"), "since": stamp, "gen": old.get("gen")})
-        # Task 55: a generation change files the old conversation's identity in ``history`` — the
+        # Task 58: a generation change files the old conversation's identity in ``history`` — the
         # handle goes away (reaped, or pruned by gc), the record is what remains.
         history = list((old or {}).get("history") or [])
         if old is not None and old.get("gen") != gen:
@@ -6931,7 +6931,7 @@ class _Dispatch:
         """§11.3 steps 3–4: gen + 1 seeded with the handoff and every event queued meanwhile; the old
         session is parked (reaped once the new one has started).
 
-        Task 55: a dead or retired record with no handle (gc pruned it, or ``amux-spawn rm`` did)
+        Task 58: a dead or retired record with no handle (gc pruned it, or ``amux-spawn rm`` did)
         has no handoff to seed from — the prior generation's transcript is named instead, so the
         new session can read back what it needs. Nothing is parked: there is nothing to reap."""
         rec = self.rec(key) or {}
@@ -7335,7 +7335,7 @@ class _Dispatch:
                                     on_result=reaped))
 
     def retire(self) -> None:
-        """Task 55 part A (D1): stop a finished worker session — ``amux-spawn stop``, handle kept.
+        """Task 58 part A (D1): stop a finished worker session — ``amux-spawn stop``, handle kept.
 
         The six conditions live in :func:`retire_blocked`; a pass that is paused retires nothing.
         A failure records ``retire_error`` on the record and raises no alarm (like ``reap_error``);
