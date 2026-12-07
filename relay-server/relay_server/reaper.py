@@ -729,10 +729,13 @@ async def _cleanup_sweep(conn, backend: TelegramBackend) -> None:  # noqa: ANN00
     * ``nudge_tg_message_id IS NOT NULL`` → delete the nudge. No flag needed;
       the id is its own predicate.
 
-    In the normal case this pass finds nothing: the hook's PATCH (or a cancel)
-    lands within a second of the flip and clears the flag first. **The sweep is
-    a net, not the mechanism** — its only job is the case where the hook never
-    arrives: machine sleeps, process dies, network drops.
+    In the normal case this pass finds nothing: the webhook's eager terminal
+    edit performs the render inside the request that flips the row and clears
+    the flag when Telegram accepts (epic 57, architecture §3), and since 57-05
+    no client PATCHes terminal text at all. **The sweep is a net, not the
+    mechanism** — its only job is the case where the eager edit never landed:
+    Telegram rejected it, the relay restarted mid-request, the row predates the
+    deploy.
     """
 
     def _fetch_stale() -> list:

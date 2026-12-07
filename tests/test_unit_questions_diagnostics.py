@@ -1218,7 +1218,7 @@ class TestApplyRelay(unittest.TestCase):
         self.assertIn("2026-11-25T12:35:00Z", self.queue())
         heading = next(l for l in self.queue().split("\n") if l.startswith("## Q-613"))
         self.assertIn("[resolved", heading)
-        self.assertEqual(len(self.client.edits), 1, "finalized")
+        self.assertEqual(self.client.edits, [], "no chat edit: the relay rendered it (57-05)")
         idx = self.index()
         self.assertEqual(idx.messages["9279"].outcome, "applied")
         self.assertEqual((idx.watermarks, idx.seq_watermarks), ({}, {}), "no watermark moved")
@@ -1272,7 +1272,7 @@ class TestApplyRelay(unittest.TestCase):
         self.assertEqual(self._main("--apply-relay", "9279")[0], 0)
         applied_text = self.queue()
         closed_at = self.index().messages["9279"].closed_at
-        self.assertEqual(len(self.client.edits), 1)
+        self.assertEqual(self.client.edits, [], "no chat edit (57-05)")
 
         rc, out, _err = self._main("--apply-relay", "9279")
         self.assertEqual(rc, 0)
@@ -1287,7 +1287,9 @@ class TestApplyRelay(unittest.TestCase):
         self.assertEqual(self.client.answer_calls, [9279, 9279], "--force asks the relay again")
         self.assertEqual(self.queue(), applied_text, "idempotent: no second answer block")
         self.assertEqual(self.markers(9279), 1)
-        self.assertEqual(len(self.client.edits), 1, "already on record: no second finalize")
+        self.assertEqual(
+            self.client.edits, [], "already on record: no second apply, no edit"
+        )
 
     def test_force_reapplies_when_the_answer_block_is_gone(self):
         self.add_entry(9279, outcome="applied", closed_at="2026-11-25T15:46:00Z")
@@ -1363,16 +1365,16 @@ class TestApplyRelay(unittest.TestCase):
         self.assertIn("5000", idx.messages, "the listener's own write was not lost")
         self.assertEqual(idx.messages["9279"].outcome, "applied")
         self.assertEqual(self.markers(9279), 1)
-        self.assertEqual(len(self.client.edits), 1)
+        self.assertEqual(self.client.edits, [], "no chat edit (57-05)")
 
-        # The feed delivers the same row later: no second write, no second edit.
+        # The feed delivers the same row later: no second write, no edit.
         self.client.rows.append({
             "id": 9279, "kind": "question", "answer_text": "Ship it", "via": "button",
             "option_idx": 0, "answered_at": "2026-11-25T12:35:00Z", "answer_seq": 1287,
         })
         listener.run_cycle()
         self.assertEqual(self.markers(9279), 1)
-        self.assertEqual(len(self.client.edits), 1)
+        self.assertEqual(self.client.edits, [])
         fp = qll.token_fingerprint(self.TOKEN)
         self.assertEqual(qll.feed_seq_watermark(self.index(), fp), 1287, "the feed moved its cursor")
 

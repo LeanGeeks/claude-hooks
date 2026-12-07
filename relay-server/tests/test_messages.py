@@ -236,12 +236,17 @@ async def test_patch_is_idempotent_when_the_body_already_reads_that_way(
 
 # ---- The finalize-then-cancel regression (19-03) ---------------------------
 #
-# ``finalize_message`` in the hook PATCHes the baked answer text and *then*
-# cancels (a cancelled message can still be edited). Cancel now authors text, so
-# it re-renders the body — and the only body it can reach is ``payload_json``.
-# If PATCH does not write its text back there, cancel rewrites the message with
-# the *create-time* body and silently wipes the ✍️ answer the hook just baked in.
-# That failure is invisible to any test that only asserts on the tag.
+# History (caller retired in 57-05): the hook's ``finalize_message`` used to
+# PATCH the baked answer text and *then* cancel. Cancel authors text — it
+# re-renders the body, and the only body it can reach is ``payload_json`` — so
+# if PATCH does not write its text back there, cancel rewrites the message with
+# the *create-time* body and silently wipes the ✍️ answer baked in. That
+# failure is invisible to any test that only asserts on the tag.
+#
+# No client PATCHes terminal text any more (the relay's webhook edits eagerly
+# at tap time, 57-04), but the endpoint contract is unchanged, so the test
+# still pins it directly: text PATCHed before a cancel must survive cancel's
+# re-render.
 
 
 @pytest.mark.asyncio

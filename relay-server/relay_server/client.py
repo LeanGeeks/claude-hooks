@@ -240,6 +240,7 @@ class RelayClient:
         nudge_schedule: str | None = None,
         escalate_after_sec: int | None = None,
         escalate_to_token: str | None = None,
+        provenance: str | None = None,
     ) -> MessageHandle:
         body: dict[str, Any] = {
             "kind": kind,
@@ -267,6 +268,11 @@ class RelayClient:
             body["escalate_after_sec"] = escalate_after_sec
         if escalate_to_token is not None:
             body["escalate_to_token"] = escalate_to_token
+        # Send-time provenance, e.g. ``Q-NNN · workspace`` (epic 57 §2): an
+        # opaque string stored in the payload and rendered, on an answered row,
+        # as an italic line under the answer.  Absent → no line.
+        if provenance is not None:
+            body["provenance"] = provenance
 
         headers = {"Idempotency-Key": idempotency_key or str(uuid.uuid4())}
         resp = self._request("POST", "/v1/messages", json_body=body, headers=headers)

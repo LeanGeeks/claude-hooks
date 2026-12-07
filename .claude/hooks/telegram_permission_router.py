@@ -1092,24 +1092,6 @@ def revoke_telegram_message(request: PermissionRequest) -> bool:
     return cancelled
 
 
-def edit_message_text(
-    message_id: int,
-    text: str,
-    inline_buttons: Optional[List] = None,
-    *,
-    token: Optional[str] = None,
-) -> bool:
-    """Update a relay message's text. Keyboard edits are not supported."""
-    if not TELEGRAM_ENABLED or message_id is None:
-        return False
-    try:
-        _client(token).edit_message(int(message_id), text=text)
-        return True
-    except RelayError as e:
-        error_log(f"Relay edit_message failed: {e}")
-        return False
-
-
 def delete_message(message_id: int, *, token: Optional[str] = None) -> bool:
     """Delete a relay message via the server."""
     if not TELEGRAM_ENABLED or message_id is None:
@@ -1120,34 +1102,6 @@ def delete_message(message_id: int, *, token: Optional[str] = None) -> bool:
     except RelayError as e:
         error_log(f"Relay delete_message failed: {e}")
         return False
-
-
-def finalize_message(
-    message_id: int,
-    body_text: str,
-    answer_text: str,
-    *,
-    prefix: str = "✍️ ",
-    token: Optional[str] = None,
-) -> bool:
-    """Bake an answer into a live message and strip its keyboard.
-
-    PATCHes the message to ``body_text`` plus a blank line plus
-    ``prefix + <html-escaped answer_text>``, then cancels it. ``prefix`` mirrors
-    the relay's own finalization markers: ``✍️ `` for a typed answer, ``✅ `` for
-    a chosen one.
-
-    Patch **then** cancel, in that order: a cancelled message can still be
-    edited, whereas cancelling last would leave a live keyboard visible for the
-    duration of the round trip. Either step failing is logged and non-fatal;
-    returns ``True`` only when both succeeded.
-    """
-    import html as _html
-
-    text = f"{body_text}\n\n{prefix}{_html.escape(answer_text or '', quote=False)}"
-    edited = edit_message_text(message_id, text, token=token)
-    cancelled = remove_inline_buttons(message_id, token=token)
-    return edited and cancelled
 
 
 # ---- Whitelist / settings helpers (unchanged from legacy router) -----------

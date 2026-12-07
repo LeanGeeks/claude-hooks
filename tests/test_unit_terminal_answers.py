@@ -2,12 +2,15 @@
 """
 Unit Tests: terminal-answer propagation (epic 15 / task 15-04)
 
-Three things are covered here:
+Two things are covered here:
 
 * ``posttool_hook.reduce_tool_response`` — what actually gets written onto the
   state-store row.
-* ``permission_request_hook.parse_terminal_answers`` — the three-tier read back.
 * the ``terminal_answers`` field's round trip through the JSONL row.
+
+(57-05 removed ``permission_request_hook.parse_terminal_answers`` — the
+three-tier read back — along with the client chat bake it fed; the row keeps
+``terminal_answers`` as the durable record of what the terminal decided.)
 
 Every payload-shaped test is driven from
 ``tasks/15_human_roles/fixtures/posttool_askuserquestion.json`` — real captured
@@ -26,10 +29,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / ".claude" / "hooks"))
 
-from permission_request_hook import (  # noqa: E402
-    TERMINAL_ANSWER_PLACEHOLDERS,
-    parse_terminal_answers,
-)
 from posttool_hook import (  # noqa: E402
     MAX_TERMINAL_ANSWERS_BYTES,
     reduce_tool_response,
@@ -56,12 +55,6 @@ CASE_IDS = ("1_options_selected", "2_free_text_answer", "3_notes_only_mixed_with
 
 def _tool_response(case_id):
     return CASES[case_id]["tool_response"]
-
-
-def _question_texts(case_id):
-    """The question strings, taken from the fixture's own ``questions`` list —
-    which is also exactly how ``handle_ask_user_question`` identifies children."""
-    return [q["question"] for q in _tool_response(case_id)["questions"]]
 
 
 def _stored(case_id):
@@ -160,7 +153,7 @@ class TestReduceToolResponse(unittest.TestCase):
 
     def test_non_dict_tool_response_is_stringified_unchanged(self):
         """Older Claude Code (or a shape change) hands us the prose string; it
-        is stored verbatim and left to the parser's prose tier."""
+        is stored verbatim."""
         prose = '"Pick a color"="Red"\n"Pick a size"=(no option selected)'
         self.assertEqual(reduce_tool_response(prose), prose)
         self.assertEqual(reduce_tool_response(None), "None")
@@ -230,198 +223,6 @@ class TestEightKilobyteBackstop(unittest.TestCase):
         self.assertLess(len(parsed["answers"]), 10)
 
 
-class TestParseTerminalAnswersStructured(unittest.TestCase):
-    """Tier 1 — the real path, driven by the fixtures."""
-
-    def test_options_selected_reads_every_answer(self):
-        case = "1_options_selected"
-        parsed = parse_terminal_answers(_stored(case), _question_texts(case))
-        self.assertEqual(parsed, {"Pick a color": "Red", "Pick a size": "Large"})
-
-    def test_free_text_answer_needs_no_special_handling(self):
-        case = "2_free_text_answer"
-        parsed = parse_terminal_answers(_stored(case), _question_texts(case))
-        self.assertEqual(parsed["Pick a size"], "I'd prefer medium")
-        self.assertEqual(parsed["Pick a color"], "Red")
-
-    def test_single_question_matches_by_exact_text(self):
-        case = "1_options_selected"
-        parsed = parse_terminal_answers(_stored(case), ["Pick a size"])
-        self.assertEqual(parsed, {"Pick a size": "Large"})
-
-    def test_notes_only_renders_the_notes_not_the_placeholder(self):
-        case = "3_notes_only_mixed_with_selected"
-        questions = _question_texts(case)
-        parsed = parse_terminal_answers(_stored(case), questions)
-        tr = _tool_response(case)
-
-        self.assertEqual(len(questions), 4)
-        self.assertEqual(len(parsed), 4)
-        for question in questions:
-            answer = tr["answers"][question]
-            if answer == "(notes only)":
-                expected = tr["annotations"][question]["notes"]
-                self.assertEqual(parsed[question], expected)
-                self.assertNotIn("(notes only)", parsed[question])
-            else:
-                self.assertEqual(parsed[question], answer)
-
-    def test_question_text_mismatch_is_simply_absent(self):
-        case = "1_options_selected"
-        parsed = parse_terminal_answers(
-            _stored(case), ["Pick a color", "A question nobody asked"]
-        )
-        self.assertEqual(parsed, {"Pick a color": "Red"})
-
-    def test_partial_answers_are_not_assumed_one_per_question(self):
-        """askUserQuestionTimeout auto-continues with whatever is selected so
-        far, so PostToolUse can carry a subset of the questions."""
-        case = "3_notes_only_mixed_with_selected"
-        questions = _question_texts(case)
-        tr = json.loads(json.dumps(_tool_response(case)))
-        keep = questions[0]
-        tr["answers"] = {keep: tr["answers"][keep]}
-        parsed = parse_terminal_answers(reduce_tool_response(tr), questions)
-        self.assertEqual(list(parsed), [keep])
-
-    def test_reads_a_raw_unreduced_payload_too(self):
-        """Defensive: the reduced shape is a subset of the raw one, so a row
-        written by some other producer still reads (minus the notes)."""
-        case = "1_options_selected"
-        raw = json.dumps(_tool_response(case), ensure_ascii=False)
-        self.assertEqual(
-            parse_terminal_answers(raw, _question_texts(case)),
-            {"Pick a color": "Red", "Pick a size": "Large"},
-        )
-
-
-class TestParseTerminalAnswersPlaceholders(unittest.TestCase):
-    """The placeholder rule is an exact-literal match, never a heuristic."""
-
-    QUESTION = "Which one?"
-
-    def _payload(self, answer, notes=None):
-        body = {"answers": {self.QUESTION: answer}, "notes": {}}
-        if notes is not None:
-            body["notes"][self.QUESTION] = notes
-        return json.dumps(body)
-
-    def test_known_placeholders(self):
-        self.assertEqual(
-            TERMINAL_ANSWER_PLACEHOLDERS,
-            frozenset({"(notes only)", "(no option selected)"}),
-        )
-
-    def test_no_option_selected_with_notes_renders_the_notes(self):
-        parsed = parse_terminal_answers(
-            self._payload("(no option selected)", "It doesn't have to be CLAUDE.md"),
-            [self.QUESTION],
-        )
-        self.assertEqual(parsed[self.QUESTION], "It doesn't have to be CLAUDE.md")
-
-    def test_empty_answer_with_notes_renders_the_notes(self):
-        parsed = parse_terminal_answers(
-            self._payload("", "just my thoughts"), [self.QUESTION]
-        )
-        self.assertEqual(parsed[self.QUESTION], "just my thoughts")
-
-    def test_placeholder_without_notes_falls_through_to_the_generic_text(self):
-        """Patching ``✅ (notes only)`` into someone's chat is worse than
-        useless — the question must be left unmatched instead."""
-        for answer in ("(notes only)", "(no option selected)", "", "   "):
-            with self.subTest(answer=answer):
-                parsed = parse_terminal_answers(
-                    self._payload(answer), [self.QUESTION]
-                )
-                self.assertEqual(parsed, {})
-
-    def test_a_parenthesised_free_text_answer_is_left_alone(self):
-        """A user can legitimately type ``(none of these)``; a
-        'any parenthesised value' heuristic would swallow it."""
-        parsed = parse_terminal_answers(
-            self._payload("(none of these)", "ignored"), [self.QUESTION]
-        )
-        self.assertEqual(parsed[self.QUESTION], "(none of these)")
-
-    def test_placeholder_with_blank_notes_falls_through(self):
-        parsed = parse_terminal_answers(
-            self._payload("(notes only)", "   "), [self.QUESTION]
-        )
-        self.assertEqual(parsed, {})
-
-    def test_non_string_answer_is_coerced(self):
-        parsed = parse_terminal_answers(
-            json.dumps({"answers": {self.QUESTION: 42}, "notes": {}}), [self.QUESTION]
-        )
-        self.assertEqual(parsed[self.QUESTION], "42")
-
-
-class TestParseTerminalAnswersProseFallback(unittest.TestCase):
-    """Tier 2 — defensive only, exact matching, and never a positional zip."""
-
-    def test_prose_pairs_match_by_exact_question_text(self):
-        stored = '"Pick a color"="Red"\n"Pick a size"="Large"'
-        parsed = parse_terminal_answers(stored, ["Pick a color", "Pick a size"])
-        self.assertEqual(parsed, {"Pick a color": "Red", "Pick a size": "Large"})
-
-    def test_does_not_zip_by_position(self):
-        """The observed failure: on a real 4-question call the quoted-pair
-        regex matched 2 pairs. Zipping 2 pairs onto 4 questions would
-        mis-assign answers; only the exact text matches may be used."""
-        questions = _question_texts("3_notes_only_mixed_with_selected")
-        matched = questions[0]
-        stored = (
-            f'"{matched}"="@alias in header (Recommended)"\n'
-            '"How should a role resolve to a Telegram destination?"="One token per role"\n'
-            f'"{questions[2]}"=(no option selected) notes: It doesn\'t have to be\n'
-            f'"{questions[3]}"=(no option selected) notes: 1. Whait indefinitely'
-        )
-        parsed = parse_terminal_answers(stored, questions)
-        # Exactly the two quoted-and-quoted pairs, each on its own question.
-        self.assertEqual(
-            parsed,
-            {
-                matched: "@alias in header (Recommended)",
-                questions[1]: "One token per role",
-            },
-        )
-        # The unquoted answers are not invented, and nothing shifted position.
-        self.assertNotIn(questions[2], parsed)
-        self.assertNotIn(questions[3], parsed)
-
-    def test_prose_tier_does_not_fire_for_valid_json(self):
-        """A JSON payload is owned by tier 1 even when it holds no match; the
-        regex must not scavenge question text out of the serialized dict."""
-        stored = json.dumps({"answers": {}, "notes": {}})
-        self.assertEqual(parse_terminal_answers(stored, ["Pick a color"]), {})
-
-    def test_empty_prose_answer_is_ignored(self):
-        self.assertEqual(parse_terminal_answers('"Q"=""', ["Q"]), {})
-
-
-class TestParseTerminalAnswersDegradation(unittest.TestCase):
-    """Never raises; anything unrecognised is ``{}`` and the caller renders the
-    generic ``Answered in the terminal``."""
-
-    def test_none_empty_invalid_and_unrelated(self):
-        questions = _question_texts("1_options_selected")
-        for stored in (
-            None,
-            "",
-            "{not json",
-            '{"answers": [1, 2, 3]}',
-            '"just a json string"',
-            "42",
-            "Tool ran without output",
-            "[]",
-        ):
-            with self.subTest(stored=stored):
-                self.assertEqual(parse_terminal_answers(stored, questions), {})
-
-    def test_no_questions_asked(self):
-        self.assertEqual(parse_terminal_answers(_stored("1_options_selected"), []), {})
-
-
 class TestTerminalAnswersRowRoundTrip(unittest.TestCase):
     """``terminal_answers`` survives the JSONL row, and a later sweep with no
     value cannot blank it."""
@@ -445,16 +246,6 @@ class TestTerminalAnswersRowRoundTrip(unittest.TestCase):
         self.assertEqual(updated.state, RequestState.RESOLVED_TERMINAL.value)
         reloaded = get_request(request.request_id)
         self.assertEqual(reloaded.terminal_answers, stored)
-        # And it still parses off the row, unicode em-dashes and all.
-        self.assertEqual(
-            parse_terminal_answers(
-                reloaded.terminal_answers,
-                _question_texts("3_notes_only_mixed_with_selected"),
-            ),
-            parse_terminal_answers(
-                stored, _question_texts("3_notes_only_mixed_with_selected")
-            ),
-        )
 
     def test_defaults_to_none(self):
         request = self._create()

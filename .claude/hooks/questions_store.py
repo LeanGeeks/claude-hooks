@@ -189,8 +189,9 @@ class ApplyResult(str, Enum):
     LATE = "late"
     #: An answer block citing this relay message id is already in the file, so
     #: nothing was written (invariant 3).  A success, but not a fresh apply: the
-    #: caller must not re-finalize, which would overwrite what the first apply
-    #: showed the human — a late-answer note, for one (epic 51 D5).
+    #: caller must not apply again, which would duplicate what the first apply
+    #: recorded (epic 51 D5).  57-05: no caller finalizes chat text any more —
+    #: the relay's eager webhook edit owns the render.
     ALREADY = "already"
 
 
@@ -2474,10 +2475,11 @@ class QuestionsStore:
     ) -> str:
         """The text :meth:`apply_answer` would record for this answer.
 
-        Read-only.  For the caller that must show the human the same text the
-        file holds (the listener's Telegram finalize) without parsing a queue
-        file itself (epic 23 invariant 5).  Anything that cannot be located
-        returns *answer_text* unchanged.
+        Read-only.  For a caller that must know the resolved answer text —
+        the full option when *option_idx* names a button — without parsing a
+        queue file itself (epic 23 invariant 5; its one chat-facing consumer,
+        the listener's Telegram finalize, was retired in 57-05).  Anything that
+        cannot be located returns *answer_text* unchanged.
         """
         if option_idx is None:
             return answer_text

@@ -50,17 +50,18 @@ def log_debug(message: str):
 
 
 def reduce_tool_response(tool_response) -> str:
-    """Reduce an ``AskUserQuestion`` ``tool_response`` to what the wait phase needs.
+    """Reduce an ``AskUserQuestion`` ``tool_response`` to the durable record.
 
     ``tool_response`` is a dict ``{questions, answers, annotations}``. Almost all
     of its bulk is ``questions`` (option descriptions) and
-    ``annotations[*].preview``, and none of that is needed to render an answer in
-    Telegram. We keep exactly two maps, both keyed by the verbatim question text::
+    ``annotations[*].preview``, and none of that is needed on the state-store
+    row. We keep exactly two maps, both keyed by the verbatim question text::
 
         {"answers": {...}, "notes": {...}}
 
     Anything that is not a dict (older Claude Code, or a shape change) is stored
-    as ``str(...)`` unchanged and left to the parser's prose tier.
+    as ``str(...)`` unchanged.  (The read-back parser this once fed was retired
+    with the client chat bake in 57-05; the row keeps the answers on record.)
 
     The result is capped at ``MAX_TERMINAL_ANSWERS_BYTES`` as a backstop only,
     shedding notes first and then the longest answers, so what survives is
@@ -167,10 +168,10 @@ def main():
         log_debug(f"Found pending request: {pending_request.request_id}")
         log_debug(f"  Message ID: {pending_request.telegram_message_id}")
 
-        # Carry the terminal's answers onto the row so the parked
-        # PermissionRequest hook can patch them into whichever chat the question
-        # went to (brd §5.5). Only AskUserQuestion has an ``answers`` map; every
-        # other tool's response would just bloat the append-only JSONL.
+        # Carry the terminal's answers onto the row — the durable record of
+        # what the keyboard decided (57-05: no chat bake reads it any more,
+        # the row is the record). Only AskUserQuestion has an ``answers`` map;
+        # every other tool's response would just bloat the append-only JSONL.
         terminal_answers = None
         if tool_name == 'AskUserQuestion' and tool_response is not None:
             try:

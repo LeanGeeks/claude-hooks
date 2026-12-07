@@ -6,8 +6,9 @@ assert the *properties*, not the implementation:
 
 - the watermark advances only after a terminal outcome (invariant 2), and never
   on a bare read or a crash;
-- crash injection at each of the six apply steps, each with a replay assertion —
-  the answer ends up applied exactly once and the message still finalizes;
+- crash injection at each remaining apply step, each with a replay assertion —
+  the answer ends up applied exactly once, and since 57-05 no step issues a
+  Telegram edit (the relay's eager webhook edit owns the chat);
 - ``QuestionsStoreError``, ``conflict`` and ``not_found`` all route to
   ``pending``; one unreadable queue file never takes down the loop;
 - a missing index record is skipped without damage (it is also every permission
@@ -15,7 +16,8 @@ assert the *properties*, not the implementation:
 - the workspace is re-resolved at apply time, so an answer for a since-deleted
   worktree lands in the primary checkout (invariant 7);
 - pending retries back off and then land in the sidecar, never in nothing;
-- ack-notifications finalize and touch no file (brd D7);
+- ack-notifications are recorded (``acked``) and touch no file and no chat
+  (brd D7, P0-6: the late note is queue-only too);
 - two listeners cannot run; backoff and ``401`` behave;
 - a full replay from ``after=0`` — the lost-index recovery path — applies
   nothing twice.
@@ -115,7 +117,7 @@ class Crash(BaseException):
 
 
 class FakeRelayClient:
-    """Stands in for ``RelayClient`` — the feed and the finalizing PATCH.
+    """Stands in for ``RelayClient`` — the feed and the PATCH tripwire.
 
     ``rows`` is the **answer log, in answer order**: a row's position in it is
     the order in which it became answered, so its ``answer_seq`` is its index
@@ -154,7 +156,6 @@ class FakeRelayClient:
         self.polls = []
         self.edits = []
         self.get_error = None
-        self.edit_error = None
         self.states = {}
         self.foreign = set()
         self.answer_calls = []
@@ -227,8 +228,8 @@ class FakeRelayClient:
         return {"state": "open"}
 
     def edit_message(self, message_id: int, text=None):
-        if self.edit_error is not None:
-            raise self.edit_error
+        """The PATCH-of-record surface — kept so the no-edit assertions of
+        57-05 have something to count.  The listener must never call it."""
         self.edits.append((int(message_id), text))
 
 
@@ -401,7 +402,9 @@ class ListenerTestCase(unittest.TestCase):
 
 class TestApplyPipeline(ListenerTestCase):
 
-    def test_answer_applied_and_message_finalized(self):
+    def test_answer_applied_with_no_chat_edit(self):
+        """57-05: the queue records the answer; the Telegram render is the
+        relay's eager webhook edit, so the client issues no edit call at all."""
         self.add_index_entry(4187, qid="Q-001")
         client = self.client_for()
         client.rows.append(_answer_row(4187, "Ship it"))
@@ -417,9 +420,33 @@ class TestApplyPipeline(ListenerTestCase):
         self.assertEqual(self.marker_count(4187), 1)
         self.assertEqual(self.watermark(), 4187)
         self.assertEqual(self.index().pending, [])
-        self.assertEqual(len(client.edits), 1)
-        self.assertEqual(client.edits[0][0], 4187)
-        self.assertTrue(client.edits[0][1].startswith("✅ Ship it"))
+        self.assertEqual(client.edits, [], "the relay owns the chat (57-05)")
+        self.assertEqual(listener.last_applied["qid"], "Q-001")
+        self.assertEqual(listener.last_applied["message_id"], 4187)
+
+    def test_no_client_path_can_double_the_answered_marker(self):
+        """57-05 double-✅ regression.  The webhook's eager edit renders the
+        answered message as body + one ``✅`` line; the old listener used to
+        PATCH its own ``✅ <answer>`` afterwards, and a PATCH-of-record would
+        persist that line into ``payload_json`` for the sweep to append again.
+        The listener now edits nothing on any path — apply, replay, retry,
+        reconcile, ack — so a chat text that already carries the render keeps
+        exactly one marker."""
+        self.add_index_entry(4187, qid="Q-001")
+        client = self.client_for()
+        client.rows.append(_answer_row(4187, "Ship it"))
+        listener = self.make_listener()
+        listener.run_cycle()
+
+        # Every client path re-runs over the same answer: a replay, a forced
+        # per-id apply, a pending retry.  None of them may edit.
+        listener.run_cycle()
+        listener.process_answer(listener.feeds[0], self.delivered(4187), force=True)
+        self.now += 3600
+        listener.retry_pending()
+
+        self.assertEqual(client.edits, [], "no client edit — one render, one marker")
+        self.assertEqual(self.marker_count(4187), 1, "the queue keeps one answer too")
 
     def test_index_watermark_mirrors_primary_feed(self):
         self.add_index_entry(10, qid="Q-001")
@@ -479,9 +506,9 @@ class TestEscalatedAnswerProvenance(ListenerTestCase):
 
     A copy-answer keeps both facts on the record — the asked-of role (the
     entry's, as today) and who actually decided (the default role's title,
-    15-05 §3's attribution) — while the chat's finalize text stays
-    byte-identical and every unmarked shape (explicit False, the key absent
-    on an old relay) renders exactly today's line.
+    15-05 §3's attribution) — while every unmarked shape (explicit False, the
+    key absent on an old relay) records exactly today's line.  The chat render
+    is the relay's (57-05); the listener edits nothing either way.
     """
 
     def answer_line(self) -> str:
@@ -502,11 +529,8 @@ class TestEscalatedAnswerProvenance(ListenerTestCase):
             "**Answered by:** @hpl (answered by Product lead) · "
             "2026-08-27T09:00:00Z · relay #4187",
         )
-        # The chat render is unchanged by the marker (56's listener bullet).
-        self.assertEqual(len(client.edits), 1)
-        finalize = client.edits[0][1]
-        self.assertTrue(finalize.startswith("✅ Ship it"))
-        self.assertNotIn("answered by", finalize)
+        # The marker changes the queue line, never the chat (57-05).
+        self.assertEqual(client.edits, [])
 
     def test_unmarked_event_writes_todays_line(self):
         self.add_index_entry(4187, qid="Q-001")
@@ -659,7 +683,12 @@ class TestWatermarkDiscipline(ListenerTestCase):
 
 
 class TestCrashInjection(ListenerTestCase):
-    """A ``kill -9`` at each of the six apply steps, each with a replay."""
+    """A ``kill -9`` at each remaining apply step, each with a replay.
+
+    57-05 removed the finalize PATCH, so the old step-5 crash (between apply
+    and PATCH) no longer exists: after a successful apply the only writes left
+    are the index ones this class already covers.
+    """
 
     def _replay(self) -> qll.Listener:
         """Start a fresh listener over the same feed — the restart."""
@@ -668,7 +697,7 @@ class TestCrashInjection(ListenerTestCase):
         return listener
 
     def _assert_applied_exactly_once(
-        self, message_id: int, qid: str = "Q-001", *, finalized: bool = True
+        self, message_id: int, qid: str = "Q-001"
     ):
         text = self.queue_text()
         self.assertEqual(
@@ -684,15 +713,11 @@ class TestCrashInjection(ListenerTestCase):
         )
         self.assertEqual(self.index().pending, [])
         self.assertEqual(self.index().messages[str(message_id)].outcome, "applied")
-        finalizes = [e for e in self.client_for().edits if e[0] == message_id]
-        if finalized:
-            self.assertEqual(len(finalizes), 1, "message not finalized exactly once")
-        else:
-            # The file already cited the message when the replay ran: the store
-            # says ``already`` and the listener does not re-finalize (epic 51
-            # D5 — a re-finalize would overwrite what the human was shown).
-            # The relay's cleanup sweep still clears the ``#unanswered`` tag.
-            self.assertEqual(finalizes, [], "an ``already`` replay must not finalize")
+        # 57-05: the chat render is the relay's; a crash and its replay never
+        # issue a client edit, so the webhook's render keeps its single marker.
+        self.assertEqual(
+            self.client_for().edits, [], "no client edit may exist at any step"
+        )
 
     # step 1 — index lookup
     def test_crash_at_index_lookup_replays_cleanly(self):
@@ -710,26 +735,27 @@ class TestCrashInjection(ListenerTestCase):
         self._replay()
         self._assert_applied_exactly_once(4187)
 
-    # step 2 — ack-notification finalize
-    def test_crash_at_ack_finalize_replays_and_touches_no_file(self):
+    # step 2 — the ack record (57-05: record-only, no chat interaction)
+    def test_crash_at_ack_record_replays_and_touches_no_file(self):
         self.add_index_entry(900, qid=None, rel_path="")
         self.client_for().rows.append(_answer_row(900, "Acknowledge"))
         before = self.queue_text()
 
         listener = self.make_listener()
-        self.client_for().edit_error = Crash("kill -9")
-        with self.assertRaises(Crash):
-            listener.process_answer(listener.feeds[0], self.delivered(900))
+        with patch.object(qll, "mutate_index", side_effect=Crash("kill -9")):
+            with self.assertRaises(Crash):
+                listener.process_answer(listener.feeds[0], self.delivered(900))
         self.assertEqual(self.watermark(), 0)
         self.assertEqual(self.seq_watermark(), 0)
 
-        self.client_for().edit_error = None
         self._replay()
         self.assertEqual(self.watermark(), 900)
         self.assertEqual(self.seq_watermark(), 0 if self.OLD_RELAY else 1)
         self.assertEqual(self.index().messages["900"].outcome, "acked")
         self.assertEqual(self.queue_text(), before, "an ack must touch no file")
-        self.assertEqual([e[0] for e in self.client_for().edits], [900])
+        self.assertEqual(
+            self.client_for().edits, [], "an ack makes no chat interaction (57-05)"
+        )
         self.assertEqual(self.index().pending, [])
 
     # step 3 — anchor re-resolution
@@ -785,27 +811,7 @@ class TestCrashInjection(ListenerTestCase):
         self.assertEqual(self.seq_watermark(), 0, "nor the answer cursor")
 
         self._replay()
-        self._assert_applied_exactly_once(4187, finalized=False)
-
-    # step 5 — the finalizing PATCH
-    def test_crash_between_apply_and_patch_replays_exactly_once(self):
-        """The Done-when clause: kill -9 between apply and PATCH."""
-        self.add_index_entry(4187, qid="Q-001")
-        self.client_for().rows.append(_answer_row(4187))
-        listener = self.make_listener()
-        self.client_for().edit_error = Crash("kill -9")
-
-        with self.assertRaises(Crash):
-            listener.process_answer(listener.feeds[0], self.delivered(4187))
-
-        self.assertEqual(self.marker_count(4187), 1)
-        self.assertEqual(self.watermark(), 0)
-        self.assertEqual(self.seq_watermark(), 0)
-        self.assertEqual(self.client_for().edits, [])
-
-        self.client_for().edit_error = None
-        self._replay()
-        self._assert_applied_exactly_once(4187, finalized=False)
+        self._assert_applied_exactly_once(4187)
 
     # step 6 — the watermark advance itself
     def test_crash_at_watermark_advance_replays_exactly_once(self):
@@ -820,7 +826,7 @@ class TestCrashInjection(ListenerTestCase):
         self.assertEqual(self.marker_count(4187), 1)
         self.assertEqual(self.watermark(), 0)
         self.assertEqual(self.seq_watermark(), 0)
-        self.assertEqual(len(self.client_for().edits), 1)
+        self.assertEqual(self.client_for().edits, [])
 
         self._replay()
         self._assert_applied_exactly_once(4187)
@@ -927,31 +933,6 @@ class TestFailureRouting(ListenerTestCase):
         self.assertEqual(self.watermark(), 4188)
         self.assertEqual(self.marker_count(4188), 1, "the later answer still applied")
 
-    def test_transport_error_on_patch_is_survivable(self):
-        self.add_index_entry(4187, qid="Q-001")
-        client = self.client_for()
-        client.rows.append(_answer_row(4187))
-        client.edit_error = RuntimeError("connection closed by peer")
-
-        self.make_listener().run_cycle()   # must not raise
-
-        self.assertEqual(self.marker_count(4187), 1)
-        self.assertEqual(self.watermark(), 4187)
-        self.assertEqual(self.index().pending, [])
-
-    def test_failed_patch_still_advances_the_watermark(self):
-        """A message that cannot be edited must not stall later answers."""
-        self.add_index_entry(4187, qid="Q-001")
-        client = self.client_for()
-        client.rows.append(_answer_row(4187))
-        client.edit_error = qll.RelayError("relay HTTP 404: message_not_found", status_code=404)
-
-        self.make_listener().run_cycle()
-
-        self.assertEqual(self.marker_count(4187), 1, "the decision is durable")
-        self.assertEqual(self.watermark(), 4187)
-        self.assertEqual(self.index().pending, [])
-
 
 # ── Not ours / index loss ─────────────────────────────────────────────────────
 
@@ -1018,7 +999,9 @@ class TestMissingIndexEntry(ListenerTestCase):
 
 class TestAckNotifications(ListenerTestCase):
 
-    def test_ack_finalizes_and_writes_no_file(self):
+    def test_ack_records_and_writes_no_file(self):
+        """57-05: an ack is recorded (``acked``) with no file write and no
+        chat interaction at all — the relay's eager edit owns the render."""
         self.add_index_entry(900, qid=None, rel_path="")
         before = self.queue_text()
         self.client_for().rows.append(_answer_row(900, "Acknowledge"))
@@ -1026,8 +1009,9 @@ class TestAckNotifications(ListenerTestCase):
         self.make_listener().run_cycle()
 
         self.assertEqual(self.queue_text(), before)
-        self.assertEqual([e[0] for e in self.client_for().edits], [900])
+        self.assertEqual(self.client_for().edits, [])
         self.assertEqual(self.watermark(), 900)
+        self.assertEqual(self.index().messages["900"].outcome, "acked")
         self.assertEqual(self.index().pending, [])
 
 
@@ -1123,7 +1107,9 @@ class TestPendingRetries(ListenerTestCase):
         self.assertEqual(self.index().pending, [])
         self.assertEqual(self.marker_count(4187), 1)
         self.assertIn("Q-777 — Late arrival  [resolved]", self.queue_text())
-        self.assertTrue(any(e[0] == 4187 for e in self.client_for().edits))
+        self.assertEqual(
+            self.client_for().edits, [], "a retry applies; the chat stays the relay's"
+        )
 
     def test_backoff_holds_a_retry_until_it_is_due(self):
         self.add_index_entry(4187, qid="Q-777")
@@ -1681,15 +1667,17 @@ class TestListenConfig(ListenConfigHelpers, unittest.TestCase):
 
 
 class TestLateAnswer(ListenerTestCase):
-    """brd D5 — an answer that reaches a withdrawn question is kept, the status
-    is not changed, and the human is told."""
+    """brd D5 / P0-6 — an answer that reaches a withdrawn question is kept and
+    the status is not changed.  The lateness is queue-side state: the queue
+    entry records it, and the chat shows the ordinary answered render — which
+    is the relay's edit, so the listener makes no chat note and no edit."""
 
     def _withdraw(self, qid: str = "Q-001") -> None:
         config = qs.load_questions_config(str(self.ws), roles_path=self.ws / ".claude" / "roles.toml")
         store = qs.store_for_root(config, self.ws)
         self.assertTrue(store.withdraw(qid, "went ahead by itself", role="hpl").ok)
 
-    def test_answer_after_withdrawal_is_recorded_and_finalized_as_late(self):
+    def test_answer_after_withdrawal_is_recorded_in_the_queue_with_no_chat_edit(self):
         self._withdraw()
         self.add_index_entry(4187, qid="Q-001")
         client = self.client_for()
@@ -1707,12 +1695,9 @@ class TestLateAnswer(ListenerTestCase):
         self.assertEqual(self.index().pending, [])
         self.assertEqual(self.index().watermark, 4187)
         self.assertEqual(listener.last_applied["qid"], "Q-001")
-        # The human sees their answer and learns it did not reopen anything.
-        self.assertEqual(len(client.edits), 1)
-        mid, shown = client.edits[0]
-        self.assertEqual(mid, 4187)
-        self.assertTrue(shown.startswith("✅ Option 2"))
-        self.assertIn("Recorded as a late answer", shown)
+        self.assertEqual(self.index().messages["4187"].outcome, "late")
+        # P0-6: no chat note, no edit — the lateness lives in the queue only.
+        self.assertEqual(client.edits, [])
 
     def test_replay_of_a_late_answer_does_not_duplicate_it(self):
         self._withdraw()
@@ -1732,8 +1717,10 @@ class TestLateAnswer(ListenerTestCase):
         client = self.client_for()
         client.rows.append(_answer_row(4187, "Ship it"))
         self.make_listener().run_cycle()
-        self.assertNotIn("late answer", client.edits[0][1].lower())
+        self.assertEqual(self.index().messages["4187"].outcome, "applied")
+        self.assertNotIn("Late answer", self.queue_text())
         self.assertIn("[resolved]", self.queue_text())
+        self.assertEqual(client.edits, [])
 
 
 class TestSyncRetryPass(ListenerTestCase):
@@ -2142,7 +2129,7 @@ class TestAnswerCursor(ListenerTestCase):
         index = self.index()
         self.assertEqual(index.messages["100"].outcome, "applied")
         self.assertEqual(index.messages["200"].outcome, "applied")
-        self.assertEqual(sorted(e[0] for e in client.edits), [100, 200])
+        self.assertEqual(client.edits, [], "the relay owns both renders (57-05)")
         self.assertEqual(self.watermark(), 200, "the id watermark is max(id), monotonic")
         self.assertEqual(self.seq_watermark(), 2)
         self.assertEqual(index.pending, [])
@@ -2286,18 +2273,18 @@ class TestMigrationReplay(ListenerTestCase):
         pages = [p["after_seq"] for p in client.polls]
         self.assertEqual(pages[:3], [0, 500, 604], "two pages, then caught up")
 
-        # The open one is applied, and finalized.
+        # The open one is applied, with no chat edit (57-05).
         self.assertEqual(self.marker_count(104), 1)
         self.assertIn("## Q-004 — Fourth  [resolved]", self.queue_text())
         index = self.index()
         self.assertEqual(index.messages["104"].outcome, "applied")
 
-        # The resolved ones are recorded as applied with no finalize call, and
-        # no queue write: the late answer's Telegram text is left as it was.
+        # The resolved ones are recorded as applied with no edit and no queue
+        # write: the chat text is the relay's, exactly as it was left.
         for mid in ("101", "102", "103"):
             self.assertEqual(index.messages[mid].outcome, "applied", mid)
             self.assertTrue(index.messages[mid].closed_at)
-        self.assertEqual([e[0] for e in client.edits], [104])
+        self.assertEqual(client.edits, [])
         for mid in (101, 102, 103):
             self.assertEqual(self.marker_count(mid), 1)
         self.assertIn("**Late answer** — recorded after this entry was marked [withdrawn]",
@@ -2487,7 +2474,7 @@ class TestOutcomes(ListenerTestCase):
             listener.process_answer(listener.feeds[0], self.delivered(4187)), "already"
         )
 
-    def test_already_on_record_is_success_without_finalize(self):
+    def test_already_on_record_is_success_without_a_second_apply(self):
         config = qs.load_questions_config(str(self.ws), roles_path=self.ws / ".claude" / "roles.toml")
         qs.store_for_root(config, self.ws).apply_answer("Q-001", "By hand", "@hpl", 4187, role="hpl")
         before = self.queue_text()
@@ -2521,7 +2508,7 @@ class TestOutcomes(ListenerTestCase):
         self.assertEqual(index.pending, [])
         self.assertEqual(index.messages["4187"].outcome, "applied")
 
-    def test_a_pending_retry_that_finds_the_answer_on_record_does_not_finalize(self):
+    def test_a_pending_retry_that_finds_the_answer_on_record_does_not_reapply(self):
         self.add_index_entry(4187, qid="Q-777")
         client = self.client_for()
         client.answer(_answer_row(4187, "Ship it"))
@@ -2720,8 +2707,7 @@ class TestReconcile(ReconcileTestCase):
         entry = self.entry(9279)
         self.assertEqual(entry.outcome, "applied")
         self.assertEqual(entry.token_fp, self.fp())
-        self.assertEqual(len(client.edits), 1, "finalized, as a feed apply is")
-        self.assertIn("Ship it", client.edits[0][1])
+        self.assertEqual(client.edits, [], "no chat edit: the relay rendered it (57-05)")
         self.assert_no_watermark_moved()
         self.assertEqual(
             {k: v for k, v in listener.last_reconcile.items() if k != "at"},
@@ -2734,7 +2720,7 @@ class TestReconcile(ReconcileTestCase):
         self.now += 30
         listener.run_cycle()
         self.assertEqual(self.marker_count(9279), 1)
-        self.assertEqual(len(client.edits), 1)
+        self.assertEqual(client.edits, [])
         self.assertEqual(self.watermark(), 9279, "the feed, not reconcile, moves the cursor")
 
     def test_cancelled_and_expired_are_recorded_with_no_queue_write_and_no_edit(self):
@@ -2896,7 +2882,7 @@ class TestReconcile(ReconcileTestCase):
         result = self.make_listener().reconcile()
         self.assertEqual(self.entry(4187).outcome, "applied")
         self.assertEqual(self.marker_count(4187), 1)
-        self.assertEqual(client.edits, [], "already on record: no finalize (D5)")
+        self.assertEqual(client.edits, [], "already on record: no second apply, no edit")
         self.assertEqual(result["recorded"], 1)
 
 
@@ -2916,7 +2902,7 @@ class TestReconcileFeedProbing(ReconcileTestCase):
         self.assertEqual(self.entry(4187).token_fp, self.fp(ROLE))
         self.assertEqual(self.entry(4187).outcome, "applied")
         self.assertEqual(primary.edits, [])
-        self.assertEqual(len(role.edits), 1, "finalized through the feed that owns it")
+        self.assertEqual(role.edits, [], "no chat edit through any feed (57-05)")
         self.assert_no_watermark_moved()
 
     def test_a_feed_learned_for_an_open_entry_is_recorded(self):
@@ -3102,7 +3088,7 @@ class TestApplyRelayMethod(ReconcileTestCase):
         self.assertEqual(client.answer_calls, [])
         result = listener.apply_relay(4189, force=True)
         self.assertEqual(result["result"], "acked")
-        self.assertEqual(len(client.edits), 1, "--force re-finalizes an ack")
+        self.assertEqual(client.edits, [], "a forced ack still makes no chat edit")
         self.assertEqual(self.entry(4189).closed_at, "2026-11-25T00:00:00Z")
 
 
@@ -3138,7 +3124,11 @@ class TestReconcileStatus(ReconcileTestCase):
 
 
 class TestFullOptionTextListener(ListenerTestCase):
-    """Epic 51 D8: the recorded answer and the finalize text are the full option."""
+    """Epic 51 D8: the recorded answer is the full option.
+
+    57-05 removed the finalize text, so the queue file is the only place the
+    resolution shows; the chat compose is the relay's, from ``answer_json``.
+    """
 
     OPTION = ("(a) Fresh-load determinism is the criterion; amend 101-001's provision "
               "so the cache is rebuilt on every load, never trusted.")[:120]
@@ -3158,10 +3148,7 @@ class TestFullOptionTextListener(ListenerTestCase):
         row["option_idx"] = option_idx
         return row
 
-    def _finalize_body(self, message_id):
-        return next(t for m, t in self.client_for().edits if m == message_id)
-
-    def test_a_fresh_apply_records_and_finalizes_the_full_option(self):
+    def test_a_fresh_apply_records_the_full_option(self):
         self._queue_with_options()
         self.assertEqual(len(self.OPTION), 120)
         self.add_index_entry(4187, qid="Q-777")
@@ -3169,18 +3156,15 @@ class TestFullOptionTextListener(ListenerTestCase):
         self.make_listener().run_cycle()
 
         self.assertIn("    2. " + self.OPTION, self.queue_text())
-        body = self._finalize_body(4187)
-        self.assertIn(qll.html.escape("2. " + self.OPTION, quote=False), body)
-        self.assertLessEqual(len(body), qll._FINALIZE_TEXT_BUDGET + 200)
+        self.assertEqual(self.client_for().edits, [])
 
-    def test_a_mismatch_writes_and_finalizes_the_label(self):
+    def test_a_mismatch_writes_the_label(self):
         self._queue_with_options()
         self.add_index_entry(4187, qid="Q-777")
         self.client_for().rows.append(self._row(4187, option_idx=0, text=self.LABEL))
         self.make_listener().run_cycle()
         self.assertIn("    " + self.LABEL, self.queue_text())
         self.assertNotIn("    2. " + self.OPTION, self.queue_text())
-        self.assertNotIn(self.OPTION, self._finalize_body(4187))
 
     def test_a_late_apply_records_the_full_option(self):
         self._queue_with_options()
@@ -3194,7 +3178,6 @@ class TestFullOptionTextListener(ListenerTestCase):
         self.make_listener().run_cycle()
         self.assertEqual(self.index().messages["4187"].outcome, "late")
         self.assertIn("    2. " + self.OPTION, self.queue_text())
-        self.assertIn(qll.html.escape(self.OPTION, quote=False), self._finalize_body(4187))
 
     def test_a_text_reply_is_unchanged(self):
         self._queue_with_options()
@@ -3220,7 +3203,6 @@ class TestFullOptionTextListener(ListenerTestCase):
         self.now += 3600
         self.assertEqual(listener.retry_pending(), 1)
         self.assertIn("    2. " + self.OPTION, self.queue_text())
-        self.assertIn(qll.html.escape(self.OPTION, quote=False), self._finalize_body(4187))
         self.assertEqual(self.index().pending, [])
 
     def test_a_pending_file_without_option_idx_still_loads(self):
@@ -3245,7 +3227,7 @@ class TestFullOptionTextListener(ListenerTestCase):
         result = self.make_listener().apply_relay(4187)
         self.assertEqual(result["result"], "applied")
         self.assertIn("    2. " + self.OPTION, self.queue_text())
-        self.assertIn(qll.html.escape(self.OPTION, quote=False), self._finalize_body(4187))
+        self.assertEqual(self.client_for().edits, [])
 
 
 # ── The on_applied hook (epic 51, task 51-06) ─────────────────────────────────
@@ -3315,7 +3297,7 @@ class TestOnAppliedHook(HookTestCase):
         self.add_index_entry(4187, qid="Q-001")
         self.client_for().rows.append(_answer_row(4187))
         lis = self.hooked()
-        with patch.object(lis, "_apply", return_value=(None, True, False, "x")):
+        with patch.object(lis, "_apply", return_value=(None, True, False)):
             lis.run_cycle()
         self.assertIsNotNone(self.wait_for(4187))
         self.assertEqual(self.entry(4187).outcome, "late")
@@ -3345,7 +3327,7 @@ class TestOnAppliedHook(HookTestCase):
         """Put the answer in the queue file without recording any outcome: the
         hand-recovered Q-613 shape."""
         entry = self.entry(message_id)
-        error, _late, already, _w = self.make_listener()._apply(
+        error, _late, already = self.make_listener()._apply(
             entry, message_id, "Ship it", "2026-08-27T09:00:00Z", 0
         )
         self.assertIsNone(error)
@@ -3368,7 +3350,7 @@ class TestOnAppliedHook(HookTestCase):
         self.add_index_entry(613, qid="Q-001")
         self.client_for().rows.append(_answer_row(613))
         lis = self.hooked()
-        with patch.object(lis, "_apply", return_value=("transient", False, False, None)):
+        with patch.object(lis, "_apply", return_value=("transient", False, False)):
             lis.run_cycle()
         self.assertEqual(len(self.index().pending), 1)
         self.cite_in_file_only(613)

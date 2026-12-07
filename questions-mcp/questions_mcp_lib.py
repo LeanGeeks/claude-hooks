@@ -299,6 +299,7 @@ def _send_async_question(
     escalate_after_sec: Optional[int],
     escalate_to_token: Optional[str],
     idempotency_key: str,
+    provenance: Optional[str] = None,
 ) -> int:
     """Send a ``kind=question`` message with ``never_expires=True``.
 
@@ -316,6 +317,7 @@ def _send_async_question(
         nudge_schedule=nudge_schedule,
         escalate_after_sec=escalate_after_sec,
         escalate_to_token=escalate_to_token,
+        provenance=provenance,
     )
     return handle.message_id
 
@@ -328,6 +330,7 @@ def _send_notification(
     nudge_schedule: Optional[str],
     kind: str,
     idempotency_key: str,
+    provenance: Optional[str] = None,
 ) -> int:
     """Send a ``kind=question`` or ``kind=notification`` message."""
     kw: dict[str, Any] = dict(
@@ -341,6 +344,8 @@ def _send_notification(
     if kind == "question" and nudge_schedule is not None:
         kw["never_expires"] = True
         kw["nudge_schedule"] = nudge_schedule
+    if provenance is not None:
+        kw["provenance"] = provenance
     handle = _client(token).send_message(**kw)
     return handle.message_id
 
@@ -651,6 +656,10 @@ def ask(
     )
     keyboard = _build_keyboard(opts)
     idempotency_key = f"ask:{ws_id}:{qid}:send"
+    # Epic 57 §2: the qid is allocated client-side (step 2, write before send),
+    # so the answered render can carry ``Q-NNN · workspace`` as an italic line
+    # below the answer.  Opaque to the relay; absent on old messages → no line.
+    provenance = f"{qid} · {ws_id}"
 
     # ── 5. Send — relay failure returns dispatched: false with the id ─────────
     message_id: Optional[int] = None
@@ -668,6 +677,7 @@ def ask(
                 escalate_after_sec=escalate_after_sec,
                 escalate_to_token=escalate_to_token,
                 idempotency_key=idempotency_key,
+                provenance=provenance,
             )
         except RelayError as exc:
             if not _is_ladder_rejection(exc):
@@ -685,6 +695,7 @@ def ask(
                 escalate_after_sec=escalate_after_sec,
                 escalate_to_token=escalate_to_token,
                 idempotency_key=idempotency_key + ":no-ladder",
+                provenance=provenance,
             )
             warnings.append(
                 f"the relay rejected the nudge ladder {wc.qs_config.nudge!r} ({exc}); "
@@ -842,8 +853,9 @@ def notify(
         When ``True`` (the default), sends as ``kind=question`` with a single
         ``[ Acknowledge ]`` button so the nudge ladder has something to chase
         (invariant 10 / brd D7).  The message is recorded in the routing index
-        with no ``qid``, so the listener finalises the Telegram message without
-        touching any file.
+        with no ``qid`` — no queue file is involved, and the Telegram render is
+        the relay's own (epic 57: the webhook edits eagerly; the listener makes
+        no chat edit at all).  No ``provenance`` is sent: there is no Q-NNN.
 
         When ``False``, sends as ``kind=notification`` (fire-and-forget) and
         records nothing.  Idle-session notifications are byte-identical to the
@@ -917,7 +929,7 @@ def notify(
         except Exception as exc:  # noqa: BLE001
             send_error = _send_error_text(exc)
 
-        # Record in index (no qid — listener finalises without file write)
+        # Record in index (no qid — no queue file, and the relay owns the chat)
         if dispatched and message_id is not None:
             _notify_store = qs.open_store(workspace_dir) if wc.qs_config is not None else None
             index_entry = qll.IndexEntry(

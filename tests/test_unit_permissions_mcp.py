@@ -850,10 +850,6 @@ class TestEndToEndWithWaitLoop(PermissionsMCPTestCase):
         decisions = []
         calls = []
 
-        def _fake_edit(message_id, text, inline_buttons=None, **kwargs):
-            calls.append(("edit", message_id, text))
-            return True
-
         def _fake_cancel(message_id, **kwargs):
             calls.append(("cancel", message_id))
             return True
@@ -867,8 +863,7 @@ class TestEndToEndWithWaitLoop(PermissionsMCPTestCase):
             return None  # 204: no human answer
 
         with patch.object(self.hook, "wait_for_relay_answer", side_effect=_relay_chunk), \
-             patch.object(self.tpr, "edit_message_text", side_effect=_fake_edit), \
-             patch.object(self.tpr, "remove_inline_buttons", side_effect=_fake_cancel):
+             patch.object(self.hook, "remove_inline_buttons", side_effect=_fake_cancel):
             decision = self.hook.wait_for_response(
                 row.request_id, message_id=31337, ttl_seconds=ttl_seconds
             )
@@ -890,9 +885,9 @@ class TestEndToEndWithWaitLoop(PermissionsMCPTestCase):
             self.hook.build_output_decision(decision, row)["hookSpecificOutput"]["decision"],
             {"behavior": "allow"},
         )
-        # The Telegram message was patched with the agent attribution, then cancelled.
-        self.assertEqual([c[0] for c in calls], ["edit", "cancel"])
-        self.assertIn(f"🤖 allow by agent {_identity().actor_agent}", calls[0][2])
+        # 57-05: the Telegram message is closed out — keyboard stripped only,
+        # no PATCH; the attribution lives in the state-store row.
+        self.assertEqual(calls, [("cancel", 31337)])
 
     def test_mcp_deny_unblocks_a_parked_wait_loop(self):
         row = self.pending(command="deploy-thing --now", session_id="worker-session-43")

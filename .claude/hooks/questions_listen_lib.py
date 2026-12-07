@@ -83,8 +83,9 @@ A ``messages`` entry may also carry, all optional and omitted when unset (epic
 (from the feed, in the same locked write as the watermark advance); and ``token_fp``,
 the fingerprint (never the token) of the installation that sent the message.
 
-An entry with **no ``qid``** is an ack-notification: the listener finalises the
-Telegram message but writes nothing to any file (brd D7, invariant 10).
+An entry with **no ``qid``** is an ack-notification: the listener records it
+(``acked``) but touches no file and makes no Telegram edit — the chat render is
+the relay's own (epic 57: the webhook edits eagerly, clients author nothing).
 
 Lock protocol: ``flock`` + tmp + ``os.replace`` — the same discipline
 ``permission_state_store.py`` uses for its JSONL files and
@@ -108,7 +109,7 @@ feed_seq_watermark — this feed's answer cursor (``seq_watermarks``, epic 51)
 ListenConfig       — the feeds to poll, plus optional ``[questions_listen]`` tuning
 load_listen_config — parse ``~/.config/claude-tg-relay/config.toml``
 listener_enabled   — the installer sub-toggle (informational; nothing gates on it)
-Listener           — the loop: poll → apply → PATCH → advance the watermark,
+Listener           — the loop: poll → apply → record → advance the watermark,
                      the reconcile pass, and ``apply_relay`` (``--apply-relay``)
 resolve_target     — re-resolve a workspace **now** from the index entry (inv. 7)
 acquire_single_instance — ``flock`` on the listener lock; None when one runs
@@ -121,7 +122,6 @@ import contextlib
 import errno
 import fcntl
 import hashlib
-import html
 import json
 import logging
 import os
@@ -196,8 +196,8 @@ def _opt_int(value: Any) -> int | None:
 class IndexEntry:
     """One entry in the ``messages`` dict (keyed by relay message_id string).
 
-    ``qid`` is ``None`` for ack-notifications: the listener sees a ``None``
-    and finalises the Telegram message without touching any queue file.
+    ``qid`` is ``None`` for ack-notifications: the listener sees a ``None``,
+    records ``acked``, and touches no queue file and no Telegram message.
 
     ``outcome``, ``closed_at`` and ``token_fp`` (epic 51) are optional and
     omitted from :meth:`to_dict` when ``None``, so an entry written before them
@@ -206,7 +206,7 @@ class IndexEntry:
 
     * ``outcome`` — one of :data:`ENTRY_OUTCOMES`.  When a feed row settles it,
       written in the same locked write as the watermark advance; **final once
-      written** (epic 51 invariant 4).  An entry with an outcome is never applied or finalized
+      written** (epic 51 invariant 4).  An entry with an outcome is never applied
       again (``process_answer`` step 1b).
     * ``closed_at`` — UTC ISO-8601, when the outcome was recorded.
     * ``token_fp`` — the :func:`token_fingerprint` (never the token) of the
@@ -540,10 +540,10 @@ def _utc_now() -> str:
 #   * **Invariant 3** — applies are idempotent on relay message id.  A crash
 #     between apply and the terminal write replays; ``questions_store`` sees its
 #     own ``<!-- answer:N -->`` marker and reports ``already`` without inserting
-#     a second block.  ``already`` is success with **no finalize** (epic 51 D5):
-#     a re-finalize would overwrite what the first one showed the human.  A
-#     crash before the first finalize therefore leaves the ✅ edit undone; the
-#     relay's cleanup sweep still clears the ``#unanswered`` tag.
+#     a second block.  ``already`` is success with **no second apply** (epic 51
+#     D5): the queue file must not carry the answer twice.  The chat render is
+#     never the listener's business (epic 57): the relay's webhook edits the
+#     message eagerly at tap time, and no client edit exists to race it.
 #   * **The answer cursor** (epic 51) — every poll sends both cursors,
 #     ``after=<id watermark>&after_seq=<seq watermark or 0>``.  A v6 relay pages
 #     by ``answer_seq`` (answer order) and every row carries it; an older relay
@@ -621,9 +621,6 @@ NET_BACKOFF_JITTER = 0.3
 #: ``401`` is fatal-with-slow-retry: the token was revoked, keep asking slowly
 #: and say so in ``--status`` rather than spinning or exiting.
 AUTH_RETRY_S = 300.0
-
-#: Telegram's text limit is 4096; leave room for the provenance line.
-_FINALIZE_TEXT_BUDGET = 3500
 
 #: How often, per repository, the listener retries a git sync the tools still
 #: owe (epic 46 architecture §4.5).  Only repositories whose sync-state file
@@ -1370,7 +1367,7 @@ class Listener:
 
         One of ``skipped`` (not ours), ``already`` (on record before this row:
         the entry has an outcome, or the queue file already cites the message —
-        nothing applied, nothing finalized), ``acked``, ``applied`` or
+        nothing applied, nothing re-recorded), ``acked``, ``applied`` or
         ``pending``.
 
         A row from the feed advances the watermarks in its terminal write.  A
@@ -1415,7 +1412,7 @@ class Listener:
         # ── step 1b: an outcome is final (epic 51 invariant 4) ──
         if entry.outcome is not None and not force:
             # A replay (the after_seq=0 migration, a reset cursor) or a row the
-            # reconcile pass already settled: no apply, no finalize, only the
+            # reconcile pass already settled: no apply, no record, only the
             # watermarks move.
             logger.debug(
                 "answer %s already on record (%s); skipped", message_id, entry.outcome
@@ -1424,9 +1421,11 @@ class Listener:
                 self._advance_only(feed, message_id, answer_seq)
             return "already"
 
-        # ── step 2: no qid → ack-notification, finalize only (brd D7) ──
+        # ── step 2: no qid → ack-notification, record only (brd D7) ──
+        # Epic 57: the chat render is the relay's (the webhook edits eagerly);
+        # the listener makes no Telegram edit at all — it records the ack and
+        # moves on.
         if entry.qid is None:
-            self._finalize(feed, message_id, answer_text, entry)
             self._advance_only(
                 feed,
                 message_id,
@@ -1437,14 +1436,15 @@ class Listener:
             return "acked"
 
         # ── steps 3 + 4: re-resolve now, then apply ──
-        error, late, already, written = self._apply(
+        error, late, already = self._apply(
             entry, message_id, answer_text, answered_at, option_idx,
             escalated=escalated,
         )
 
-        # ── step 5: finalize the Telegram message (never for ``already``) ──
+        # ── step 5: record the apply (never for ``already``) ──
+        # Epic 57: no chat edit here — the relay's eager webhook edit already
+        # showed the answer; this records ``last_applied`` for ``--status``.
         if error is None and not already:
-            self._finalize(feed, message_id, written, entry, late=late)
             self._record_applied(entry, message_id)
 
         # ── step 6: terminal record + outcome + watermarks, one atomic write ──
@@ -1571,22 +1571,18 @@ class Listener:
         option_idx: int | None = None,
         *,
         escalated: bool = False,
-    ) -> tuple[str | None, bool, bool, str]:
-        """Steps 3 + 4.  Returns ``(error, late, already, written)``.
-
-        ``written`` is the text the store recorded: *answer_text*, or the full
-        option when *option_idx* named a button whose option the store could
-        prove (epic 51 D8).  The finalize text uses it, so the Telegram message
-        and the queue file agree; it is *answer_text* on every failure.
+    ) -> tuple[str | None, bool, bool]:
+        """Steps 3 + 4.  Returns ``(error, late, already)``.
 
         ``error`` is ``None`` on success, else the failure reason.  ``late`` is
         True when the answer was recorded under an entry that was no longer
         open — withdrawn, or resolved by hand — and so did not change its
-        status (epic 46 D5).  A late answer is a success: it is on record.
-        ``already`` is True when the store found an answer block already citing
-        this message id and wrote nothing (``ApplyResult.ALREADY``, epic 51
-        D5): a success whose caller must **not** finalize, and whose recorded
-        outcome is ``applied``.
+        status (epic 46 D5).  A late answer is a success: it is on record
+        (P0-6: the lateness lives in the queue entry; the chat shows the
+        ordinary answered render).  ``already`` is True when the store found an
+        answer block already citing this message id and wrote nothing
+        (``ApplyResult.ALREADY``, epic 51 D5): a success whose caller must not
+        apply again, and whose recorded outcome is ``applied``.
 
         Every store call is wrapped: ``QuestionsStoreError`` (a corrupt or
         unreadable queue file — the 23-03 obligation), ``not_found`` and
@@ -1609,30 +1605,19 @@ class Listener:
         try:
             store = resolve_target(entry)
         except ResolveError as exc:
-            return f"workspace not resolvable: {exc}", False, False, answer_text
+            return f"workspace not resolvable: {exc}", False, False
         except qs.QuestionsStoreError as exc:
-            return f"store error while resolving: {exc}", False, False, answer_text
+            return f"store error while resolving: {exc}", False, False
         except OSError as exc:
-            return f"io error while resolving: {exc}", False, False, answer_text
+            return f"io error while resolving: {exc}", False, False
         except Exception as exc:  # noqa: BLE001 — see below
             logger.exception("unexpected error resolving message %s", message_id)
-            return f"unexpected error while resolving: {type(exc).__name__}: {exc}", False, False, answer_text
-
-        written = [answer_text]
+            return f"unexpected error while resolving: {type(exc).__name__}: {exc}", False, False
 
         def _write(s: qs.QuestionsStore) -> qs.ApplyResult:
             # One lock across resolve and apply (re-entrant; qg.run already holds
             # it when sync is on), so both read the same file either way.
             with s.lock():
-                # What the finalize will show, read the same way the apply will
-                # resolve it; the queue file is parsed only inside the store.
-                written[0] = s.resolve_answer_text(
-                    qid,
-                    answer_text,
-                    option_idx,
-                    rel_path=entry.rel_path or None,
-                    role=entry.role,
-                )
                 return s.apply_answer(
                     qid,
                     answer_text,
@@ -1657,9 +1642,9 @@ class Listener:
                 offline=self._sync_failed_recently((entry.workspace_id, entry.root)),
             )
         except qs.QuestionsStoreError as exc:
-            return f"store error: {exc}", False, False, answer_text
+            return f"store error: {exc}", False, False
         except OSError as exc:
-            return f"io error: {exc}", False, False, answer_text
+            return f"io error: {exc}", False, False
         except Exception as exc:  # noqa: BLE001
             # The catch-all is deliberate and loud.  This is the component whose
             # whole job is to never lose a human decision: an unforeseen error
@@ -1667,7 +1652,7 @@ class Listener:
             # entry, not the death of the resident loop.  ``logger.exception``
             # keeps the traceback in the journal, so it is surfaced, not masked.
             logger.exception("unexpected error applying message %s", message_id)
-            return f"unexpected error: {type(exc).__name__}: {exc}", False, False, answer_text
+            return f"unexpected error: {type(exc).__name__}: {exc}", False, False
 
         if report is not None and report.pending:
             # The answer *is* in the file; only the commit or the push is owed.
@@ -1682,25 +1667,25 @@ class Listener:
             self._sync_checked.pop((entry.workspace_id, entry.root), None)
 
         if result is qs.ApplyResult.APPLIED:
-            return None, False, False, written[0]
+            return None, False, False
         if result is qs.ApplyResult.ALREADY:
             logger.info(
-                "answer %s already on record under %s; nothing written, not re-finalized",
+                "answer %s already on record under %s; nothing written, not re-applied",
                 message_id, qid,
             )
-            return None, False, True, written[0]
+            return None, False, True
         if result is qs.ApplyResult.LATE:
             logger.info(
                 "answer %s recorded under %s as a late answer; the entry was no longer open",
                 message_id, qid,
             )
-            return None, True, False, written[0]
+            return None, True, False
         if result is qs.ApplyResult.CONFLICT:
             # Two entries claim this id in the target file.  The store refuses
             # to guess and so does this: retryable, kept in ``pending``, visible
             # in ``pending_answers``.  Never silently applied to a guess.
-            return f"conflict: more than one entry for {qid} in {entry.rel_path or '(queue set)'}", False, False, answer_text
-        return f"not_found: no entry for {qid} in {entry.rel_path or '(queue set)'}", False, False, answer_text
+            return f"conflict: more than one entry for {qid} in {entry.rel_path or '(queue set)'}", False, False
+        return f"not_found: no entry for {qid} in {entry.rel_path or '(queue set)'}", False, False
 
     @staticmethod
     def _answered_by(
@@ -1746,70 +1731,6 @@ class Listener:
                 if role is not None and role.title:
                     return role.title
         return "Operator"
-
-    def _finalize(
-        self,
-        feed: Feed | None,
-        message_id: int,
-        answer_text: str,
-        entry: IndexEntry | None,
-        late: bool = False,
-    ) -> bool:
-        """Step 5 — ``PATCH /v1/messages/{id}`` to ``✅ <answer>``.
-
-        The finalization the blocking hook would have done: it strips the
-        keyboard and clears the ``#unanswered`` tag.  Best-effort by design —
-        the decision is already durable in the queue file, and epic 19's cleanup
-        sweep covers the tag if this never lands.  A *crash* here replays (the
-        watermark has not moved); a *failure* here is logged and the watermark
-        still advances, because a message that cannot be edited must not stall
-        every later answer.
-        """
-        if feed is None:
-            logger.info(
-                "message %s applied but not finalized: its installation is no "
-                "longer configured on this machine",
-                message_id,
-            )
-            return False
-        text = self._finalize_text(answer_text, entry, late=late)
-        try:
-            self.client_for(feed).edit_message(message_id, text=text)
-            return True
-        except RelayError as exc:
-            logger.warning("finalize PATCH failed for message %s: %s", message_id, exc)
-        except Exception as exc:  # noqa: BLE001 — transport errors are normal
-            logger.warning("finalize PATCH failed for message %s: %s", message_id, exc)
-        return False
-
-    @staticmethod
-    def _finalize_text(
-        answer_text: str,
-        entry: IndexEntry | None,
-        late: bool = False,
-    ) -> str:
-        """``✅ <answer>`` plus a provenance line, HTML-escaped for Telegram.
-
-        A *late* answer says so: the human should know the question had been
-        withdrawn (or otherwise closed) and that their reply was kept on record
-        without reopening it.
-        """
-        body = answer_text.strip()
-        if len(body) > _FINALIZE_TEXT_BUDGET:
-            body = body[:_FINALIZE_TEXT_BUDGET] + "…"
-        escaped = html.escape(body, quote=False) or "(answered)"
-        line = f"✅ {escaped}"
-        if late:
-            line += (
-                "\n\n<i>Recorded as a late answer — this question was no longer "
-                "open (withdrawn or already closed), so its status was not changed.</i>"
-            )
-        if entry is None:
-            return line
-        parts = [p for p in (entry.qid or "", entry.workspace_id or "") if p]
-        if not parts:
-            return line
-        return line + "\n\n<i>" + html.escape(" · ".join(parts), quote=False) + "</i>"
 
     def _record_applied(self, entry: IndexEntry, message_id: int) -> None:
         self.last_applied = {
@@ -2000,7 +1921,7 @@ class Listener:
         A success drops the entry from ``pending`` and records its outcome in
         the same write.  An answer the store finds already on record
         (``already``) is dropped and recorded as ``applied`` too, but is not
-        finalized and not counted: it was not applied now.
+        counted: it was not applied now.
         """
         index = read_index(self.index_path)
         if not index.pending:
@@ -2012,7 +1933,6 @@ class Listener:
             if not self.pending_due(pending, now):
                 continue
             entry = index.messages.get(str(pending.message_id))
-            feed = self.feed_by_fingerprint(pending.token_fp)
 
             if entry is None or entry.qid is None:
                 # No routing record (or an ack that should never have pended):
@@ -2023,7 +1943,7 @@ class Listener:
                 )
                 continue
 
-            error, late, already, written = self._apply(
+            error, late, already = self._apply(
                 entry,
                 pending.message_id,
                 pending.answer,
@@ -2033,7 +1953,6 @@ class Listener:
             )
             if error is None:
                 if not already:
-                    self._finalize(feed, pending.message_id, written, entry, late=late)
                     self._record_applied(entry, pending.message_id)
                     applied += 1
                 self._drop_pending(

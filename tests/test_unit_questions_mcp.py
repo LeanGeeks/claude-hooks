@@ -423,6 +423,116 @@ class TestAskSuccess(QuestionsLibTestCase):
         self.assertIn("Option B", text)
 
 
+# ── Test: the send-time provenance field (epic 57 §2 / 57-05) ─────────────────
+
+
+class TestSendProvenance(QuestionsLibTestCase):
+    """``ask`` populates the optional ``provenance`` payload field —
+    ``Q-NNN · workspace``, both known client-side at send time — and the
+    ``qid=None`` notification paths send nothing at all.  The field is opaque
+    to the relay; the answered render shows it as an italic line."""
+
+    WORKSPACE_ID = "test-ws"   # ROLES_TOML_HPL's workspace_id
+
+    def _ask_capturing_send(self):
+        captured = []
+        client = MagicMock()
+
+        def fake_send(*args, **kwargs):
+            captured.append(kwargs)
+            return _make_fake_handle(777)
+
+        client.send_message.side_effect = fake_send
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": self.ws.workspace_dir}), \
+             patch.object(roles_config, "load_bindings", return_value=_make_fake_bindings()), \
+             patch.object(lib, "_client", return_value=client), \
+             patch.object(qll, "INDEX_PATH", self.index_path), \
+             patch.object(qll, "_LOCK_PATH", self.index_lock):
+            result = lib.ask(title="Provenance probe")
+        return result, captured
+
+    def test_ask_sends_qid_and_workspace_as_provenance(self):
+        result, captured = self._ask_capturing_send()
+        self.assertTrue(result["dispatched"])
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(
+            captured[0]["provenance"], f"{result['id']} · {self.WORKSPACE_ID}"
+        )
+
+    def test_provenance_is_a_single_line_without_markup(self):
+        """Opaque to the relay and rendered escaped: no markup of our own."""
+        result, captured = self._ask_capturing_send()
+        prov = captured[0]["provenance"]
+        self.assertTrue(prov.startswith("Q-"))
+        self.assertIn(" · ", prov)
+        self.assertNotIn("<", prov)
+        self.assertNotIn("\n", prov)
+
+    def test_notify_ack_sends_no_provenance(self):
+        """A ``qid=None`` ack has no Q-NNN to name: marker only (brd D2)."""
+        captured = []
+        client = MagicMock()
+
+        def fake_send(*args, **kwargs):
+            captured.append(kwargs)
+            return _make_fake_handle(888)
+
+        client.send_message.side_effect = fake_send
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": self.ws.workspace_dir}), \
+             patch.object(roles_config, "load_bindings", return_value=_make_fake_bindings()), \
+             patch.object(lib, "_client", return_value=client), \
+             patch.object(qll, "INDEX_PATH", self.index_path), \
+             patch.object(qll, "_LOCK_PATH", self.index_lock):
+            lib.notify(text="Disk almost full", ack=True)
+
+        self.assertEqual(len(captured), 1)
+        self.assertNotIn("provenance", captured[0])
+
+    def test_notify_without_ack_sends_no_provenance(self):
+        captured = []
+        client = MagicMock()
+
+        def fake_send(*args, **kwargs):
+            captured.append(kwargs)
+            return _make_fake_handle(889)
+
+        client.send_message.side_effect = fake_send
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": self.ws.workspace_dir}), \
+             patch.object(roles_config, "load_bindings", return_value=_make_fake_bindings()), \
+             patch.object(lib, "_client", return_value=client), \
+             patch.object(qll, "INDEX_PATH", self.index_path), \
+             patch.object(qll, "_LOCK_PATH", self.index_lock):
+            lib.notify(text="Idle session note", ack=False)
+
+        self.assertEqual(len(captured), 1)
+        self.assertNotIn("provenance", captured[0])
+
+    def test_ladder_rejection_retry_keeps_the_provenance(self):
+        """The no-ladder retry is the same question: same Q-NNN · workspace."""
+        client = MagicMock()
+        client.send_message.side_effect = [
+            _LadderRejection("relay HTTP 422: invalid nudge_schedule: cap is 3"),
+            _make_fake_handle(1234),
+        ]
+        with patch.object(lib, "RelayError", _LadderRejection):
+            with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": self.ws.workspace_dir}), \
+                 patch.object(roles_config, "load_bindings", return_value=_make_fake_bindings()), \
+                 patch.object(lib, "_client", return_value=client), \
+                 patch.object(qll, "INDEX_PATH", self.index_path), \
+                 patch.object(qll, "_LOCK_PATH", self.index_lock):
+                result = lib.ask(title="Ladder too long")
+
+        self.assertTrue(result["dispatched"])
+        first, second = client.send_message.call_args_list
+        self.assertIsNotNone(first.kwargs["provenance"])
+        self.assertEqual(
+            second.kwargs["provenance"], first.kwargs["provenance"]
+        )
+        self.assertEqual(
+            second.kwargs["provenance"], f"{result['id']} · {self.WORKSPACE_ID}"
+        )
+
+
 # ── Test: option → keyboard mapping ───────────────────────────────────────────
 
 

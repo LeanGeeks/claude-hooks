@@ -16,7 +16,7 @@ land together, not interleaved half-applied. 58 is taken (retire-and-gc). The tw
 | 57-02 | [Client: escalated-answer provenance](./57-02-answer-provenance_sonnet.md) | done | 57-01 | Task 56 client half. Works against an old relay. |
 | 57-03 | [Relay: the answered render composes](./57-03-answered-render_sonnet.md) | done | — | Task 57 render half. `render.py` + send-time field. |
 | 57-04 | [Relay: eager terminal edit at tap time](./57-04-eager-terminal-edit_opus.md) | done | 57-03 | Task 57 webhook half. The concurrency-flavoured one. |
-| 57-05 | [Clients stop authoring terminal text](./57-05-clients-stop-text-edits_sonnet.md) | todo | 57-04 | Listener + router + MCP. Required with 57-04, not a follow-up. |
+| 57-05 | [Clients stop authoring terminal text](./57-05-clients-stop-text-edits_sonnet.md) | done | 57-04 | Listener + router + MCP. Required with 57-04, not a follow-up. |
 | 57-06 | [Deploy the relay, install on h02](./57-06-deploy-relay-h02.md) | todo | 57-01..57-05 | **Orchestrator.** Relay redeploy needs operator consent (3 users). |
 | 57-07 | [Listener rollout, other machines](./57-07-other-machines_human.md) | todo | 57-06 | **human** (operator). Release notes incl. amux-gc coupling. |
 
@@ -133,3 +133,23 @@ should be on the relay side"; "bundle it, make it a single epic"):
     lands within a second") goes stale once 57-05 lands — fold a comment-only touch into
     57-05.
   - Reports: `agents_output/57-04_{implementation,review,fix}_report.md`.
+  - Committed as `02dec42` (9 files; with the reports and the 57-03 commit report).
+- **2026-12-07 — 57-05 done.** Hooks suite 3617 OK (4 pre-existing environmental skips;
+  net −19: retired deleted-behavior tests, terminal-answer parse tier removed with the
+  parser, +5 MCP provenance). Relay suite 492 (docstring + client-kwarg only).
+  - Listener: `_finalize`/`_finalize_text`/budget deleted; watermarks, `_record_applied`,
+    queue application, `outcome="late"` queue recording all stay; late CHAT note gone (P0-6).
+  - Router: `finalize_message`/`edit_message_text` deleted — **no legacy use existed**
+    (only production caller was `finalize_message`); the three permission-hook callers
+    keyboard-strip only. With them: `parse_terminal_answers` + constants, `_ChildRecord.body`.
+  - MCP: `provenance = f"{qid} · {ws_id}"` on both send attempts; acks/notifications send
+    none. `relay_server/client.py` gained the optional kwarg (the one relay code touch,
+    needed for transport; old servers ignore the key).
+  - D6 grep-clean: the only remaining client `.edit_message(` is the withdraw path (P0-7
+    out of scope). Review verified the double-marker race is structurally closed (relay
+    cancel flips only open rows; `already_closed` after the eager edit).
+  - Review PASS (2 LOW stale comments, fixed). **For 57-07 release notes:** agent decisions
+    and losing groups show the intact body, keyboard stripped, no marker on the new relay —
+    by D6 design (no `answer_json` exists relay-side for those); and on an old relay a
+    missing ✅ means "relay not updated yet", never "answer lost".
+  - Reports: `agents_output/57-05_{implementation,review,fix}_report.md`.

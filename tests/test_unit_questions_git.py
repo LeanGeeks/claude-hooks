@@ -1894,7 +1894,9 @@ class TestListenerAndOpsWithGit(GitSyncTestCase):
         self.assertIn("    Yes, ship it", self.remote_file())
         self.assertEqual(git(self.a, "rev-parse", "HEAD"), self.remote_tip())
         self.assertCleanCheckout(self.a)
-        self.assertEqual(self.client.edits[0][0], 4187)
+        self.assertEqual(
+            self.client.edits, [], "the apply commits; the chat stays the relay's (57-05)"
+        )
 
     def test_an_answer_during_a_rebase_is_written_then_synced_once_the_rebase_ends(self):
         """The answer must never wait for git; git catches up afterwards."""

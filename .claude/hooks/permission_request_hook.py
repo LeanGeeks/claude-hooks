@@ -33,7 +33,6 @@ Action mappings:
 
 import json
 import queue
-import re
 import signal
 import sys
 import os
@@ -86,8 +85,6 @@ from permission_state_store import (
 if _TELEGRAM_ROUTER_AVAILABLE:
     from telegram_permission_router import (
         load_telegram_config,
-        finalize_message,
-        render_permission_body,
         send_permission_message,
         send_question_message,
         wait_for_relay_answer,
@@ -101,8 +98,6 @@ else:
     # accident, a clear ``TypeError`` is far better than ``NameError``.
     def load_telegram_config() -> None:  # noqa: D103
         pass  # TELEGRAM_ENABLED stays False (its initial value in the router)
-    finalize_message = None
-    render_permission_body = None
     send_permission_message = None
     send_question_message = None
     wait_for_relay_answer = None
@@ -170,11 +165,10 @@ def _register_live_row(row: "PermissionRequest") -> None:
 
 @dataclass
 class _ChildRecord:
-    """One question's relay state, held for the wait phase and future PATCHes."""
+    """One question's relay state, held for the wait phase."""
     child: "PermissionRequest"   # state-store row
     question: Dict[str, Any]     # original question dict from tool_input
     message_id: int              # relay message id
-    body: str                    # rendered body text (needed by 15-04/15-05 to PATCH)
 
 
 # Debug logging
@@ -219,17 +213,6 @@ ESCALATION_TICK_FLOOR = 0.05
 # be possible in the first place (see ``_terminal_win``).
 TERMINAL_GRACE_SECONDS = 1.5
 TERMINAL_GRACE_POLL_SECONDS = 0.25
-
-# Literal ``answers[q]`` values that mean "the user picked nothing" — the real
-# content then lives in ``annotations[q]["notes"]``. Matched exactly, never as a
-# "any parenthesised value" heuristic: ``(none of these)`` is a legitimate
-# free-text answer and must survive untouched.
-TERMINAL_ANSWER_PLACEHOLDERS = frozenset({"(notes only)", "(no option selected)"})
-
-# Shown for a question we could not match an answer to (parse failed, no
-# ``terminal_answers`` recorded, or Claude Code's askUserQuestionTimeout
-# auto-continued with only a subset of the questions answered).
-TERMINAL_ANSWER_FALLBACK_TEXT = "Answered in the terminal"
 
 
 def debug_log(message: str):
@@ -458,31 +441,23 @@ _EXTERNALLY_DECIDABLE_STATES = {
 }
 
 
-def _finalize_agent_decision(message_id: int, row: PermissionRequest) -> None:
-    """Bake an agent's decision into the live Telegram message, then cancel it.
+def _finalize_agent_decision(message_id: int) -> None:
+    """Strip the live keyboard off an agent-decided Telegram message.
 
-    The human never tapped anything here, so the chat would otherwise keep an
+    The human never tapped anything here, so the relay never saw the decision
+    (it lives in the local state store) and the chat would otherwise keep an
     open keyboard and collect ``#unanswered`` nudges until the reaper expires
-    it. We PATCH the original body plus ``🤖 <action> by agent <actor_agent>``
-    and strip the keyboard — ``finalize_message`` does both, patch *then*
-    cancel. The relay re-renders the PATCH through ``render_body``, which drops
-    the ``#unanswered`` tag and kills any live nudge.
+    the message. Cancelling closes it: the relay strips the keyboard, marks the
+    message cancelled, and the nudges stop. The body text is left to the relay
+    alone — epic 57: no client authors Telegram text after creation, and the
+    chat keeps showing the original prompt.
 
-    Best-effort and non-fatal: a dead chat, a failed reconstruction or an
-    unreachable relay must never cost the caller its decision (the reaper's
-    cleanup sweep is the backstop, as on every other finalization path).
+    Best-effort and non-fatal: a dead chat or an unreachable relay must never
+    cost the caller its decision (the reaper's cleanup sweep is the backstop,
+    as on every other finalization path).
     """
     try:
-        body = render_permission_body(
-            row,
-            get_workspace_name(row.cwd),
-            get_session_name(row.session_id, row.cwd),
-        )
-        action = (row.decision or {}).get("action", "decided")
-        actor = row.actor_agent or "unknown"
-        finalize_message(
-            message_id, body, f"{action} by agent {actor}", prefix="🤖 "
-        )
+        remove_inline_buttons(message_id)
     except Exception as e:  # noqa: BLE001 — never disrupt the decision path.
         debug_log(f"Failed to finalize agent-decided message {message_id}: {e}")
 
@@ -532,7 +507,7 @@ def wait_for_response(
                 f"Request {request_id} decided externally by agent "
                 f"{current.actor_agent}: {current.decision}"
             )
-            _finalize_agent_decision(message_id, current)
+            _finalize_agent_decision(message_id)
             return current.decision
         chunk = min(25, max(1, int(deadline - time.time())))
         answer = wait_for_relay_answer(message_id, timeout=chunk, long_poll_chunk=chunk)
@@ -700,63 +675,6 @@ def _wait_state_store_only(
     return None
 
 
-def parse_terminal_answers(
-    stored: Optional[str], questions: List[str]
-) -> Dict[str, str]:
-    """Turn the row's ``terminal_answers`` into ``{question text: answer text}``.
-
-    Three tiers, in order. Never raises: ``None``, ``""``, invalid JSON and
-    unrelated prose all return ``{}``, and any question left unmatched is simply
-    absent from the result (the caller renders the generic fallback text).
-
-    1. **Structured** — the real path. ``json.loads`` the reduced payload and
-       read ``answers[q]`` by exact question text. When the answer is a
-       placeholder (empty, ``(notes only)``, ``(no option selected)``) and
-       ``notes[q]`` carries content, the notes are rendered instead; a
-       placeholder with no notes is dropped, because patching
-       ``✅ (notes only)`` into someone's chat is worse than useless.
-    2. **Prose** — defensive only, for a shape change that stops the payload
-       being JSON. Exact question-text matching against ``"Q"="A"`` pairs.
-       Deliberately *no* positional zip: on real data the pair count disagrees
-       with the question count precisely when the parse is already wrong, so
-       zipping would mis-assign answers rather than degrade cleanly.
-    3. Nothing matched → ``{}``.
-    """
-    if not stored:
-        return {}
-
-    try:
-        data = json.loads(stored)
-    except Exception:  # noqa: BLE001 — not JSON is an expected input here
-        data = None
-
-    if isinstance(data, dict):
-        answers = data.get("answers")
-        notes = data.get("notes")
-        if not isinstance(answers, dict):
-            answers = {}
-        if not isinstance(notes, dict):
-            notes = {}
-        parsed: Dict[str, str] = {}
-        for question in questions:
-            if question not in answers:
-                # ``answers`` can be partial — askUserQuestionTimeout
-                # auto-continues with whatever was selected so far.
-                continue
-            raw = answers[question]
-            value = raw if isinstance(raw, str) else ("" if raw is None else str(raw))
-            if not value.strip() or value in TERMINAL_ANSWER_PLACEHOLDERS:
-                note = notes.get(question)
-                if isinstance(note, str) and note.strip():
-                    parsed[question] = note
-                continue
-            parsed[question] = value
-        return parsed
-
-    pairs = dict(re.findall(r'"([^"]*)"="([^"]*)"', stored))
-    return {q: pairs[q] for q in questions if pairs.get(q)}
-
-
 def _humanize_duration(seconds: float) -> str:
     """Render an escalation delay the way it was written in config.
 
@@ -868,9 +786,10 @@ def _terminal_win(
     The PostToolUse hook writes ``resolved_terminal`` *before* it cancels the
     relay message, so by the time a cancel is observable the row is already
     written and no grace is needed. The grace exists because the cost is
-    asymmetric: a wrongly-negative answer silently leaves a chat unpatched (the
-    G3 failure of 15-07), while a needless second of latency on a genuinely dead
-    group costs nothing — the native UI is live throughout either way.
+    asymmetric: a wrongly-negative answer silently leaves live keyboards in the
+    chats (the G3 failure of 15-07), while a needless second of latency on a
+    genuinely dead group costs nothing — the native UI is live throughout
+    either way.
     """
     deadline = time.time() + max(0.0, grace_seconds)
     while True:
@@ -887,14 +806,15 @@ def _finalize_on_terminal_win(
     groups: Dict[str, List["_ChildRecord"]],
     group_tokens: Dict[str, Optional[str]],
 ) -> None:
-    """The terminal answered first: show every open message what was decided.
+    """The terminal answered first: close every open message.
 
-    Runs on the main thread only. Patches each message with ``✅ <answer>`` and
-    strips its keyboard (``finalize_message`` PATCHes then cancels, in that
-    order), then sweeps still-pending sibling rows to ``resolved_terminal``.
+    Runs on the main thread only. Strips each message's keyboard (cancel only —
+    epic 57: the relay owns all Telegram text, and what was decided is visible
+    in the terminal where it was decided), then sweeps still-pending sibling
+    rows to ``resolved_terminal``.
 
-    Every rung of the ladder leaves the keyboard stripped: a question we cannot
-    match an answer to gets the generic text, and a failed PATCH still cancels.
+    Every rung of the ladder leaves the keyboard stripped, whatever the relay
+    makes of the cancel.
     """
     # Read every row once — the sweep below reuses these.
     rows = {}
@@ -902,35 +822,11 @@ def _finalize_on_terminal_win(
         for rec in records:
             rows[rec.child.request_id] = get_request(rec.child.request_id)
 
-    # PostToolUse only ever flips one row, and not necessarily the child that
-    # detected the terminal state — so scan them all and take the first value.
-    stored = None
-    for records in groups.values():
-        for rec in records:
-            row = rows.get(rec.child.request_id)
-            value = getattr(row, "terminal_answers", None) if row else None
-            if value:
-                stored = value
-                break
-        if stored:
-            break
-
-    question_texts = [
-        (rec.question or {}).get("question", "")
-        for records in groups.values()
-        for rec in records
-    ]
-    answers = parse_terminal_answers(stored, question_texts)
-
     for group_key, records in groups.items():
         token = group_tokens.get(group_key)
         for rec in records:
-            text = answers.get((rec.question or {}).get("question", "")) \
-                or TERMINAL_ANSWER_FALLBACK_TEXT
             try:
-                finalize_message(
-                    rec.message_id, rec.body, text, prefix="✅ ", token=token
-                )
+                remove_inline_buttons(rec.message_id, token=token)
             except Exception as e:  # noqa: BLE001 — a dead chat must not block
                 debug_log(f"Failed to finalize message {rec.message_id}: {e}")
 
@@ -955,18 +851,20 @@ def _finalize_losing_groups(
     winning_key: str,
     answers: Dict[str, str],
 ) -> None:
-    """One group answered in full; show the other one what was decided.
+    """One group answered in full; close the other one's messages.
 
     The winner finalizes itself server-side (``app.py:1203`` strips the whole
     group's keyboards once it completes), so only the loser needs client-side
-    cleanup: each of its messages is PATCHed with the winning answer and then
-    cancelled, including any child that had already been answered — a partially
-    answered losing group must not keep a live keyboard.
+    cleanup: each of its messages is cancelled — keyboard gone, nudges stop —
+    including any child that had already been answered; a partially answered
+    losing group must not keep a live keyboard. The chat text is the relay's
+    alone (epic 57): what was decided is visible in the winning chat, and the
+    losing rows carry the answer for the agent via the state store.
 
     Both groups carry the same questions in the same order, so they are paired
-    **by index**. The answer patched into the chat is the *unannotated* one: the
-    ``(answered by …)`` suffix of brd §5.6 is addressed to the agent, and in the
-    chat it would be redundant and confusing.
+    **by index**. The answer recorded on the losing row is the *unannotated*
+    one: the ``(answered by …)`` suffix of brd §5.6 is addressed to the agent,
+    and annotating it here would read as if the loser had decided.
 
     Every row of the losing group is then marked ``REPLY`` so ``posttool_hook``'s
     pending-request sweep skips it, just like the winner's rows (which the wait
@@ -984,7 +882,7 @@ def _finalize_losing_groups(
         for idx, rec in enumerate(records):
             text = answers.get(winner_texts[idx], "") if idx < len(winner_texts) else ""
             try:
-                finalize_message(rec.message_id, rec.body, text, prefix="✅ ", token=token)
+                remove_inline_buttons(rec.message_id, token=token)
             except Exception as e:  # noqa: BLE001 — a dead chat must not block
                 debug_log(f"Failed to finalize losing message {rec.message_id}: {e}")
             try:
@@ -1357,10 +1255,6 @@ def handle_ask_user_question(
                 ttl_seconds=REQUEST_TTL,
                 role=_role_id,
             )
-            _body = telegram_router.render_question_body(
-                _child, workspace_name, i, len(questions),
-                role_title=_role_title, notes=_notes, banner=_banner,
-            )
             _mid = send_question_message(
                 _child, workspace_name, i, len(questions), grp_id,
                 token=_token, role_title=_role_title, notes=_notes,
@@ -1388,7 +1282,7 @@ def handle_ask_user_question(
                 return None
             _child.telegram_message_id = _mid
             _register_live_row(_child)
-            records.append(_ChildRecord(child=_child, question=q, message_id=_mid, body=_body))
+            records.append(_ChildRecord(child=_child, question=q, message_id=_mid))
         return records
 
     children = _try_send_group(group_id, token, role_title, role_id_for_store, notes)
