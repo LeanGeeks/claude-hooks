@@ -12,7 +12,7 @@ land together, not interleaved half-applied. 58 is taken (retire-and-gc). The tw
 
 | # | Task | Status | Depends on | Notes |
 |---|------|--------|------------|-------|
-| 57-01 | [Relay: escalation banner + answer marker](./57-01-escalation-banner_sonnet.md) | todo | — | Task 56 relay half. `relay-server/` only. |
+| 57-01 | [Relay: escalation banner + answer marker](./57-01-escalation-banner_sonnet.md) | done | — | Task 56 relay half. `relay-server/` only. |
 | 57-02 | [Client: escalated-answer provenance](./57-02-answer-provenance_sonnet.md) | todo | 57-01 | Task 56 client half. Works against an old relay. |
 | 57-03 | [Relay: the answered render composes](./57-03-answered-render_sonnet.md) | todo | — | Task 57 render half. `render.py` + send-time field. |
 | 57-04 | [Relay: eager terminal edit at tap time](./57-04-eager-terminal-edit_opus.md) | todo | 57-03 | Task 57 webhook half. The concurrency-flavoured one. |
@@ -65,3 +65,16 @@ should be on the relay side"; "bundle it, make it a single epic"):
    body, drops the tag, shows no `✅`.
 5. **56's "not changed" list holds**: same-chat escalation still suppressed (51-02),
    the child inherits no nudge ladder, the banner stays on a cancelled copy.
+
+## Log
+
+- **2026-12-07 — 57-01 done.** Relay suite 441 → 457 (+16 in `tests/test_escalation.py`).
+  - Banner derived at send/edit time only (never into `payload_json`); `render_body`,
+    `nudge_text`, sweep untouched; losing-copy cancel edit keeps the banner.
+  - `escalated: True` in both parent-attribution branches; feed key absent for
+    unmarked/old rows. Review PASS (3 LOW): 2 fixed (pytest-asyncio
+    `asyncio_default_fixture_loop_scope` pinned in `pyproject.toml`; `escalated_answer`
+    construction moved after the parent-open check), 1 is this log's own bookkeeping.
+  - Env note: `relay-server/.venv` rebuilt (python 3.14 upgrade had removed 3.12);
+    suite green on the rebuild.
+  - Reports: `agents_output/57-01_{implementation,review,fix}_report.md`.

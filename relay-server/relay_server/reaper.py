@@ -286,6 +286,53 @@ def nudge_text(payload: dict, *, extra: int) -> str:
     return body
 
 
+# The escalated-copy banner (57-01, brd D4). One line prepended to the child's
+# body at escalation-send time — and to the losing copy's cancel edit — and
+# nowhere else: ``render_body`` is shared with nudges and edits and must stay
+# banner-free (P0-4), so the banner is derived fresh from the stored payload on
+# every use and is never persisted into it (no stacking, no double banner).
+_ESC_BANNER_TAIL = (
+    "this is an escalated copy. The original is still live in its own chat;"
+    " the first answer wins, and you can decide instead."
+)
+
+
+def humanize_duration(seconds: int) -> str:
+    """A duration in seconds as a compact human string — ``24h``, ``48h``,
+    ``90m``, ``45s`` — never the raw number (brd D4: ``24h``, never ``86400``).
+
+    Hours win over days on purpose: the banner names the configured
+    ``escalate_after`` the way the operator wrote it, and configured values are
+    hours — ``86400`` reads ``24h``, not ``1d``.
+    """
+    seconds = int(seconds)
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600}h"
+    if seconds % 60 == 0:
+        return f"{seconds // 60}m"
+    return f"{seconds}s"
+
+
+def escalation_banner(payload: dict) -> str:
+    """The one-line banner an escalated copy carries above its copied body.
+
+    The duration is the payload's ``escalate_after_sec`` — the create path
+    stores the request's model dump, so every row that has an ``escalate_at``
+    carries the field; only a corrupt or hand-edited row can lose it, and there
+    the banner degrades to a durationless form rather than invent a number.
+    """
+    try:
+        seconds = int(payload.get("escalate_after_sec") or 0)
+    except (TypeError, ValueError):
+        seconds = 0
+    head = (
+        f"⏳ No answer in {humanize_duration(seconds)}"
+        if seconds > 0
+        else "⏳ No answer in time"
+    )
+    return f"{head} — {_ESC_BANNER_TAIL}"
+
+
 async def delete_nudge(
     conn,  # sqlite3.Connection — typed loosely to avoid a circular import
     backend: TelegramBackend,
@@ -393,6 +440,11 @@ async def cancel_escalated_children(
             # Only edit Telegram messages that were actually sent.
             body = render_body(child_payload, "cancelled")
             if body.strip():
+                # 56 "not changed": the banner stays on a cancelled copy —
+                # the losing edit keeps the line the copy was sent with.
+                # Derived again from the stored payload, so this stays
+                # byte-identical however often it runs (no stacking).
+                body = f"{escalation_banner(child_payload)}\n\n{body}"
                 try:
                     await backend.edit_message(
                         chat_id=int(child["telegram_chat_id"]),
@@ -1177,7 +1229,8 @@ async def _escalation_pass(
 
         # Use render_body on the stored payload — never re-render from a
         # payload that may have changed since send time (task §3).
-        body_text = render_body(payload_for(row), "open")
+        original_payload = payload_for(row)
+        body_text = render_body(original_payload, "open")
         if not body_text.strip():
             logger.warning(
                 "reaper: escalation skipped for message %s (empty body)",
@@ -1185,7 +1238,11 @@ async def _escalation_pass(
             )
             continue
 
-        original_payload = payload_for(row)
+        # D4 (57-01): the copy is self-describing. The banner is prepended
+        # here and only here — render_body is shared with nudges and edits
+        # and stays banner-free (P0-4) — and never stored, so no re-render
+        # of this row can double it.
+        body_text = f"{escalation_banner(original_payload)}\n\n{body_text}"
         keyboard = original_payload.get("keyboard")
         now_child_iso = now_dt.isoformat()
 

@@ -1368,17 +1368,21 @@ def _format_answer_rows(rows: list) -> list[dict[str, Any]]:
         option_idx: int | None = answer.get("option_idx")
         # Human-readable text: button label for taps, reply text otherwise.
         answer_text: str = answer.get("label") or answer.get("text") or ""
-        result.append(
-            {
-                "id": row["id"],
-                "kind": row["kind"],
-                "answer_text": answer_text,
-                "via": via,
-                "option_idx": option_idx,
-                "answered_at": row["answered_at"],
-                "answer_seq": row["answer_seq"],
-            }
-        )
+        entry: dict[str, Any] = {
+            "id": row["id"],
+            "kind": row["kind"],
+            "answer_text": answer_text,
+            "via": via,
+            "option_idx": option_idx,
+            "answered_at": row["answered_at"],
+            "answer_seq": row["answer_seq"],
+        }
+        if answer.get("escalated"):
+            # D5 (57-01): marked copies only — the key stays absent for old
+            # rows and answers on the row itself, so the feed shape is
+            # unchanged in both degradation directions (P0-5).
+            entry["escalated"] = True
+        result.append(entry)
     return result
 
 
@@ -2873,13 +2877,17 @@ async def _apply_text_answer(
     if parent_id is not None:
         parent = await _load_open_message_any(conn, int(parent_id))
         if parent is not None and parent["state"] == "open":
+            # D5 (57-01): the answer was decided on the copy, so the parent's
+            # answer_json carries the escalation marker — the queue can then
+            # show both who it was asked of and who decided (57-02 renders
+            # it). An answer on the parent itself never gets the marker.
             wrote = await _record_answer(
                 conn,
                 waiters,
                 answer_waiters,
                 int(parent["installation_id"]),
                 int(parent["id"]),
-                {"text": text, "via": via},
+                {"text": text, "via": via, "escalated": True},
                 render_dirty=awaits_human(_payload_for(parent), "open"),
             )
             if wrote:
@@ -3004,13 +3012,17 @@ async def _handle_callback_query(
     if parent_id is not None:
         parent = await _load_open_message_any(conn, int(parent_id))
         if parent is not None and parent["state"] == "open":
+            # D5 (57-01): a copy tap is recorded on the parent with the escalation
+            # marker — the shared ``answer`` dict is copied, not mutated, so the
+            # plain branch below stays marker-free.
+            escalated_answer = {**answer, "escalated": True}
             wrote = await _record_answer(
                 conn,
                 waiters,
                 answer_waiters,
                 int(parent["installation_id"]),
                 int(parent["id"]),
-                answer,
+                escalated_answer,
                 render_dirty=awaits_human(_payload_for(parent), "open"),
             )
             if wrote:

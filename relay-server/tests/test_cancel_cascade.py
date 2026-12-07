@@ -12,7 +12,7 @@ import pytest
 from relay_server.app import create_app
 from relay_server.config import RelayConfig, load_config
 from relay_server.db import connect
-from relay_server.reaper import _row_nudge_schedule
+from relay_server.reaper import _row_nudge_schedule, escalation_banner
 from relay_server.render import TAG, TAG_LINE, TELEGRAM_TEXT_LIMIT
 from relay_server.telegram_backend import FakeTelegramBackend, TelegramApiError
 
@@ -94,7 +94,8 @@ async def test_cancel_cascades_to_open_escalated_child(
     assert child["state"] == "cancelled"
     assert child["next_nudge_at"] is None
     calls = _cancel_calls(backend, 5000)
-    assert ("edit_message", 5000, "Q?") in calls  # untagged body, no keyboard
+    # 57-01: the losing copy's edit keeps the banner above the untagged body.
+    assert ("edit_message", 5000, f"{escalation_banner({})}\n\nQ?") in calls
     assert any(c[0] == "edit_message" for c in calls)
     edit = [c for c in backend.calls
             if c.method == "edit_message" and c.kwargs["telegram_message_id"] == 5000]
@@ -158,7 +159,10 @@ async def test_final_text_on_open_row_shown_on_parent_and_child(
     assert json.loads(_row(db_path, pid)["payload_json"])["text"] == clean
     assert json.loads(_row(db_path, cid)["payload_json"])["text"] == clean
     texts = [c.kwargs["text"] for c in backend.calls if c.method == "edit_message"]
-    assert texts.count(clean) == 2
+    # The parent's own cancel edit shows the final text as-is; the losing
+    # copy's edit keeps its banner above the same text (57-01).
+    assert texts.count(clean) == 1
+    assert texts.count(f"{escalation_banner({})}\n\n{clean}") == 1
 
 
 @pytest.mark.asyncio
@@ -360,8 +364,11 @@ async def test_cancel_of_question_without_buttons_reaches_the_escalated_copy(
     )
     assert r.status_code == 200
     assert _row(db_path, cid)["state"] == "cancelled"
-    # The copy is an ordinary message: it is edited, not replied to.
-    assert ("edit_message", 5010, end) in _cancel_calls(backend, 5010)
+    # The copy is an ordinary message: it is edited, not replied to — and the
+    # losing edit keeps the banner (57-01).
+    assert ("edit_message", 5010, f"{escalation_banner({})}\n\n{end}") in _cancel_calls(
+        backend, 5010
+    )
     assert [rp.reply_to_message_id for rp in backend.replies] == [
         backend.sent[-1].message_id
     ]
