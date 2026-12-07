@@ -183,6 +183,16 @@ it so the next wrong-looking effort level is diagnosed in seconds.
   turns in the session sampled). The cache cell falls back to `idle <age>` there. If z.ai
   documents a cache lifetime, a provider-keyed default would turn that into a real
   `warm`/`cold` reading — but it needs a documented number, not a guess.
+  **Measured on 2026-12-05** with `cache-probe` ([guide](cache-probe.md)), 91 sessions,
+  since z.ai documents no lifetime: the number in the payload is the number on the wire
+  (0 disagreements in 26,468 requests over 7 days, subagents' included), and what the
+  provider does with it is per model and per hour. `zai-glm-5.4` was never cold before 11
+  minutes, warm after 30 minutes in one window and gone in 11 in another, alive in 5 of 24
+  after 55 minutes and in none of 16 after 65; `zai-glm-5.3` was still warm at 25 minutes
+  in every probe and at 52 in real sessions. The 1-hour TTL is ignored by z.ai —
+  the same result straight to `api.z.ai` as through the router. Retention is not a timer,
+  so a provider-keyed default can be honest only as "dependable for N minutes", never as
+  a countdown.
 - **Global-scope cache entries.** `rL({scope, ttl})` can emit `scope: "global"` alongside
   the TTL, behind beta `prompt-caching-scope-2026-01-05`. If that means a prefix shared
   across sessions or agents, it changes what "this agent's cache" even means. Unread.

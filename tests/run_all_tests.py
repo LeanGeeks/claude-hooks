@@ -55,6 +55,7 @@ TEST_MODULES = {
     "unit_reply_injector": "test_unit_reply_injector",
     "unit_amux_spawn": "test_unit_amux_spawn",
     "unit_measurement_helpers": "test_unit_measurement_helpers",
+    "unit_cache_probe": "test_unit_cache_probe",
     "unit_epic_driver": "test_unit_epic_driver",
     "unit_context_mcp": "test_unit_context_mcp",
     "unit_spawn_producer": "test_unit_spawn_producer",
