@@ -347,6 +347,23 @@ every invocation. No restart of Claude Code is needed after binding.
 
 ---
 
+## Usage store (epic 55)
+
+Two bearer-authenticated endpoints store meter samples and per-bucket token counts pushed by
+`claude-limits` (schema v7: `usage_samples`, `usage_buckets`, `usage_counter`).
+
+- `POST /v1/usage/batch` takes `{"schema": 1, "machine", "samples": [...], "buckets": [...]}` (at most 2000
+  samples and 5000 buckets). Unknown fields are rejected with 422: the relay enforces the privacy allowlist
+  (no content, paths or tokens). Writes are idempotent: a replayed sample is counted as a duplicate, and a
+  bucket whose values equal the stored row is `unchanged`. Only new or changed rows take a new `seq`.
+  Returns `accepted_samples`, `duplicate_samples`, `upserted_buckets`, `unchanged_buckets` and `seq`.
+- `GET /v1/usage/export?after_seq=N&limit=M` returns rows with `seq > N` from both tables, ordered by `seq`
+  (`limit` defaults to 5000, capped at 20000), plus `next_seq` and `more`. Each row carries
+  `installation_id` and `installation_label`.
+
+**Scope rule.** The export covers the caller's installation and every installation with the same non-null
+`bound_user_id`. An unbound installation sees only its own rows, and one user never sees another user's.
+
 ## Troubleshooting
 
 **Hook output says "Telegram disabled"** — The config file is missing or

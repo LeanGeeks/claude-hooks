@@ -35,6 +35,7 @@ os.environ.setdefault("CLAUDE_PERMISSION_ARCHIVE_FILE", str(_tmp_store / "permis
 os.environ.setdefault("CLAUDE_MANUAL_CONFIRM_LOG", str(_tmp_store / "bash_manual_confirm.log"))
 # The epic driver's runtime state root (epic 50): never ~/.local/state/epic-driver.
 os.environ.setdefault("EPIC_DRIVER_STATE_ROOT", str(_tmp_store / "epic-driver"))
+os.environ.setdefault("CLAUDE_LIMITS_STATE_DIR", str(_tmp_store / "claude-limits"))
 os.environ.setdefault("CLAUDE_INSTALL_NO_EXTERNAL", "1")
 
 # Test modules
@@ -43,6 +44,7 @@ TEST_MODULES = {
     "unit_python_compat": "test_unit_python_compat",
     "installer_migration": "test_installer_migration",
     "installer_agent_rows": "test_installer_agent_rows",
+    "installer_limits": "test_installer_limits",
     "unit_decision": "test_unit_decision_mapper",
     "unit_state": "test_unit_state_store",
     "unit_whitelist": "test_unit_whitelist",
@@ -82,6 +84,8 @@ TEST_MODULES = {
     "unit_terminal_answers": "test_unit_terminal_answers",
     "unit_claude_roles": "test_unit_claude_roles",
     "unit_questions_diagnostics": "test_unit_questions_diagnostics",
+    "unit_limits_lib": "test_unit_limits_lib",
+    "unit_limits_report": "test_unit_limits_report",
     "unit_logging": "test_logging_verification",
     "integration_pretool": "test_integration_pretool",
     "integration_permission": "test_integration_permission_request",

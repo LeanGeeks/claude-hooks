@@ -71,6 +71,12 @@ from .telegram_backend import (
     is_not_modified as _is_not_modified,
 )
 from .tokens import hash_token
+from .usage import (
+    EXPORT_DEFAULT_LIMIT,
+    UsageBatchRequest,
+    export_rows,
+    write_batch,
+)
 from .waiters import ConditionWaiterRegistry, WaiterRegistry
 
 # Binding code TTL in minutes.
@@ -1189,6 +1195,35 @@ def create_app(
             # Spurious wake or still open; tell client to retry.
             return Response(status_code=204)
         return JSONResponse(terminal.model_dump(exclude_none=True))
+
+    # ---- Usage store (epic 55) ---------------------------------------------
+
+    @app.post("/v1/usage/batch")
+    async def post_usage_batch(
+        request: Request,
+        body: UsageBatchRequest,
+        installation=Depends(require_installation),
+    ) -> JSONResponse:
+        """Idempotent ingest of usage samples and per-bucket token counts."""
+        conn: sqlite3.Connection = request.app.state.db
+        installation_id: int = installation["id"]
+        result = await run_in_thread(write_batch, conn, installation_id, body)
+        return JSONResponse(result)
+
+    @app.get("/v1/usage/export")
+    async def get_usage_export(
+        request: Request,
+        after_seq: int = 0,
+        limit: int = EXPORT_DEFAULT_LIMIT,
+        installation=Depends(require_installation),
+    ) -> JSONResponse:
+        """Rows with seq > after_seq for the caller's user (see usage.py)."""
+        conn: sqlite3.Connection = request.app.state.db
+        installation_id: int = installation["id"]
+        result = await run_in_thread(
+            export_rows, conn, installation_id, after_seq, limit
+        )
+        return JSONResponse(result)
 
     # ---- Answer feed -------------------------------------------------------
 

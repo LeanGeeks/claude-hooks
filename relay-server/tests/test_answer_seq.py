@@ -350,7 +350,7 @@ def test_v5_migrates_to_v6_and_backfills_in_answered_order(tmp_path: Path) -> No
     _build_v5_db(p)
     conn = connect(p)
     init_schema(conn)
-    assert get_schema_version(conn) == 6 == SCHEMA_VERSION
+    assert get_schema_version(conn) == 7 == SCHEMA_VERSION
     rows = conn.execute(
         "SELECT id, answer_seq FROM messages ORDER BY id"
     ).fetchall()

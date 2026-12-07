@@ -1527,6 +1527,13 @@ def main():
             print(f"[CC_STATUS_DEBUG] env: {env}", file=sys.stderr)
 
         write_session_effort_state(status_input)
+        if env.provider == "claude" and env.billing == "subscription":
+            try:
+                import limits_sampler  # absent unless the `limits` feature installed it
+            except Exception:
+                limits_sampler = None
+            if limits_sampler is not None:
+                limits_sampler.observe(status_input, env.provider, env.billing)
         maybe_write_diagnostic(status_input, env)
         print(render_status_line(status_input, env))
     except Exception as exc:

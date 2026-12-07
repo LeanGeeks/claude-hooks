@@ -3282,9 +3282,9 @@ class TestSelectorDependencies(InstallerTestBase):
         """
         Cannot toggle a sub-option when its parent feature is Skip.
         """
-        # Feature 10 = questions (after keep-awake was added at 6), default =
-        # Skip (D14), so it starts Skip. Try to toggle 10a directly.
-        result = run_selector(self.tmp_home, keystrokes="10a\nq\n")
+        # Feature 11 = questions (after keep-awake was added at 6, and limits at
+        # 10), default = Skip (D14), so it starts Skip. Try to toggle 11a directly.
+        result = run_selector(self.tmp_home, keystrokes="11a\nq\n")
         output = result.stdout + result.stderr
         self.assertIn(
             "Enable", output,
@@ -5461,6 +5461,8 @@ class TestEpicDriverFeature(InstallerTestBase):
             ("FEATURES=(\n    statusline\n", "FEATURES=(\n"),
             ("    epic-driver\n)", "    epic-driver\n    statusline\n)"),
             ('{ echo "amux statusline keep-awake questions"; }', '{ echo "amux keep-awake questions"; }'),
+            # limits (epic 55) also requires statusline and sits before epic-driver
+            ('feature_limits_requires()   { echo "statusline"; }', 'feature_limits_requires()   { echo ""; }'),
         ]:
             self.assertIn(old, text)
             text = text.replace(old, new, 1)

@@ -87,7 +87,7 @@ from the repo, so the user's hooks really are broken on disk.
 
 ## Feature inventory
 
-Twelve features, in registry (execution) order. The registry order matters:
+Thirteen features, in registry (execution) order. The registry order matters:
 `profiles` precedes `amux` because `amux-spawn.bash` sources
 `claude-profiles.bash`.
 
@@ -102,6 +102,7 @@ Twelve features, in registry (execution) order. The registry order matters:
 | `permissions-allowlist` | Global permissions allowlist (union or overwrite mode) | install | — | — |
 | `context-mcp` | MCP: context-usage (registers `uv --script` MCP server) | install | `~/.claude.json` | `uv` on PATH |
 | `claude-history` | `claude-history` diagnostic tool | install | `~/.local/bin/claude-history` | — |
+| `limits` | Plan-limits tracking (meter + token usage → relay); see [limits-tracking.md](limits-tracking.md) | install | `~/.local/bin/claude-limits`; runtime data in `~/.local/state/claude-limits/` | `statusline` |
 | `questions` | Async questions (queue + listener + MCP server) | **skip** | `~/.local/bin/{claude-questions,questions-listen}`, systemd unit file | `telegram` |
 | `daily-review` | Daily permission review (cron launcher) | **skip** | — | `amux` |
 | `epic-driver` | Epic driver (unattended step-ledger runner) | **skip** | `~/.local/bin/epic-driver`, three systemd unit files (none enabled) | `amux`, `statusline`, `keep-awake`, `questions` |
@@ -204,6 +205,25 @@ to install.
 **`claude-history`**
 - `~/.claude/shell/claude-history` script
 - `~/.local/bin/claude-history` symlink
+
+**`limits`**
+- Hook modules `limits_lib.py` and `limits_report.py` to `~/.claude/hooks/`
+  (both owned by `limits` alone)
+- `~/.claude/statusline/limits_sampler.py` — the meter sampler. The installed
+  `statusline.py` imports it if it is there; it is active at that location only
+- `~/.claude/bin/claude-limits` — the CLI
+- `~/.local/bin/claude-limits` symlink, under the same rule as `claude-history`:
+  only when `~/.local/bin` exists and is on `PATH`
+- Runtime data lives in `~/.local/state/claude-limits/` and is never created or
+  removed by the installer. Install makes no network call and runs no sync; the
+  first status-line refresh afterwards starts one
+- Requires `statusline`. An unmet requirement is promoted, as for every feature:
+  `--only limits` installs `statusline` too ("Promoted prerequisite")
+- Uninstall removes the sampler, the CLI, the symlink and (by refcount) the two
+  modules, leaves `~/.local/state/claude-limits/`, and says so
+- A manifest recorded before this feature existed lists it as newly offered under
+  `--yes` and does not install it; add it with `./install.sh --yes --with limits`
+- Operator guide: [limits-tracking.md](limits-tracking.md)
 
 **`questions`**
 - Hook modules to `~/.claude/hooks/`
@@ -454,6 +474,7 @@ via the `--uninstall` flag:
 
 **What uninstall deliberately never removes:**
 - `~/.local/state/epic-driver/` — the epic driver's run state
+- `~/.local/state/claude-limits/` — collected meter samples, token buckets and the report mirror
 - `~/.claude/profiles.toml` — holds API tokens and the user's profile definitions
 - `~/.claude/projects/` — Claude Code's own per-project session storage
 - `~/.claude/history.jsonl` — Claude Code's command history

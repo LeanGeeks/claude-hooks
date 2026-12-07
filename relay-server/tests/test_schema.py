@@ -186,10 +186,10 @@ def test_v3_version_stamp(tmp_path: Path) -> None:
     from relay_server.db import SCHEMA_VERSION
     conn = connect(tmp_path / "fresh.db")
     init_schema(conn)
-    # Schema version 6 is epic 51 (answer_seq); 5 was epic 23-02 (nudge + escalation
+    # Schema version 7 is epic 55 (usage store); 6 is epic 51 (answer_seq); 5 was epic 23-02 (nudge + escalation
     # columns).  Version 4 was the messages_answer_feed index from 23-01.
-    assert get_schema_version(conn) == 6
-    assert SCHEMA_VERSION == 6
+    assert get_schema_version(conn) == 7
+    assert SCHEMA_VERSION == 7
 
 
 def _build_v2_db(path: Path) -> sqlite3.Connection:
@@ -266,7 +266,7 @@ def test_v2_migrates_to_v3_schema(tmp_path: Path) -> None:
     conn = connect(db_path)
     init_schema(conn)
 
-    assert get_schema_version(conn) == 6
+    assert get_schema_version(conn) == 7
     assert "recipients" in _get_tables(conn)
     cols = _get_columns(conn, "messages")
     assert "nudge_count" in cols

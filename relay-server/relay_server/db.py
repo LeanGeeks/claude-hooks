@@ -15,7 +15,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -114,6 +114,35 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     created_at       TIMESTAMP NOT NULL,
     PRIMARY KEY (installation_id, key)
 );
+
+-- Epic 55: usage store (schema v7). seq is allocated from usage_counter.
+CREATE TABLE IF NOT EXISTS usage_counter (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
+
+INSERT OR IGNORE INTO usage_counter(id, seq) VALUES (1, 0);
+
+CREATE TABLE IF NOT EXISTS usage_samples (
+  installation_id INTEGER NOT NULL REFERENCES installations(id),
+  sample_id TEXT NOT NULL, machine TEXT NOT NULL, account TEXT NOT NULL,
+  observed_at TEXT NOT NULL, session_key TEXT NOT NULL,
+  fresh INTEGER NOT NULL, changed INTEGER NOT NULL,
+  five_hour_pct REAL, five_hour_resets_at INTEGER, seven_day_pct REAL, seven_day_resets_at INTEGER,
+  cc_version TEXT, received_at TEXT NOT NULL, seq INTEGER NOT NULL,
+  PRIMARY KEY (installation_id, sample_id));
+
+CREATE INDEX IF NOT EXISTS usage_samples_seq ON usage_samples(seq);
+
+CREATE TABLE IF NOT EXISTS usage_buckets (
+  installation_id INTEGER NOT NULL REFERENCES installations(id),
+  machine TEXT NOT NULL, account TEXT NOT NULL, bucket_start TEXT NOT NULL,
+  model TEXT NOT NULL, kind TEXT NOT NULL, variant TEXT NOT NULL,
+  project TEXT NOT NULL, entrypoint TEXT NOT NULL,
+  messages INTEGER NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL,
+  cache_read INTEGER NOT NULL, cache_write_5m INTEGER NOT NULL, cache_write_1h INTEGER NOT NULL,
+  cache_write_other INTEGER NOT NULL, web_searches INTEGER NOT NULL,
+  updated_at TEXT NOT NULL, seq INTEGER NOT NULL,
+  PRIMARY KEY (installation_id, machine, account, bucket_start, model, kind, variant, project, entrypoint));
+
+CREATE INDEX IF NOT EXISTS usage_buckets_seq ON usage_buckets(seq);
 """
 
 # Per-version migration SQL applied in ascending order when bringing an
@@ -217,6 +246,14 @@ MIGRATIONS: dict[int, list[str]] = {
            WHERE id = NEW.id;
         END;
         """,
+    ],
+    7: [
+        'CREATE TABLE IF NOT EXISTS usage_counter (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL)',
+        'INSERT OR IGNORE INTO usage_counter(id, seq) VALUES (1, 0)',
+        'CREATE TABLE IF NOT EXISTS usage_samples (\n  installation_id INTEGER NOT NULL REFERENCES installations(id),\n  sample_id TEXT NOT NULL, machine TEXT NOT NULL, account TEXT NOT NULL,\n  observed_at TEXT NOT NULL, session_key TEXT NOT NULL,\n  fresh INTEGER NOT NULL, changed INTEGER NOT NULL,\n  five_hour_pct REAL, five_hour_resets_at INTEGER, seven_day_pct REAL, seven_day_resets_at INTEGER,\n  cc_version TEXT, received_at TEXT NOT NULL, seq INTEGER NOT NULL,\n  PRIMARY KEY (installation_id, sample_id))',
+        'CREATE INDEX IF NOT EXISTS usage_samples_seq ON usage_samples(seq)',
+        'CREATE TABLE IF NOT EXISTS usage_buckets (\n  installation_id INTEGER NOT NULL REFERENCES installations(id),\n  machine TEXT NOT NULL, account TEXT NOT NULL, bucket_start TEXT NOT NULL,\n  model TEXT NOT NULL, kind TEXT NOT NULL, variant TEXT NOT NULL,\n  project TEXT NOT NULL, entrypoint TEXT NOT NULL,\n  messages INTEGER NOT NULL, input INTEGER NOT NULL, output INTEGER NOT NULL,\n  cache_read INTEGER NOT NULL, cache_write_5m INTEGER NOT NULL, cache_write_1h INTEGER NOT NULL,\n  cache_write_other INTEGER NOT NULL, web_searches INTEGER NOT NULL,\n  updated_at TEXT NOT NULL, seq INTEGER NOT NULL,\n  PRIMARY KEY (installation_id, machine, account, bucket_start, model, kind, variant, project, entrypoint))',
+        'CREATE INDEX IF NOT EXISTS usage_buckets_seq ON usage_buckets(seq)',
     ],
 }
 
