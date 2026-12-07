@@ -19,6 +19,7 @@ land together, not interleaved half-applied. 58 is taken (retire-and-gc). The tw
 | 57-05 | [Clients stop authoring terminal text](./57-05-clients-stop-text-edits_sonnet.md) | done | 57-04 | Listener + router + MCP. Required with 57-04, not a follow-up. |
 | 57-06 | [Deploy the relay, install on h02](./57-06-deploy-relay-h02.md) | done | 57-01..57-05 | **Orchestrator.** Relay redeploy needs operator consent (3 users). |
 | 57-07 | [Listener rollout, other machines](./57-07-other-machines_human.md) | todo | 57-06 | **human** (operator). Release notes incl. amux-gc coupling. Awaiting operator rollout; material below. |
+| 57-08 | [Relay: terminal feedback for the force-reply arm](./57-08-force-reply-confirmation_sonnet.md) | done | 57-04 | Follow-up defect (operator report 2026-12-07): no-buttons questions get no terminal feedback — Telegram refuses every edit of force-reply-sent messages. Confirmation reply instead. |
 
 ## Phase 0 — decisions locked before any task agent
 
@@ -198,3 +199,26 @@ should be on the relay side"; "bundle it, make it a single epic"):
      where an answer exists relay-side).
   Done-when per task file: every listener machine reports the new version live (an
   answered test message per machine shows body + marker within seconds).
+- **2026-12-07 — 57-08 cut and done** (follow-up defect, operator report: force-reply
+  arm has no terminal feedback — relay 10124/Q-669 evidence; the 57-04 review's
+  accepted-LOW had seen the doomed calls but not the missing-feedback consequence).
+  Relay suite 492 → 499 (+6 new, 1 reworked pin of the removed doomed behavior).
+  - Answered no-buttons questions (the force_reply class — `render.is_force_reply_row`
+    mirrors the send-time markup decision) now get the 57-03 compose as a confirmation
+    REPLY (send_reply quoting the original) instead of an edit Telegram always refuses.
+    One shared id-guarded `send_answered_confirmation` serves the eager path and the
+    sweep; `confirmed_reply_msg_id` recorded in the payload accept-then-record (the
+    only reachable partial state is settled); a pre-send DB re-read inside the helper
+    closes the stale-snapshot double-send window (review fix, falsified).
+  - **Invariant 3's letter is now "one editMessageText or one confirmation send" per
+    answer** — the budget's spirit (one terminal Telegram write per answer) unchanged.
+    Documented in `_record_answer`'s history comment and the helper docstrings.
+  - **Accepted trade (review):** the sweep clears the flag even when its own send
+    fails (its existing best-effort posture; feedback lost only on a double transient
+    failure). Residual documented hole: process death in the one statement between
+    send-accept and id-record can double-send once — same at-least-once class as the
+    relay's other sends.
+  - **Backfill (orchestrator's deploy-time one-off):** 10124's manual confirmation is
+    telegram msg 11974 — record `confirmed_reply_msg_id=11974` and clear the flag; 8826
+    (2026-11-15) optional.
+  - Reports: `agents_output/57-08_{implementation,review,fix}_report.md`.

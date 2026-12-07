@@ -1297,11 +1297,13 @@ async def test_record_answer_hole_button_tap_is_swept(nudge_app) -> None:
 
 
 @pytest.mark.asyncio
-async def test_record_answer_hole_plain_text_reply_is_swept(nudge_app) -> None:
+async def test_record_answer_hole_plain_text_reply_is_confirmed(nudge_app) -> None:
     """The same door with the one body Telegram refuses to edit: a question
-    with no buttons goes out with the force_reply prompt, so the eager edit
-    cannot land. The flag stays set — the net's reason to exist — and the
-    sweep retries the compose and clears it."""
+    with no buttons goes out with the force_reply prompt, so no edit can ever
+    land on it. Since 57-08 the eager write for this class is the confirmation
+    *reply* — 57-03's compose sent under the original inside the webhook
+    request, the id recorded and the flag cleared on accept — so the sweep
+    finds the row settled and only takes the nudge with it."""
     ctx = nudge_app
     _set_recipient(ctx.db, ctx.chat_id, nudge_enabled=True)
     mid = await _create(
@@ -1317,19 +1319,28 @@ async def test_record_answer_hole_plain_text_reply_is_swept(nudge_app) -> None:
 
     row = _row(ctx.db, mid)
     assert row["state"] == "answered"
-    # The eager edit was attempted (recorded) and refused — "message can't be
-    # edited" — so the flag it leaves is the sweep's to clear.
-    assert row["render_dirty"] == 1
-    edits = _edits(ctx.backend)
-    assert len(edits) == 1
-    assert edits[0].kwargs["text"] == "What should I name it?\n\n✍️ call it foo"
-    assert TAG not in edits[0].kwargs["text"]
+    # The doomed edit is skipped entirely — the confirmation reply replaced
+    # it (57-08) — and its accept cleared the flag inside the webhook request.
+    assert row["render_dirty"] == 0
+    assert _edits(ctx.backend) == []
+    replies = _replies(ctx.backend)
+    assert len(replies) == 1
+    assert replies[0].kwargs["text"] == "What should I name it?\n\n✍️ call it foo"
+    assert replies[0].kwargs["reply_to_message_id"] == tg_id
+    assert TAG not in replies[0].kwargs["text"]
+    # The confirmation's telegram id is recorded in the payload, and it is
+    # the id the send returned.
+    assert (
+        json.loads(row["payload_json"])["confirmed_reply_msg_id"]
+        == ctx.backend.replies[0].message_id
+    )
 
     await reaper_tick(ctx.db, ctx.backend, ctx.waiters, ctx.config)
 
-    edits = _edits(ctx.backend)
-    assert len(edits) == 2
-    assert edits[1].kwargs["text"] == edits[0].kwargs["text"]
+    # The sweep finds nothing to write — the flag is clear and a confirmation
+    # is recorded — so the tick's only Telegram call is the nudge delete.
+    assert len(_replies(ctx.backend)) == 1
+    assert _edits(ctx.backend) == []
     assert [c.kwargs["telegram_message_id"] for c in _deletes(ctx.backend)] == [7272]
     row = _row(ctx.db, mid)
     assert row["render_dirty"] == 0

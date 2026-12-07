@@ -41,6 +41,7 @@ from .reaper import (
     next_nudge_due,
     reaper_loop,
     recipient_windows,
+    send_answered_confirmation,
 )
 from .models import (
     NEVER_EXPIRES,
@@ -57,6 +58,7 @@ from .render import (
     _REPLY_PREFIX,
     _SELECTED_PREFIX,
     awaits_human,
+    is_force_reply_row,
     payload_for as _payload_for,
     render_body,
     render_body_row,
@@ -1533,10 +1535,12 @@ async def _record_answer(
     second of the flip to finalize the chat — 57-05 removes that PATCH, so
     without an eager edit every ✅ and button strip would wait on the sweep's
     30 s cadence. The eager edit *is* the mechanism now and the sweep is the
-    net; the budget is unchanged — one ``editMessageText`` per answered message
-    (state.md invariant 3), the eager edit replacing the listener's PATCH and
-    the router's compose+edit rather than adding to them. Do not remove it
-    again.
+    net; the budget is unchanged in spirit — one terminal Telegram write per
+    answered message (state.md invariant 3; since 57-08 its letter is one
+    ``editMessageText`` **or**, for a force-reply-sent message that refuses
+    every edit, one confirmation send), the eager write replacing the
+    listener's PATCH and the router's compose+edit rather than adding to
+    them. Do not remove it again.
 
     ``answer_waiters`` is the installation-keyed registry for GET /v1/answers
     long-pollers.  Woken here (same site as the message-level wake) so the feed
@@ -1573,23 +1577,37 @@ async def _eager_terminal_edit(
     backend: TelegramBackend,
     message_id: int,
 ) -> None:
-    """The eager terminal edit (epic 57, architecture §3 / P0-3).
+    """The eager terminal write (epic 57, architecture §3 / P0-3; 57-08).
 
     Called by every webhook path right after ``_record_answer`` returns True —
     typed reply and button tap, direct and parent-attributed (``message_id`` is
     the row that was *answered*, i.e. the parent for a tap on an escalated
-    copy, so the edit lands on the parent's chat message). One
-    ``editMessageText`` with the 57-03 compose and ``keyboard=None``, inside
-    the webhook request itself: the ✅ and the vanishing button strip are
-    relay-side and prompt (D3), with no dependency on any client machine being
-    awake.
+    copy, so the write lands on the parent's chat message). Inside the webhook
+    request itself: the ✅ and the vanishing button strip are relay-side and
+    prompt (D3), with no dependency on any client machine being awake.
+
+    Two arms, on the same 57-03 compose (:func:`render.render_body_row`):
+
+    * **keyboard rows** — one ``editMessageText`` with ``keyboard=None``, as
+      57-04 shipped it, byte-identically;
+    * **force-reply rows** (:func:`render.is_force_reply_row` — a no-buttons
+      question) — no edit at all, because Telegram refuses *every* edit of a
+      message sent under the force_reply prompt
+      (:func:`telegram_backend.is_not_editable`); 57-04's edit here burned
+      itself on that refusal and left the row answered but visibly stale
+      (operator report 2026-12-07, live row 10124). The same compose goes out
+      as a confirmation **reply** under the original message instead, through
+      the shared, id-guarded :func:`reaper.send_answered_confirmation`. The
+      send replaces the refused edit, so the budget of state.md invariant 3
+      keeps its spirit — one terminal Telegram write per answer; its letter
+      becomes "one edit **or** one confirmation send".
 
     Needs-edit predicate (architecture §3): the row carried a keyboard **or**
     ``render_dirty`` was set. Ack-notifications are ``kind="notification"`` →
     ``awaits_human`` false → never ``render_dirty``, but their keyboard must
     go; an untagged, keyboard-less row (an idle notification answered by text)
-    needs no edit at all and gets none — the sweep's own predicate, so the two
-    never disagree.
+    needs no write at all and gets none — the sweep's own predicate, so the
+    two never disagree.
 
     The row is re-read *after* the flip: the compose is a pure function of the
     row's ``answer_json`` + terminal state, which only exist once
@@ -1597,16 +1615,20 @@ async def _eager_terminal_edit(
     the cancel path uses — a pre-flip row would render the tag straight back
     on).
 
-    Failure containment: the answer is already durable, so a failed edit never
-    fails the webhook answer or the toast that follows it. On any rejection
-    other than ``is_not_modified`` — the *expected* outcome of a race with the
-    sweep or a client PATCH (architecture §7) — ``render_dirty`` stays set for
-    the reaper's cleanup sweep to retry, *when the row carried the flag*;
-    keyboard-only rows (ack-notifications) have none, so a rejected eager edit
-    leaves them no retry net — the keyboard simply persists, accepted
-    (pre-57-04 that class got no terminal edit at all). On accept
+    Failure containment: the answer is already durable, so a failed write never
+    fails the webhook answer or the toast that follows it. On any edit
+    rejection other than ``is_not_modified`` — the *expected* outcome of a
+    race with the sweep or a client PATCH (architecture §7) — ``render_dirty``
+    stays set for the reaper's cleanup sweep to retry, *when the row carried
+    the flag*; keyboard-only rows (ack-notifications) have none, so a rejected
+    eager edit leaves them no retry net — the keyboard simply persists,
+    accepted (pre-57-04 that class got no terminal edit at all). On accept
     (``is_not_modified`` included) the flag is cleared, by whoever edited
-    last-successfully.
+    last-successfully. A failed confirmation send is contained the same way:
+    the flag stays and the sweep re-sends — guarded by the recorded
+    confirmation id, so a send that landed but whose flag clear failed is
+    never duplicated (``send_answered_confirmation``'s docstring carries the
+    full accept-then-record argument).
     """
     fresh = await _load_open_message_any(conn, message_id)
     if fresh is None:
@@ -1615,40 +1637,62 @@ async def _eager_terminal_edit(
     if not dirty and not _payload_keyboard_for(fresh):
         return
 
-    # A row with no readable body gets no edit — an empty ``editMessageText``
+    # A row with no readable body gets no write — an empty ``editMessageText``
     # is a guaranteed Telegram rejection (the sweep's rule; the net clears the
     # flag for such a row itself).
     body = render_body_row(fresh)
     if not body.strip():
         return
 
-    try:
-        await backend.edit_message(
-            chat_id=int(fresh["telegram_chat_id"]),
-            telegram_message_id=int(fresh["telegram_message_id"]),
-            text=body,
-            keyboard=None,
+    if is_force_reply_row(fresh):
+        # 57-08: this message went out under the force_reply prompt (no
+        # buttons, free text wanted) and Telegram refuses every edit of it —
+        # the keyboard arm's editMessageText would be refused, the flag
+        # would stay, and the sweep's retry would be refused in turn (live
+        # row 10124: answered, ``#unanswered`` forever). The class is
+        # knowable from the row before any Telegram call — no keyboard in
+        # the payload — so the doomed edit is skipped entirely and the same
+        # compose ships as a confirmation REPLY under the original. The send
+        # replaces the refused edit: one terminal Telegram write per answer
+        # still holds (invariant 3's letter is now "one edit or one
+        # confirmation send").
+        outcome = await send_answered_confirmation(
+            conn, backend, row=fresh, text=body, message_id=message_id
         )
-    except TelegramApiError as exc:
-        if not _is_not_modified(exc):
+        if outcome not in ("sent", "already"):
+            # Refused send → the flag stays and the sweep re-sends, the same
+            # containment as a refused edit. "already" is the accept-then-
+            # clear-failed window's settled state — nothing to send, fall
+            # through to the flag clear.
+            return
+    else:
+        try:
+            await backend.edit_message(
+                chat_id=int(fresh["telegram_chat_id"]),
+                telegram_message_id=int(fresh["telegram_message_id"]),
+                text=body,
+                keyboard=None,
+            )
+        except TelegramApiError as exc:
+            if not _is_not_modified(exc):
+                logger.warning(
+                    "eager terminal edit failed for message %s (%s)"
+                    " (render_dirty left for the sweep)",
+                    message_id,
+                    exc.description,
+                )
+                return
+            # ``is_not_modified``: the message already reads exactly this way —
+            # a race's expected outcome, counted as accepted. Fall through to the
+            # flag clear.
+        except Exception:  # noqa: BLE001
             logger.warning(
-                "eager terminal edit failed for message %s (%s)"
+                "eager terminal edit failed for message %s"
                 " (render_dirty left for the sweep)",
                 message_id,
-                exc.description,
+                exc_info=True,
             )
             return
-        # ``is_not_modified``: the message already reads exactly this way —
-        # a race's expected outcome, counted as accepted. Fall through to the
-        # flag clear.
-    except Exception:  # noqa: BLE001
-        logger.warning(
-            "eager terminal edit failed for message %s"
-            " (render_dirty left for the sweep)",
-            message_id,
-            exc_info=True,
-        )
-        return
 
     if not dirty:
         # A keyboard-only row (an ack-notification) had no flag to clear.

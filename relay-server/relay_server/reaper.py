@@ -76,7 +76,15 @@ from .availability import (
 from .config import RelayConfig
 from .db import RecipientRow, load_recipient, run_in_thread
 from .models import NEVER_EXPIRES
-from .render import TAG, awaits_human, payload_for, render_body, render_body_row, strip_tag
+from .render import (
+    TAG,
+    awaits_human,
+    is_force_reply_row,
+    payload_for,
+    render_body,
+    render_body_row,
+    strip_tag,
+)
 from .telegram_backend import (
     TelegramApiError,
     TelegramBackend,
@@ -377,6 +385,162 @@ async def delete_nudge(
             "failed to clear nudge id for message %s (will retry next tick)",
             message_id,
         )
+
+
+# --------------------------------------------------------------------------- #
+# 57-08 — the force-reply confirmation, shared with ``app.py``. The eager       #
+# terminal write (``_eager_terminal_edit``) and this module's cleanup sweep     #
+# both ship the terminal write for a force-reply-class answered row through     #
+# :func:`send_answered_confirmation`, so the two cannot drift (invariant 1:     #
+# byte-identical compose, one guarded send). These live here because ``app.py`` #
+# already imports this module; the reverse import would be a cycle.            #
+# --------------------------------------------------------------------------- #
+
+# The payload key holding the telegram message id of the confirmation reply
+# sent for an answered force-reply-class row. It lives in ``payload_json``
+# (no schema change, P0-5) and is recorded BEFORE ``render_dirty`` is cleared:
+# a tick that finds the flag still set with an id present knows the send
+# already landed and clears the flag without re-sending.
+CONFIRMED_REPLY_KEY = "confirmed_reply_msg_id"
+
+
+def confirmed_reply_msg_id(row) -> int | None:  # noqa: ANN001
+    """The confirmation id recorded on *row*, or None when none is recorded."""
+    value = payload_for(row).get(CONFIRMED_REPLY_KEY)
+    return value if isinstance(value, int) and value > 0 else None
+
+
+async def send_answered_confirmation(
+    conn,  # sqlite3.Connection — typed loosely to avoid a circular import
+    backend: TelegramBackend,
+    *,
+    row,  # sqlite3.Row — the answered row, read after the state flip
+    text: str,
+    message_id: int,
+) -> str:
+    """The terminal write for a force-reply-class answered row (57-08).
+
+    Telegram refuses every ``editMessageText`` of a message it sent under the
+    force_reply prompt (:func:`telegram_backend.is_not_editable`) — a
+    no-buttons question is exactly that, so the eager terminal edit burned
+    itself against the refusal, left ``render_dirty`` standing, and the
+    sweep's retry was refused in turn: the row sat answered while the chat
+    kept ``#unanswered`` forever (operator report 2026-12-07, live row 10124).
+    Instead, the answered compose — 57-03's body + ``✍️``/``✅`` line +
+    provenance, composed by the caller through :func:`render.render_body_row`
+    so every path ships byte-identical text (invariant 1) — is *sent* as a
+    reply under the original message, the one entry point being
+    ``send_reply`` (brd §2.10, the nudge engine's reply-quote affordance).
+
+    **Budget (state.md invariant 3).** The send replaces the refused edit, so
+    one terminal Telegram write per answer still holds; the invariant's letter
+    becomes "one ``editMessageText`` **or** one confirmation send". A parent
+    answered via an escalated copy is confirmed in the *parent's* chat, as a
+    reply to the parent's message — ``row`` is the row that was answered.
+
+    **Idempotence — accept-then-record.** After Telegram accepts the send,
+    the confirmation's telegram message id is recorded into
+    ``payload_json[CONFIRMED_REPLY_KEY]`` *before* the caller clears
+    ``render_dirty``, and every caller checks that id before sending —
+    twice: once on the caller's row snapshot (the cheap pre-filter) and
+    once on a fresh re-read of ``payload_json`` from the database
+    immediately before the send (the authoritative check). The re-read
+    closes the fetch-staleness window: a sweep tick that fetched the row
+    while the eager write was mid-flight holds a snapshot with neither the
+    id recorded nor the flag cleared, and on snapshot guards alone both
+    actors would pass and both send; with the re-read, whichever path
+    records first makes the other's pre-send re-read see the id, and the
+    latecomer sends nothing. A tick that finds the flag still set with a
+    confirmation already recorded — the accept-then-clear-failed window:
+    the send landed, the flag clear did not — therefore sends nothing and
+    merely clears the flag; the window cannot double-send. Recording is
+    best-effort: a failure there loses only the dedup bookkeeping, never
+    the chat's confirmation, and the flag clear that follows retires the
+    row either way (a re-read that itself fails is contained the same way:
+    logged, then the send proceeds — gating the chat's confirmation on a
+    guard that could not read would trade the window for silence). The
+    residual hole — the process dying between the send's accept and this
+    UPDATE, one statement wide — is the same at-least-once window every
+    other send in the relay already carries; a pre-send claim would trade
+    it for a permanent silence, which is the very defect this repairs.
+
+    Returns ``"already"`` (a confirmation is recorded — the caller clears the
+    flag, nothing was sent), ``"sent"`` (the send landed, the id recorded),
+    or ``"failed"`` (the send raised — the eager caller leaves
+    ``render_dirty`` standing so the sweep re-ticks, exactly like a refused
+    edit; the sweep caller clears it after its one best-effort attempt, as
+    it does for a refused edit).
+    """
+    if confirmed_reply_msg_id(row) is not None:
+        return "already"
+
+    # The snapshot guard above is only the cheap pre-filter: *row* is the
+    # caller's fetch, and a concurrently-armed path may have recorded the id
+    # since — a sweep tick that fetched while the eager write was mid-flight
+    # holds a snapshot with neither the id nor a cleared flag, and both
+    # actors would pass the snapshot guard and both send. The authoritative
+    # check re-reads the recorded id from the database immediately before
+    # the send (the module's usual mid-function pattern: a read-only closure
+    # through run_in_thread): whichever path lands first makes the other's
+    # re-read see the id, and the latecomer sends nothing. A re-read that
+    # itself fails is contained like every other bookkeeping step — logged,
+    # then the send proceeds (see the docstring: gating the chat's
+    # confirmation on a guard that could not read would trade the window
+    # for silence).
+    def _fresh_id() -> int | None:
+        current = conn.execute(
+            "SELECT payload_json FROM messages WHERE id = ?", (message_id,)
+        ).fetchone()
+        return confirmed_reply_msg_id(current) if current is not None else None
+
+    try:
+        if await run_in_thread(_fresh_id) is not None:
+            return "already"
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "failed to re-read %s for message %s before sending"
+            " (sending anyway; the snapshot guard already passed)",
+            CONFIRMED_REPLY_KEY,
+            message_id,
+        )
+
+    try:
+        sent_id = await backend.send_reply(
+            chat_id=int(row["telegram_chat_id"]),
+            text=text,
+            reply_to_message_id=int(row["telegram_message_id"]),
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "confirmation reply failed for message %s"
+            " (render_dirty left for the sweep)",
+            message_id,
+            exc_info=True,
+        )
+        return "failed"
+
+    def _record() -> None:
+        with conn:
+            current = conn.execute(
+                "SELECT payload_json FROM messages WHERE id = ?", (message_id,)
+            ).fetchone()
+            payload = payload_for(current) if current is not None else {}
+            payload[CONFIRMED_REPLY_KEY] = int(sent_id)
+            conn.execute(
+                "UPDATE messages SET payload_json = ? WHERE id = ?",
+                (json.dumps(payload), message_id),
+            )
+
+    try:
+        await run_in_thread(_record)
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "failed to record %s for message %s (the send landed; the"
+            " caller's flag clear retires the row either way)",
+            CONFIRMED_REPLY_KEY,
+            message_id,
+        )
+    return "sent"
 
 
 async def cancel_escalated_children(
@@ -718,14 +882,19 @@ async def _cleanup_sweep(conn, backend: TelegramBackend) -> None:  # noqa: ANN00
     Both halves select on rows that have **left** ``open``, which no other sweep
     in the codebase looks at:
 
-    * ``render_dirty = 1`` → re-render from the canonical payload and edit. The
-      row is terminal, so :func:`render.render_body` emits no tag, and an
-      *answered* row composes its answer line (and optional provenance) from
-      the row's own ``answer_json`` — the same render the eager terminal edit
-      produces, so the net catches exactly what the eager edit would have
-      shipped (epic 57, architecture §2). The edit also drops the keyboard,
-      which is correct for a row nobody can answer any more and matches what
-      expiry and cancel do.
+    * ``render_dirty = 1`` → re-render from the canonical payload and ship
+      the terminal write. The row is terminal, so :func:`render.render_body`
+      emits no tag, and an *answered* row composes its answer line (and
+      optional provenance) from the row's own ``answer_json`` — the same
+      render the eager terminal write produces, so the net catches exactly
+      what the eager path would have shipped (epic 57, architecture §2).
+      For a row carrying an inline keyboard the write is an edit (which also
+      drops the keyboard, correct for a row nobody can answer any more and
+      matching what expiry and cancel do); for a *force-reply-class* row
+      (:func:`render.is_force_reply_row` — a no-buttons question, whose
+      message Telegram refuses to edit at all) the write is the guarded
+      confirmation reply of :func:`send_answered_confirmation`, the same
+      branch the eager path takes (57-08).
     * ``nudge_tg_message_id IS NOT NULL`` → delete the nudge. No flag needed;
       the id is its own predicate.
 
@@ -760,9 +929,20 @@ async def _cleanup_sweep(conn, backend: TelegramBackend) -> None:  # noqa: ANN00
             # body + answer line + provenance here, a cancelled/expired row
             # its plain untagged body — exactly what the row's state says.
             body = render_body_row(row)
+            if row["state"] == "answered" and is_force_reply_row(row):
+                # 57-08: a force-reply-sent message refuses every edit, so
+                # this class's net is the guarded confirmation REPLY — the
+                # same send the eager path uses, id-recorded and id-guarded.
+                # A tick finding the confirmation already recorded (the
+                # accept-then-clear-failed window) sends nothing; the
+                # flag clear below retires the row.
+                if body.strip():
+                    await send_answered_confirmation(
+                        conn, backend, row=row, text=body, message_id=message_id
+                    )
             # A row with no readable body gets no edit — an empty
             # ``editMessageText`` is a guaranteed Telegram rejection.
-            if body.strip():
+            elif body.strip():
                 try:
                     await backend.edit_message(
                         chat_id=chat_id,
@@ -788,9 +968,10 @@ async def _cleanup_sweep(conn, backend: TelegramBackend) -> None:  # noqa: ANN00
                         exc_info=True,
                     )
 
-            # Cleared regardless of the edit's outcome: a message that can never
-            # be edited again (deleted by the user, say) must not be retried
-            # every 30 s for the rest of the process's life.
+            # Cleared regardless of the write's outcome (edit or confirmation
+            # send alike): a message that can never be written again — deleted
+            # by the user, or force-reply-class and refused — must not be
+            # retried every 30 s for the rest of the process's life.
             def _clear_flag(mid: int = message_id) -> None:
                 with conn:
                     conn.execute(

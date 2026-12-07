@@ -116,6 +116,31 @@ def awaits_human(payload: Mapping[str, Any], state: str) -> bool:
     )
 
 
+def is_force_reply_row(row: Any) -> bool:
+    """True when the row's Telegram message went out under the force_reply prompt.
+
+    Mirrors the send-time markup decision exactly
+    (:meth:`telegram_backend.HttpTelegramBackend.send_message`): the prompt is
+    attached iff the message carries **no** inline keyboard, a free-text answer
+    is required, and the kind is not the idle notification (whose prompt the
+    create path suppresses — a chat-wide force_reply mis-threads replies).
+    The Bot API refuses every edit of such a message
+    (:func:`telegram_backend.is_not_editable`), so a terminal render for one
+    cannot be edited into the chat and has to be sent as a reply instead
+    (epic 57, 57-08).
+
+    Knowable from the row alone, before any Telegram call: the payload records
+    ``keyboard`` (null/absent for this class), ``reply_required`` and ``kind`` —
+    there is no ``force_reply`` payload key.
+    """
+    payload = payload_for(row)
+    return (
+        not payload.get("keyboard")
+        and bool(payload.get("reply_required"))
+        and payload.get("kind") != "notification"
+    )
+
+
 # ---- The answered render (epic 57, architecture §2) ------------------------
 #
 # The markers baked into an answered body. They are the relay's one definition
