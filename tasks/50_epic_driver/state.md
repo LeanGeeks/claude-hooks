@@ -49,6 +49,7 @@ prompt wraps the epic's own prompts). M8's silent-stall gap is stated in brd §6
 | 50-12 | [Live verification](./50-12-live-verification_human.md) | done (signed off 2026-11-30, checks 1 and 3 deferred) | 50-10 | **human**; [sign-off](./50-12-signoff-evidence.md) |
 | 50-13 | [Fixes from the 50-12 live run (F-1..F-4)](./50-13-live-findings_opus.md) | done | 50-10 | lead brief `agents_output/50-13_live_findings_brief.md`; epic-rig50 stays live |
 | 50-14 | Fixes from the reconstructed 50-12 evidence (PATH in driven panes; withdraw cleared alarms) | done | 50-13 | `3ec1b03`; reports `agents_output/50-14_*`; evidence draft `50-12-evidence-reconstructed.md` |
+| 50-15 | Installer against a running tick: version skew mid-pass | open (not scoped) | 50-10 | Found 2026-12-01 in the 50-12 checks: pass 182 imported the old `questions_store` and the new `questions_git` and failed an alarm withdrawal (retried by pass 184). Suggestion: `install.sh` takes `tick.lock`, or pauses the timer, while it copies the epic-driver files. Evidence: `50-12-evidence-reconstructed.md`, "Install of `ba87274`" |
 
 ## Cross-task invariants
 
@@ -222,3 +223,9 @@ Phase 0 decisions. They stay listed here for the reasoning.
   attended logout/reboot, ideally with 037 in flight. Follow-ups listed in the sign-off §4: D-2 (gate 4 should check each
   ledger repo's main checkout; 037's four repos checked trusted by hand), D-4, D-5, 50-14 LOWs. Next: disable
   `epic-rig50`, enable `epic-037`.
+- **2026-12-06 — 50-15 recorded (from a review of the uncommitted tree).** The 2026-12-01/02 checks of 50-12
+  (`50-12-evidence-reconstructed.md`, "Checks 1 and 3, live on epic-037") found that an `./install.sh` run during a
+  pass can mix old and new modules inside that pass: pass 182 failed the withdrawal of a cleared alarm's message with
+  `AttributeError`, and pass 184 withdrew it 20 min later (`epic-037/logs/tick.log`). The evidence suggests that the
+  installer take `tick.lock`, or pause the timer, while it copies the epic-driver files. Recorded as 50-15, open and
+  not scoped; nothing implemented.

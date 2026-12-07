@@ -590,7 +590,8 @@ clock is +04.
   check step, so this was run by hand.
 - **tmux server scope: the tick raised `tmux_server` at 20:10:44Z**, which is correct per §21.1 for a server found
   inside a terminal scope. It did not move the server; only `enable` does.
-- Alive 15 min later: (filled below).
+- **Alive 15 min later: PASS.** At 20:30:24Z the three resumed panes (created 20:10:33–41Z) are listed by `tmux ls`
+  and are idle/warm in `epic-driver status`. A model check is ok for every live session.
 
 **O-1 (design gap, for the operator).** In a normal attended reboot the operator opens a terminal and amux within a
 minute of login. The first tick comes up to 10 min later, so the server lands in a terminal scope, and every
@@ -612,3 +613,24 @@ sent fresh events. At 20:14:53Z hand_confirm confirmed E-111..113.
   run from a shell whose PATH/LANG/NVM_* equal `env_snapshot.json`). Output: "moved the tmux server (pid 15761)
   into epic-driver-tmux.scope", "on for 037", exit 0. After: `/proc/15761/cgroup` =
   `app.slice/epic-driver-tmux.scope`. Linger=yes.
+
+### Install of `ba87274` (incl. the confirm fix, `13b50d4` → `bb47559`) during the run, 2026-12-01 20:20:31Z
+
+- The operator ran `./install.sh` while pass 182 was running (20:20:10–20:20:31Z). The installed `amux_spawn_lib.py`
+  and `epic_driver_lib.py` now equal HEAD `ba87274`, and the stamps are ok.
+- **Names (added 2026-12-06).** The confirm fix was committed as `13b50d4` on 11-30 and re-committed as `bb47559` by
+  the `pull --rebase` of 2026-12-02 00:18:33 +04, two minutes before this install (`git reflog`). So HEAD at the
+  install was `ba87274` with `bb47559` in it, and `13b50d4` is no longer on `main`. The bullets keep the name they
+  were written with.
+- **Version skew mid-pass (O-9):** pass 182's final withdrawal of the cleared `tmux_server` alarm (msg 9797) failed with
+  `AttributeError: module 'questions_store' has no attribute '_strip_blank_tail'`. The pass had imported the old
+  `questions_store` and then imported the new `questions_git`. The installed files are consistent.
+- **The retry landed at the 20:40 pass (added 2026-12-06 from `~/.local/state/epic-driver/epic-037/logs/tick.log`,
+  lines 295–300).** The 20:30 pass began at 20:30:00Z, before the retry was due at 20:30:30Z, and withdrew nothing.
+  Pass 184 (20:40:01Z, ok in 13 s) reports "1 alarm message(s) withdrawn", by that log the only withdrawal outstanding;
+  the line does not name the message, and no event record names 9797. The stale alarm stayed in the chat about 20
+  minutes longer than it should have.
+- **Suggestion, recorded as 50-15:** the installer could take `tick.lock`, or pause the timer, while it copies the
+  epic-driver files.
+- **`13b50d4` works live:** E-115 and E-116 (sent 20:20:22Z) were confirmed by the tick itself (20:20:29Z, 20:20:32Z),
+  without `hand_confirm.py`. E-114 completed at 20:30:12Z.
