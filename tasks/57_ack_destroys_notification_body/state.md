@@ -17,7 +17,7 @@ land together, not interleaved half-applied. 58 is taken (retire-and-gc). The tw
 | 57-03 | [Relay: the answered render composes](./57-03-answered-render_sonnet.md) | done | — | Task 57 render half. `render.py` + send-time field. |
 | 57-04 | [Relay: eager terminal edit at tap time](./57-04-eager-terminal-edit_opus.md) | done | 57-03 | Task 57 webhook half. The concurrency-flavoured one. |
 | 57-05 | [Clients stop authoring terminal text](./57-05-clients-stop-text-edits_sonnet.md) | done | 57-04 | Listener + router + MCP. Required with 57-04, not a follow-up. |
-| 57-06 | [Deploy the relay, install on h02](./57-06-deploy-relay-h02.md) | todo | 57-01..57-05 | **Orchestrator.** Relay redeploy needs operator consent (3 users). |
+| 57-06 | [Deploy the relay, install on h02](./57-06-deploy-relay-h02.md) | done | 57-01..57-05 | **Orchestrator.** Relay redeploy needs operator consent (3 users). |
 | 57-07 | [Listener rollout, other machines](./57-07-other-machines_human.md) | todo | 57-06 | **human** (operator). Release notes incl. amux-gc coupling. |
 
 ## Phase 0 — decisions locked before any task agent
@@ -153,3 +153,29 @@ should be on the relay side"; "bundle it, make it a single epic"):
     by D6 design (no `answer_json` exists relay-side for those); and on an old relay a
     missing ✅ means "relay not updated yet", never "answer lost".
   - Reports: `agents_output/57-05_{implementation,review,fix}_report.md`.
+  - Committed as `3328dc8` (21 files). All five engineering tasks landed; 57-06 awaits
+    operator consent for the live redeploy.
+- **2026-12-07 — 57-06 done (orchestrator-run, operator consent via AskUserQuestion:
+  "Yes, deploy now").**
+  - Pushed `b0e2956..3328dc8` (the five epic commits + the epic docs commit) to origin.
+  - Relay redeployed on h02 (local — the orchestrating session IS on h02): image
+    `29b66bf…` → rebuilt, container healthy, `/health` 200. DB unchanged: `user_version 0`,
+    10 187 messages (P0-5 held — no schema change). Post-deploy sweep clean:
+    `render_dirty` backlog 0, no due escalations, no errors in logs.
+  - `./install.sh --yes` replayed; installed listener/router byte-match the repo; retired
+    paths absent from the installed copy. Listener restarted 14:36:30 CET, active.
+    **Task 58's `claude-amux-gc.timer` landed with the install, on by default**
+    (next run 00:31 CET; opt-out `./install.sh disable amux-gc`) — for 57-07's notes.
+  - **Live verification (operator-in-the-loop, real Telegram, hyppie-flow via `htl`):**
+    - *Typed reply* — #10263 / Q-681: answered `13:41:21Z` by reply; body intact,
+      `✍️ Can't tell before I answer`, provenance `Q-681 · hyppie-flow`, `render_dirty=0`
+      (eager edit accepted inside the webhook POST, 200). Queue: Q-681 `[resolved]`.
+    - *Button tap* — #10265 / Q-682: answered `13:45:54Z` via button; body intact,
+      `✅ 1. Tapped`, provenance line, `render_dirty=0`. Listener applied Q-682 at
+      `13:46:05Z` (long-poll wake, ~10 s, queue commit).
+    - *Acked alarm* — #10266: answered `13:45:56Z`; alarm text fully readable,
+      `✅ Acknowledge` marker-only (no provenance on notify — D2), `render_dirty=0`.
+  - Mixed-version window is now **old listeners only**: machines still on the old
+    listener stub their messages against this relay until they run 57-07.
+  - Optional leftover offered to the operator: a stale #10092-class alarm as final
+    proof (not exercised; the three live checks above cover D1/D2/D3).
