@@ -222,3 +222,16 @@ should be on the relay side"; "bundle it, make it a single epic"):
     telegram msg 11974 — record `confirmed_reply_msg_id=11974` and clear the flag; 8826
     (2026-11-15) optional.
   - Reports: `agents_output/57-08_{implementation,review,fix}_report.md`.
+  - Committed as `5443f01`, pushed.
+  - **Deployed 2026-12-08 (operator consent: "Yes, redeploy now" + "10124 only"
+    backfill).** Redeploy healthy, sweep clean; 10124's payload carries
+    `confirmed_reply_msg_id=11974`. **Live check (operator-in-the-loop): #10289/Q-683,
+    a no-buttons force-reply question answered by text reply** — the relay sent exactly
+    one confirmation reply quoting the original (body + `✍️` + provenance
+    `Q-683 · hyppie-flow`), inside the webhook request (200), `render_dirty=0`,
+    `confirmed_reply_msg_id=12047` recorded. Original bubble keeps its `#unanswered`
+    tag — permanent platform limit on that arm; the confirmation reply is the feedback.
+- **2026-12-08 — 57-07 release notes updated** (item 5, for the rollout message):
+  force-reply questions (no buttons) now get a confirmation reply instead of a silent
+  no-op — expect a new bubble quoting the question with the ✍️ answer; the original
+  bubble's `#unanswered` tag stays (Telegram forbids editing those messages).
