@@ -1376,6 +1376,290 @@ def format_cache_segment(status_input: dict) -> list:
 
 
 # ---------------------------------------------------------------------------
+# Pending timers (CronCreate jobs + /loop wakeup), task 59
+#
+# Session-only cron jobs live in Claude Code's memory; timers_hook.py mirrors
+# them into ~/.claude/timers/<key>.json (key = _safe_session_key). This
+# segment only reads that mirror and the transcript tail; it never writes the
+# mirror, so the hook stays its only writer.
+# ---------------------------------------------------------------------------
+
+_TIMERS_MIRROR_VERSION = 1
+_TIMERS_TRANSCRIPT_TAIL = 512 * 1024
+_TIMERS_OVERDUE_DROP_SECONDS = 6 * 3600   # overdue and not seen firing: due, then gone
+_TIMERS_SEARCH_HORIZON_SECONDS = 31 * 86400
+_TIMERS_LABEL_CHARS = 24
+_TIMERS_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def _timers_state_dir() -> str:
+    # Same resolution as timers_hook.py (the env override keeps tests off the
+    # real ~/.claude/timers; both sides of the contract honor it).
+    return os.environ.get("CLAUDE_TIMERS_STATE_DIR") \
+        or os.path.expanduser("~/.claude/timers")
+
+
+def _parse_cron_field(field: str, lo: int, hi: int) -> Optional[frozenset]:
+    """Allowed values of one cron field; None when the field is ``*``."""
+    if field == "*":
+        return None
+    values = set()
+    for part in field.split(","):
+        step = 1
+        base = part
+        if "/" in part:
+            base, step_text = part.split("/", 1)
+            step = int(step_text)
+        if step < 1:
+            raise ValueError(f"step {step}")
+        if base == "*":
+            start, end = lo, hi
+        elif "-" in base:
+            a, b = base.split("-", 1)
+            start, end = int(a), int(b)
+        else:
+            start = int(base)
+            end = hi if step != 1 else start   # "5/15" runs to the field top
+        if not (lo <= start <= hi and lo <= end <= hi and start <= end):
+            raise ValueError(f"{part} out of range {lo}-{hi}")
+        values.update(range(start, end + 1, step))
+    return frozenset(values)
+
+
+def _parse_cron(expr) -> Optional[tuple]:
+    """(minutes, hours, doms, months, dows) — each a frozenset or None for ``*``.
+
+    Five Vixie-style fields; anything else (named months/days, @macros, six
+    fields) is unparseable and the caller falls back to the human schedule.
+    """
+    if not isinstance(expr, str):
+        return None
+    fields = expr.split()
+    if len(fields) != 5:
+        return None
+    minute, hour, dom, month, dow = fields
+    return (
+        _parse_cron_field(minute, 0, 59),
+        _parse_cron_field(hour, 0, 23),
+        _parse_cron_field(dom, 1, 31),
+        _parse_cron_field(month, 1, 12),
+        _parse_cron_field(dow, 0, 6),
+    )
+
+
+def _next_cron_fire(expr, after_epoch: float, limit_epoch: float) -> Optional[float]:
+    """Next local time the 5-field cron matches, strictly after ``after_epoch``.
+
+    Walks candidate days (cheap: no datetime built for rejected days) and only
+    then the allowed hours × minutes, so a cron that matches nothing within the
+    horizon costs ~31 day checks, not 45k minute steps. Returns None past the
+    horizon or when the expression does not parse.
+    """
+    try:
+        parsed = _parse_cron(expr)
+    except (ValueError, TypeError):
+        return None
+    if parsed is None:
+        return None
+    minutes, hours, doms, months, dows = parsed
+    minute_vals = sorted(minutes) if minutes is not None else range(60)
+    hour_vals = sorted(hours) if hours is not None else range(24)
+    dom_restricted = doms is not None
+    dow_restricted = dows is not None
+
+    def cron_dow(d: datetime.date) -> int:
+        # Vixie cron numbers Sunday=0..Saturday=6; Python's weekday() is
+        # Monday=0..Sunday=6.
+        return (d.weekday() + 1) % 7
+
+    day = datetime.datetime.fromtimestamp(after_epoch).date()
+    while True:
+        day_start = datetime.datetime.combine(day, datetime.time(0, 0)).timestamp()
+        if day_start > limit_epoch:
+            return None
+        if (months is None or day.month in months) and (
+            (dom_restricted and dow_restricted
+             and (day.day in doms or cron_dow(day) in dows))
+            or (dom_restricted and not dow_restricted and day.day in doms)
+            or (dow_restricted and not dom_restricted and cron_dow(day) in dows)
+            or (not dom_restricted and not dow_restricted)
+        ):
+            for h in hour_vals:
+                for m in minute_vals:
+                    t = datetime.datetime(day.year, day.month, day.day, h, m).timestamp()
+                    if t > after_epoch:
+                        return t if t <= limit_epoch else None
+        day += datetime.timedelta(days=1)
+
+
+def _truncate_label(text, limit: int = _TIMERS_LABEL_CHARS) -> str:
+    text = str(text or "")
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _format_timer_time(epoch: float, now: float) -> str:
+    """``HH:MM`` inside 24 h, else ``Dec 31 23:07`` (fixed English months)."""
+    dt = datetime.datetime.fromtimestamp(epoch)
+    if epoch - now < 24 * 3600:
+        return dt.strftime("%H:%M")
+    return f"{_TIMERS_MONTHS[dt.month - 1]} {dt.day} {dt.strftime('%H:%M')}"
+
+
+def _collect_fired_timers(transcript_path) -> tuple:
+    """(ids of fired cron jobs, epochs of fired loop wakeups) from the tail.
+
+    A fired timer is a ``type: "user"`` transcript entry with
+    ``turnOrigin: "scheduled"``: cron jobs carry the job id in
+    ``scheduledTaskId``, a /loop wakeup carries ``wakeupSource: "loop_wakeup"``
+    and an internal id nothing else knows — hence the separate lists.
+    """
+    fired_ids = set()
+    wakeup_fires = []
+    if not isinstance(transcript_path, str) or not transcript_path:
+        return fired_ids, wakeup_fires
+    for line in reversed(_read_transcript_tail(transcript_path, _TIMERS_TRANSCRIPT_TAIL)):
+        if '"scheduled"' not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(entry, dict) or entry.get("type") != "user" \
+                or entry.get("turnOrigin") != "scheduled":
+            continue
+        task_id = entry.get("scheduledTaskId")
+        if isinstance(task_id, str) and task_id:
+            fired_ids.add(task_id)
+        if entry.get("wakeupSource") == "loop_wakeup":
+            stamp = _parse_iso_epoch(entry.get("timestamp"))
+            if stamp is not None:
+                wakeup_fires.append(stamp)
+    return fired_ids, wakeup_fires
+
+
+def format_timers_segment(status_input: dict, now: Optional[float] = None) -> list:
+    """``['⏰ 17:02 "Dec 7 release, she…"']`` — this session's pending timers.
+
+    Pruning happens in memory only (fired, expired, restart-killed, >6 h
+    overdue without a firing record); the mirror on disk is the hook's alone.
+    Any failure costs this segment, never the line.
+    """
+    try:
+        session_id = status_input.get("session_id")
+        if not isinstance(session_id, str) or not session_id:
+            return []
+        now = time.time() if now is None else now
+        path = os.path.join(_timers_state_dir(), f"{_safe_session_key(session_id)}.json")
+        try:
+            with open(path) as f:
+                mirror = json.load(f)
+        except (OSError, json.JSONDecodeError, ValueError):
+            return []
+        if not isinstance(mirror, dict) or mirror.get("v") != _TIMERS_MIRROR_VERSION:
+            return []
+        crons = mirror.get("crons")
+        if not isinstance(crons, list):
+            crons = []
+        wakeup = mirror.get("wakeup") if isinstance(mirror.get("wakeup"), dict) else None
+
+        fired_ids, wakeup_fires = _collect_fired_timers(status_input.get("transcript_path"))
+        wakeup_fired = False
+        if wakeup is not None:
+            try:
+                wakeup_fired = any(
+                    stamp >= float(wakeup.get("fire_at") or 0) - 5
+                    and stamp >= float(wakeup.get("set_at") or 0)
+                    for stamp in wakeup_fires)
+            except Exception:
+                wakeup = None          # malformed wakeup: skip the record
+
+        entries = []   # (sort_time, due, has_time, label)
+
+        def add_timer(fire_at, label, human, due, has_time):
+            if due:
+                entries.append((fire_at, True, False, label))
+            elif has_time:
+                entries.append((fire_at, False, True, label))
+            else:
+                entries.append((None, False, False, human))
+
+        for job in crons:
+            if not isinstance(job, dict):
+                continue
+            try:  # a corrupt record costs itself, never the whole segment
+                job_id = job.get("id")
+                recurring = bool(job.get("recurring"))
+                if not recurring and isinstance(job_id, str) and job_id in fired_ids:
+                    continue                   # one-shots auto-delete after firing
+                if recurring and job.get("expires_at") is not None \
+                        and now > float(job.get("expires_at")):
+                    continue                   # recurring jobs auto-expire (maxAgeMs)
+                label = job.get("label") or job.get("human") or ""
+                human = job.get("human") or job.get("label") or ""
+                next_fire = job.get("next_fire_at")
+                next_fire = float(next_fire) if isinstance(next_fire, (int, float)) else None
+                if recurring:
+                    # next_fire_at while it is in the future; otherwise recompute
+                    # from the cron (the recorded value has gone stale, e.g. the
+                    # job fired while the agent was busy).
+                    if next_fire is not None and next_fire > now:
+                        add_timer(next_fire, label, human, False, True)
+                        continue
+                    expires = job.get("expires_at")
+                    horizon = min(float(expires) if expires is not None else now + _TIMERS_SEARCH_HORIZON_SECONDS,
+                                  now + _TIMERS_SEARCH_HORIZON_SECONDS)
+                    computed = _next_cron_fire(job.get("cron"), now, horizon)
+                    if computed is None:
+                        add_timer(None, label, human, False, False)
+                    else:
+                        add_timer(computed, label, human, False, True)
+                else:
+                    if next_fire is None:
+                        add_timer(None, label, human, False, False)
+                    elif next_fire > now:
+                        add_timer(next_fire, label, human, False, True)
+                    elif now - next_fire > _TIMERS_OVERDUE_DROP_SECONDS:
+                        continue               # record scrolled out of the tail; give up
+                    else:
+                        add_timer(next_fire, label, human, True, False)
+            except Exception:
+                continue
+
+        if wakeup is not None and not wakeup_fired:
+            fire_at = wakeup.get("fire_at")
+            label = wakeup.get("label") or ""
+            if isinstance(fire_at, (int, float)):
+                fire_at = float(fire_at)
+                if fire_at > now:
+                    add_timer(fire_at, label, label, False, True)
+                elif now - fire_at <= _TIMERS_OVERDUE_DROP_SECONDS:
+                    add_timer(fire_at, label, label, True, False)
+
+        if not entries:
+            return []
+        entries.sort(key=lambda e: (e[0] is None, e[0] if e[0] is not None else 0.0, e[3]))
+        fire_at, due, has_time, label = entries[0]
+        shown = _truncate_label(label)
+        if len(entries) == 1:
+            if due:
+                return [f'⏰ due "{shown}"']
+            if has_time:
+                return [f'⏰ {_format_timer_time(fire_at, now)} "{shown}"']
+            return [f'⏰ "{shown}"']
+        if due:
+            state = "due"
+        elif has_time:
+            state = f"next {_format_timer_time(fire_at, now)}"
+        else:
+            state = ""
+        return [f'⏰ {len(entries)} · {state} "{shown}"' if state
+                else f'⏰ {len(entries)} · "{shown}"']
+    except Exception:
+        return []
+
+
+# ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
 
@@ -1411,6 +1695,7 @@ def render_status_line(status_input: dict, env: StatusEnvironment) -> str:
 
     parts = [*peak_prefix, model_label, *agent_segments,
              format_context_segment(status_input), *format_cache_segment(status_input),
+             *format_timers_segment(status_input),
              *quota_segments, *peak_suffix]
     return " | ".join(parts)
 

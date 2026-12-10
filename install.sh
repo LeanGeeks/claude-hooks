@@ -141,6 +141,7 @@ REQUIRED_HOOKS=(
     "amux_spawn_lib.py"
     "spawn_producer_hook.py"
     "keep_awake_hook.py"
+    "timers_hook.py"
     "codex_event_reducer.py"
     "claude_event_reducer.py"
     "lifecycle_events.py"
@@ -161,16 +162,24 @@ feature_statusline_title()      { echo "Statusline (+ per-subagent rows mod)"; }
 feature_statusline_writes()     { echo ""; }
 feature_statusline_default()    { echo "install"; }
 feature_statusline_requires()   { echo ""; }
-feature_statusline_modules()    { echo ""; }
+feature_statusline_modules()    { echo "timers_hook.py"; }
 feature_statusline_suboptions() { echo ""; }
 
 feature_statusline_probe() {
-    # Artifact AND wiring: statusline.py on disk AND settings.json references it
+    # Artifact AND wiring: statusline.py on disk AND settings.json references it.
+    # Every check must be able to fail the probe (|| return 1): a bash function
+    # returns only the last command's status, and set -e is intentionally off.
     [[ -f "$GLOBAL_STATUSLINE_DIR/statusline.py" ]] || return 1
     [[ -f "$GLOBAL_CONFIG" ]] || return 1
     jq -e --arg dir "$GLOBAL_STATUSLINE_DIR" \
         '.statusLine.command? // "" | contains($dir)' \
-        "$GLOBAL_CONFIG" >/dev/null 2>&1
+        "$GLOBAL_CONFIG" >/dev/null 2>&1 || return 1
+    # Task 59: the timers mirror hook must be on disk and wired too, so an
+    # existing install shows as needing the update.
+    [[ -f "$GLOBAL_HOOKS_DIR/timers_hook.py" ]] || return 1
+    jq -e --arg script "$GLOBAL_HOOKS_DIR/timers_hook.py" \
+        '.hooks.PostToolUse // [] | any(.[]; .hooks // [] | any(.[]; .command // "" | contains($script)))' \
+        "$GLOBAL_CONFIG" >/dev/null 2>&1 || return 1
 }
 
 feature_statusline_install() {
@@ -213,6 +222,23 @@ feature_statusline_install() {
         log_warn "pricing.default.json not found — API cost will render as 'cost ?'"
     fi
 
+    # Task 59: the timers mirror hook (pending CronCreate jobs + /loop wakeup
+    # in the status line). Same guarded-command pattern as keep-awake, so a
+    # session still running the hooks it started with doesn't fail its tool
+    # calls after an uninstall removed the script.
+    _install_modules "$(feature_statusline_modules)" || return 0
+    mkdir -p "$HOME/.claude/timers"
+    HOOKS_JSON=$(echo "$HOOKS_JSON" | jq \
+        --arg th "$GLOBAL_HOOKS_DIR/timers_hook.py" \
+        'def entry(m): {matcher: m, hooks: [{type: "command",
+                            command: ("[ -f " + $th + " ] || exit 0; python3 " + $th)}]};
+         . + {
+            PostToolUse: ((.PostToolUse // []) + [entry("CronCreate|CronDelete|CronList|ScheduleWakeup")]),
+            SessionStart: ((.SessionStart // []) + [entry("*")]),
+            SessionEnd:   ((.SessionEnd // [])   + [entry("*")])
+         }')
+    log_info "timers hooks wired (PostToolUse[Cron*|ScheduleWakeup], SessionStart, SessionEnd)"
+
     # Slash commands (/yolo, /yolo-off) — logically belong with permission-hooks
     # but currently live in this step (behaviour-neutral for 29-02; will move in a
     # later task if needed).
@@ -242,6 +268,13 @@ feature_statusline_uninstall() {
     rm -f "$GLOBAL_STATUSLINE_DIR/pricing.default.json"
     rmdir "$GLOBAL_STATUSLINE_DIR" 2>/dev/null || true
     log_info "Removed statusline files from $GLOBAL_STATUSLINE_DIR"
+
+    # Task 59: drop the timers hook entries (by script path) and the mirror
+    # store. The module itself goes through the refcounted removal below.
+    UNINSTALL_HOOK_SCRIPTS+=" timers_hook.py"
+    rm -f "$HOME"/.claude/timers/*.json "$HOME"/.claude/timers/.lock 2>/dev/null || true
+    rmdir "$HOME/.claude/timers" 2>/dev/null || true
+    log_info "Removed timers mirror store"
 
     # Remove slash commands
     if [[ -d "$GLOBAL_COMMANDS_DIR" ]]; then
@@ -1647,6 +1680,7 @@ declare -A MODULE_OWNERS=(
     [codex_event_reducer.py]="amux"
     [spawn_producer_hook.py]="amux"
     [keep_awake_hook.py]="keep-awake"
+    [timers_hook.py]="statusline"
     [questions_store.py]="questions"
     [questions_git.py]="questions"
     [questions_ops.py]="questions"

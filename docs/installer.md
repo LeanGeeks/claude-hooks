@@ -115,6 +115,15 @@ to install.
 
 **`statusline`**
 - `~/.claude/statusline/statusline.py` — status-line script
+- `~/.claude/hooks/timers_hook.py` — the pending-timers mirror (task 59): one
+  JSON file per session in `~/.claude/timers/` holding the `CronCreate` jobs
+  and the `/loop` wakeup, which the status line's `⏰` segment reads. Wired as
+  three guarded entries (`[ -f … ] || exit 0; python3 …`):
+  `PostToolUse(CronCreate|CronDelete|CronList|ScheduleWakeup)`,
+  `SessionStart(*)`, `SessionEnd(*)`. The probe requires the hook and its
+  `PostToolUse` wiring in addition to `statusline.py`, so installs from before
+  task 59 show as needing an update. Uninstall removes the entries, the module
+  and `~/.claude/timers/`.
 - `~/.claude/settings.json` — the `statusLine` key. `subagentStatusLine` is
   **not** written any more: Claude Code deprecated it in favour of mods. Every
   install deletes the key if an earlier install left it (whether or not this

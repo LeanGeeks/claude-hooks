@@ -452,17 +452,32 @@ class TestProbeMatrix(InstallerTestBase):
         A statusline.py on disk with no .statusLine key in settings.json is NOT installed.
 
         This is architecture §4's critical rule: files alone are not enough.
+        Everything else the probe demands — settings.json, the timers module
+        and its PostToolUse wiring — is present, so a failure here is
+        attributable to the missing statusLine wiring alone.
         """
-        # Manually create the statusline artifact without running the installer
-        statusline_dir = self.tmp_home / ".claude" / "statusline"
+        claude_dir = self.tmp_home / ".claude"
+        statusline_dir = claude_dir / "statusline"
+        hooks_dir = claude_dir / "hooks"
         statusline_dir.mkdir(parents=True, exist_ok=True)
+        hooks_dir.mkdir(parents=True, exist_ok=True)
         (statusline_dir / "statusline.py").write_text("# fake statusline\n")
+        # The timers module and its wiring, so those probe checks pass
+        # (created manually, without running the installer).
+        timers = str(hooks_dir / "timers_hook.py")
+        (hooks_dir / "timers_hook.py").write_text("# fake timers hook\n")
+        _write_settings(self.tmp_home, {
+            "hooks": {"PostToolUse": [{
+                "matcher": "CronCreate|CronDelete|CronList|ScheduleWakeup",
+                "hooks": [{"type": "command",
+                           "command": f"[ -f {timers} ] || exit 0; python3 {timers}"}],
+            }]}})                                 # no statusLine key
 
         # Probe must return not-installed (no .statusLine in settings.json)
         installed = run_probe(self.tmp_home, "statusline")
         self.assertFalse(
             installed,
-            "statusline.py on disk without settings.json wiring must probe as not-installed",
+            "statusline.py on disk without settings.json statusLine wiring must probe as not-installed",
         )
 
     def test_permission_hooks_artifact_without_wiring_is_not_installed(self):
@@ -1721,6 +1736,134 @@ class TestSharedEventOwnership(InstallerTestBase):
         self._run("--uninstall", "keep-awake")
         stop = read_settings(self.tmp_home).get("hooks", {}).get("Stop", [])
         self.assertEqual([h["command"] for e in stop for h in e["hooks"]], [foreign])
+
+
+class TestTimersHookWiring(InstallerTestBase):
+    """
+    Task 59: the statusline feature ships timers_hook.py, creates
+    ~/.claude/timers/, and wires three guarded entries —
+    PostToolUse[CronCreate|CronDelete|CronList|ScheduleWakeup],
+    SessionStart[*], SessionEnd[*]. The probe demands the module AND its
+    PostToolUse wiring, so pre-59 installs show as needing the update.
+    """
+
+    def _entries(self, event: str) -> list:
+        """(matcher, command) for each of our hook commands on this event."""
+        hooks_dir = str(self.tmp_home / ".claude" / "hooks") + "/"
+        out = []
+        for entry in read_settings(self.tmp_home).get("hooks", {}).get(event, []):
+            for h in entry.get("hooks", []):
+                cmd = h.get("command", "")
+                if hooks_dir in cmd:
+                    out.append((entry.get("matcher"), cmd))
+        return out
+
+    def _timers(self, event: str) -> list:
+        return [(m, c) for m, c in self._entries(event) if "timers_hook.py" in c]
+
+    def _run(self, *args):
+        result = run_installer(self.tmp_home, extra_args=list(args))
+        self.assertEqual(result.returncode, 0, result.stderr[-600:])
+        return result
+
+    def test_module_dir_and_entries_are_installed_in_guarded_form(self):
+        self._run("--only", "statusline")
+        self.assertTrue((self.tmp_home / ".claude" / "hooks" / "timers_hook.py").is_file(),
+                        "timers_hook.py must be copied to ~/.claude/hooks/")
+        self.assertTrue((self.tmp_home / ".claude" / "timers").is_dir(),
+                        "~/.claude/timers/ must be created")
+
+        expected = [(f"CronCreate|CronDelete|CronList|ScheduleWakeup", 1),
+                    ("*", 1)]
+        for event in ("PostToolUse", "SessionStart", "SessionEnd"):
+            timers = self._timers(event)
+            self.assertEqual(len(timers), 1, f"{event}: {timers}")
+            matcher, cmd = timers[0]
+            if event == "PostToolUse":
+                self.assertEqual(matcher, "CronCreate|CronDelete|CronList|ScheduleWakeup")
+            else:
+                self.assertEqual(matcher, "*")
+            hook_path = str(self.tmp_home / ".claude" / "hooks" / "timers_hook.py")
+            self.assertEqual(cmd, f"[ -f {hook_path} ] || exit 0; python3 {hook_path}",
+                             "the command must be the guarded form")
+
+    def test_guarded_command_tolerates_a_removed_script(self):
+        """A session still holding the old hook config must not fail its call."""
+        self._run("--only", "statusline")
+        _, cmd = self._timers("PostToolUse")[0]
+        (self.tmp_home / ".claude" / "hooks" / "timers_hook.py").unlink()
+        r = subprocess.run(["sh", "-c", cmd], input="{}", capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
+
+    def test_probe_passes_after_install(self):
+        self._run("--only", "statusline")
+        self.assertTrue(run_probe(self.tmp_home, "statusline"))
+
+    def test_probe_fails_when_the_module_is_missing(self):
+        self._run("--only", "statusline")
+        (self.tmp_home / ".claude" / "hooks" / "timers_hook.py").unlink()
+        self.assertFalse(run_probe(self.tmp_home, "statusline"),
+                         "probe must fail when timers_hook.py is gone")
+
+    def test_probe_fails_when_the_posttooluse_wiring_is_missing(self):
+        self._run("--only", "statusline")
+        settings = read_settings(self.tmp_home)
+        settings["hooks"]["PostToolUse"] = [
+            e for e in settings["hooks"]["PostToolUse"]
+            if not any("timers_hook.py" in h.get("command", "")
+                       for h in e.get("hooks", []))
+        ]
+        _write_settings(self.tmp_home, settings)
+        self.assertFalse(run_probe(self.tmp_home, "statusline"),
+                         "probe must fail without the timers PostToolUse entry")
+
+    def test_probe_fails_when_the_statusline_setting_is_missing(self):
+        """Everything in place — statusline.py, the timers module, the timers
+        wiring — except the .statusLine key: the probe must still fail (the
+        statusLine check must be able to fail the probe, not just the last
+        command in the function)."""
+        self._run("--only", "statusline")
+        settings = read_settings(self.tmp_home)
+        settings.pop("statusLine", None)
+        _write_settings(self.tmp_home, settings)
+        self.assertFalse(run_probe(self.tmp_home, "statusline"),
+                         "probe must fail without the statusLine wiring")
+
+    def test_uninstall_removes_entries_module_and_dir(self):
+        self._run("--only", "statusline")
+        timers_dir = self.tmp_home / ".claude" / "timers"
+        (timers_dir / "deadbeef0000ffff.json").write_text("{}")
+        self._run("--uninstall", "statusline")
+        for event in ("PostToolUse", "SessionStart", "SessionEnd"):
+            self.assertEqual(self._timers(event), [], event)
+        self.assertFalse((self.tmp_home / ".claude" / "hooks" / "timers_hook.py").exists(),
+                         "module must be removed (refcounted; statusline is its only owner)")
+        self.assertFalse(timers_dir.exists(), "~/.claude/timers/ must be removed")
+
+    def test_reinstall_does_not_duplicate_entries(self):
+        for _ in range(2):
+            self._run("--only", "statusline")
+        for event in ("PostToolUse", "SessionStart", "SessionEnd"):
+            self.assertEqual(len(self._timers(event)), 1, event)
+
+    def test_timers_entries_coexist_with_keep_awake_and_amux(self):
+        """SessionEnd is a shared event; ownership is per script. SessionStart
+        is timers-only (neither amux nor keep-awake wires it)."""
+        hooks_prefix = str(self.tmp_home / ".claude" / "hooks") + "/"
+
+        def scripts(event):
+            return sorted(cmd.split(hooks_prefix)[-1].split(" ")[0]
+                          for _, cmd in self._entries(event))
+
+        self._run("--only", "amux,profiles,keep-awake")
+        self._run("--only", "statusline")
+        self.assertEqual(scripts("SessionEnd"),
+                         ["keep_awake_hook.py", "spawn_producer_hook.py", "timers_hook.py"])
+        self.assertEqual(scripts("SessionStart"), ["timers_hook.py"])
+        self._run("--uninstall", "statusline")
+        self.assertEqual(scripts("SessionEnd"),
+                         ["keep_awake_hook.py", "spawn_producer_hook.py"])
+        self.assertEqual(scripts("SessionStart"), [])
 
 
 # =============================================================================

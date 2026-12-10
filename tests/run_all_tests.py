@@ -36,6 +36,10 @@ os.environ.setdefault("CLAUDE_MANUAL_CONFIRM_LOG", str(_tmp_store / "bash_manual
 # The epic driver's runtime state root (epic 50): never ~/.local/state/epic-driver.
 os.environ.setdefault("EPIC_DRIVER_STATE_ROOT", str(_tmp_store / "epic-driver"))
 os.environ.setdefault("CLAUDE_LIMITS_STATE_DIR", str(_tmp_store / "claude-limits"))
+# Task 59: the timers mirror store (timers_hook.py writes, statusline reads).
+# setdefault lets an explicit outer override win, and keeps every test off the
+# real ~/.claude/timers/ even when a test forgets its own override.
+os.environ.setdefault("CLAUDE_TIMERS_STATE_DIR", str(_tmp_store / "claude-timers"))
 os.environ.setdefault("CLAUDE_INSTALL_NO_EXTERNAL", "1")
 
 # Test modules
@@ -62,6 +66,7 @@ TEST_MODULES = {
     "unit_context_mcp": "test_unit_context_mcp",
     "unit_spawn_producer": "test_unit_spawn_producer",
     "unit_keep_awake": "test_unit_keep_awake",
+    "unit_timers_hook": "test_unit_timers_hook",
     "unit_lifecycle_events": "test_unit_lifecycle_events",
     "unit_codex_reducer": "test_unit_codex_reducer",
     "unit_claude_reducer": "test_unit_claude_reducer",

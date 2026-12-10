@@ -56,6 +56,9 @@ Both scripts require Python 3 and use only the standard library. `subagent.py` i
 | Session open, nothing sent yet | `Opus · high \| ctx ?` |
 | Session idle past its cache | `Opus · high \| ctx 61% \| cold 2h30m \| 5h 43% reset 1:12` |
 | Provider that reports no cache TTL | `GLM-5.3 plan \| ctx 58% \| idle 12m \| 5h 1% resets in 4d` |
+| One pending one-shot cron (task 59) | `Opus \| ctx 61% \| warm 58m \| ⏰ 17:02 "Dec 7 release, she…" \| 5h 43%` |
+| Several pending timers, soonest shown | `Opus \| ctx 61% \| warm 58m \| ⏰ 3 · next 17:02 "Dec 7 release, she…" \| 5h 43%` |
+| A timer past its time, not seen firing | `Opus \| ctx 61% \| ⏰ due "Fallback heartbeat whil…"` |
 
 ## Provider inference
 
@@ -344,6 +347,7 @@ python3 .claude/statusline/test_hardening.py -v            # review checks (06-0
 python3 .claude/statusline/test_glm_quota.py -v            # GLM quota parse/cache (credit + token eras)
 python3 .claude/statusline/test_subagent.py -v             # per-subagent line + effort/agent segments
 python3 .claude/statusline/test_cache_freshness.py -v      # prompt-cache cell (both lines)
+python3 .claude/statusline/test_timers.py -v               # pending-timers segment (task 59)
 ```
 
 `test_hardening.py` covers: dedupe across renders, distinct `session_id` isolation, unknown-provider behavior, state-file content safety (no tokens / prompts / transcripts / commands), suppression for subscription and local billing, no-network guarantee for the cost path, runtime budget, and absence of git information in the rendered line.
@@ -521,6 +525,44 @@ every 5 s while any agent row exists, and the main line follows `statusLine.refr
 Cost per row per tick is one `stat()` plus a bounded tail read — 64 KB, and 512 KB only
 when that was not decisive: measured at ~0.3 ms against a 20 MB transcript, ~3 ms where
 no TTL is recorded at all.
+
+## Pending timers (task 59)
+
+One `⏰` segment after the cache cell shows what the session has scheduled:
+`CronCreate` jobs and the `/loop` `ScheduleWakeup`. Those live in Claude Code's
+memory only, so `timers_hook.py` (installed with this feature, wired to
+`PostToolUse[CronCreate|CronDelete|CronList|ScheduleWakeup]`, `SessionStart`,
+`SessionEnd`) mirrors them into `~/.claude/timers/<key>.json`, one file per
+session, where `<key>` is the same 16-char SHA-256 prefix used for the cost
+state. The status line only reads the mirror; the hook is its only writer.
+
+- **Fired timers** are recognised from the transcript tail (512 KB): a firing
+  is a `type: "user"` entry with `turnOrigin: "scheduled"` — cron jobs carry
+  the job id in `scheduledTaskId`, the wakeup is matched by
+  `wakeupSource: "loop_wakeup"` plus a timestamp at/after its fire time.
+- **Pruning is in memory only**: fired one-shots and wakeups, expired recurring
+  jobs (past `expires_at`, from `maxAgeMs`), and timers more than 6 h overdue
+  without a firing record are dropped. A timer past its time that has not
+  fired yet (the agent is busy — timers fire only when the REPL is idle) shows
+  `due`.
+- **Recurring next fire**: `next_fire_at` while it is in the future, otherwise
+  recomputed from the 5-field cron in local time (`*`, lists, ranges, `*/n`
+  steps; Vixie day-of-month OR day-of-week when both are restricted). The
+  search steps candidate days, so a cron matching nothing within 31 days costs
+  ~31 day checks, not 45k minute steps. Unparseable or never-matching crons
+  fall back to the human schedule with no time.
+- **`/clear`** keeps jobs and the pending wakeup alive under a new session id:
+  the hook parks the mirror as `pending-clear-<cwd hash>.json` on
+  `SessionEnd clear` and adopts it on the `SessionStart clear` that follows
+  ~250 ms later (same cwd, within 30 s).
+- Rendering: `⏰ 17:02 "label"` for one timer, `⏰ 3 · next 17:02 "label"` for
+  several (soonest first, due first), `HH:MM` inside 24 h, else `Dec 31 23:07`;
+  labels truncate to 24 chars with `…`; a wakeup counts as a timer with its
+  `reason` as the label. The whole segment is wrapped in a `try/except` — a
+  failure costs the segment, never the line.
+
+The store location honours `CLAUDE_TIMERS_STATE_DIR` on both sides (hook and
+status line); the test runner sets it so tests never touch `~/.claude/timers/`.
 
 ## Extension points
 
