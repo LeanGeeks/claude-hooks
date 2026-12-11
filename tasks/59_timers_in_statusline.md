@@ -1,6 +1,6 @@
 # Task 59 — Show pending timers (CronCreate / ScheduleWakeup) in the status line
 
-**Status:** implemented and reviewed 2026-12-11 (full suite: 3669 tests, OK); awaiting rollout · **Type:** feature (statusline + new hook module + installer) · **Created:** 2026-12-09 · **Rev:** 3
+**Status:** deployed and live-verified 2026-12-11 (`c3fac07`, `6e94e40`; full suite: 3674 tests, OK) · **Type:** feature (statusline + new hook module + installer) · **Created:** 2026-12-09 · **Rev:** 3
 
 > Rev 2 (2026-12-09), after review:
 > - The open questions about hook payloads and fired timers were answered by experiment (§Facts).
@@ -319,6 +319,19 @@ All three were resolved by the live experiments recorded under §Facts (F7–F9;
   - a recurring job shows its next fire time; `CronDelete` removes it;
   - `ScheduleWakeup` (in `/loop`) shows, and disappears after it fires;
   - restarting the session (`claude -r`) clears the segment.
+
+### Rollout record (2026-12-11)
+
+- `./install.sh --yes` ran twice on the workstation, between epic-driver ticks. The first run (03:21 local, commit
+  `c3fac07`) wired the timers entries on `SessionStart`/`SessionEnd` only: telegram's install step replaced the whole
+  `PostToolUse` array (I7). Fixed in `6e94e40`; the second run (04:10) left all 20 hook entries as expected — the
+  17 previous ones unchanged plus the three timers entries, each once.
+- **Live check against the installed files**, in a scratch project with the operator's user-level hooks left out
+  (`--setting-sources project`, verbatim copies of the three installed entries): every item above **PASS**, plus the
+  `CronList` reconcile, the `/loop` wakeup not double-counted, `/clear` keeping the timers (the park was adopted
+  under the new session id in 122 ms) and `due` shown for a timer overdue while the agent was busy. Claude Code had
+  auto-updated to 2.1.345 by then; the experiments in §Facts were taken on 2.1.340/2.1.341. Evidence:
+  `agents_output/59_live_check_report.md`.
 
 ## Done when
 
