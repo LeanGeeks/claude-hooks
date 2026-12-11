@@ -434,18 +434,21 @@ feature_telegram_install() {
     # Build PostToolUse and Notification[idle_prompt] hook config.
     # telegram owns PostToolUse and Notification[idle_prompt] only.
     # Notification[permission_prompt] is owned by amux (architecture §7.1).
+    # Append form (same as amux/keep-awake/statusline): telegram runs after
+    # statusline in registry order, and a replace here would discard the
+    # timers PostToolUse entries statusline wired (task 59 live defect).
     HOOKS_JSON=$(echo "$HOOKS_JSON" | jq \
         --arg posttool_path "$GLOBAL_HOOKS_DIR/posttool_hook.py" \
         --arg notification_path "$GLOBAL_HOOKS_DIR/notification_hook.py" \
         '. + {
-            PostToolUse: [{
+            PostToolUse: ((.PostToolUse // []) + [{
                 matcher: "*",
                 hooks: [{
                     type: "command",
                     command: ("python3 " + $posttool_path)
                 }]
-            }],
-            Notification: [
+            }]),
+            Notification: ((.Notification // []) + [
                 {
                     matcher: "idle_prompt",
                     hooks: [{
@@ -457,7 +460,7 @@ feature_telegram_install() {
                         command: ("CLAUDE_HOOK_DEBUG=1 python3 " + $notification_path)
                     }]
                 }
-            ]
+            ])
         }')
 
     log_info "Telegram hooks wired (PostToolUse, Notification[idle_prompt])"

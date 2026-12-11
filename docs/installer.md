@@ -155,8 +155,10 @@ to install.
 
 **`telegram`**
 - Hook modules to `~/.claude/hooks/`
+- `~/.claude/settings.json` — `PostToolUse(*)` hook entry, appended to the
+  event's array (the statusline feature's timers entry on the same event
+  is preserved)
 - `~/.claude/settings.json` — `Notification(idle_prompt)` hook entry
-- `~/.claude/settings.json` — `Notification(permission_prompt)` hook entry
 - Python user-site `.pth` file (relay-server package import path)
 - `~/.local/bin/claude-roles` symlink
 

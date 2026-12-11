@@ -1865,6 +1865,139 @@ class TestTimersHookWiring(InstallerTestBase):
                          ["keep_awake_hook.py", "spawn_producer_hook.py"])
         self.assertEqual(scripts("SessionStart"), [])
 
+    # -------------------------------------------------------------------------
+    # telegram coexistence — the live task-59 defect (2026-12-11)
+    # -------------------------------------------------------------------------
+
+    def _telegram_posttooluse(self) -> list:
+        return [(m, c) for m, c in self._entries("PostToolUse")
+                if "posttool_hook.py" in c]
+
+    def _notification_matchers(self) -> list:
+        return [e.get("matcher")
+                for e in read_settings(self.tmp_home).get("hooks", {})
+                .get("Notification", [])]
+
+    def _hook_scripts(self, event: str) -> list:
+        """Sorted basenames of our hook scripts wired on this event."""
+        hooks_prefix = str(self.tmp_home / ".claude" / "hooks") + "/"
+        return sorted(cmd.split(hooks_prefix)[-1].split(" ")[0]
+                      for _, cmd in self._entries(event))
+
+    def test_posttooluse_entry_survives_telegram_install(self):
+        """The live defect: telegram's install rebuilt PostToolUse with a
+        shallow jq merge, so the timers entry statusline had wired earlier in
+        the same run was silently discarded. With the append form both entries
+        must coexist."""
+        self._run("--only", "statusline,telegram", "--yes")
+
+        timers = self._timers("PostToolUse")
+        self.assertEqual(len(timers), 1, timers)
+        matcher, cmd = timers[0]
+        self.assertEqual(matcher, "CronCreate|CronDelete|CronList|ScheduleWakeup")
+        hook_path = str(self.tmp_home / ".claude" / "hooks" / "timers_hook.py")
+        self.assertEqual(cmd, f"[ -f {hook_path} ] || exit 0; python3 {hook_path}",
+                         "the timers command must be the guarded form")
+
+        telegram = self._telegram_posttooluse()
+        self.assertEqual(len(telegram), 1, telegram)
+        self.assertEqual(telegram[0][0], "*",
+                         "telegram's PostToolUse matcher must be *")
+
+        self.assertEqual(self._notification_matchers(), ["idle_prompt"],
+                         "telegram must wire Notification[idle_prompt]")
+
+    def test_statusline_telegram_amux_keep_awake_coexist(self):
+        """The realistic combination: statusline, telegram, amux, keep-awake in
+        one run. Every event more than one feature wires keeps every owner's
+        entry, with no duplicates."""
+        self._run("--only", "statusline,telegram,amux,profiles,keep-awake", "--yes")
+
+        self.assertEqual(self._hook_scripts("PostToolUse"),
+                         ["posttool_hook.py", "timers_hook.py"])
+        self.assertEqual(self._hook_scripts("SessionStart"),
+                         ["timers_hook.py"])
+        self.assertEqual(self._hook_scripts("SessionEnd"),
+                         ["keep_awake_hook.py", "spawn_producer_hook.py",
+                          "timers_hook.py"])
+        self.assertEqual(sorted(self._notification_matchers()),
+                         ["idle_prompt", "permission_prompt", "permission_prompt"],
+                         "Notification must carry telegram's idle_prompt plus the "
+                         "amux and keep-awake permission_prompt entries")
+
+    def test_replay_repairs_the_broken_live_state(self):
+        """The failure observed on the workstation: settings.json had the timers
+        entries on SessionStart/SessionEnd only (telegram's PostToolUse replace
+        form had discarded the timers PostToolUse entry) with a manifest
+        recording the features installed. A --yes replay must re-wire the
+        timers PostToolUse entry, keep telegram's entry at exactly one, not
+        duplicate the timers SessionStart/SessionEnd entries — and leave the
+        foreign hook groups the real machine carried (hand-added, commands
+        outside ~/.claude/hooks/) untouched."""
+        self._run("--only", "statusline,telegram", "--yes")
+
+        # Break settings into the observed live state: timers PostToolUse gone,
+        # plus the foreign groups the real workstation carried.
+        foreign_posttool = {
+            "matcher": "mcp__browse__browse",
+            "hooks": [{"type": "command",
+                       "command": "python3 /usr/local/my-hooks/browse_log.py"}],
+        }
+        foreign_sessionstart = {
+            "matcher": "*",
+            "hooks": [{"type": "command",
+                       "command": "python3 /usr/local/my-hooks/session_note.py"}],
+        }
+        settings = read_settings(self.tmp_home)
+        settings["hooks"]["PostToolUse"] = (
+            [e for e in settings["hooks"]["PostToolUse"]
+             if not any("timers_hook.py" in h.get("command", "")
+                        for h in e.get("hooks", []))]
+            + [foreign_posttool]
+        )
+        settings["hooks"]["SessionStart"] = (
+            settings["hooks"]["SessionStart"] + [foreign_sessionstart]
+        )
+        _write_settings(self.tmp_home, settings)
+
+        self._run("--yes")
+
+        self.assertEqual(len(self._timers("PostToolUse")), 1,
+                         "replay must restore the timers PostToolUse entry")
+        self.assertEqual(len(self._timers("SessionStart")), 1,
+                         "replay must not duplicate the timers SessionStart entry")
+        self.assertEqual(len(self._timers("SessionEnd")), 1,
+                         "replay must not duplicate the timers SessionEnd entry")
+        self.assertEqual(len(self._telegram_posttooluse()), 1,
+                         "telegram's PostToolUse entry must appear exactly once")
+        # Foreign groups survive the replay byte-for-byte, in place.
+        settings_after = read_settings(self.tmp_home)
+        self.assertIn(foreign_posttool, settings_after["hooks"]["PostToolUse"],
+                      "foreign PostToolUse group must survive the replay")
+        self.assertIn(foreign_sessionstart, settings_after["hooks"]["SessionStart"],
+                      "foreign SessionStart group must survive the replay")
+
+    def test_telegram_install_keeps_timers_when_statusline_is_kept(self):
+        """statusline installed first, telegram installed second (statusline
+        kept): the timers entries must survive telegram's PostToolUse wiring."""
+        self._run("--only", "statusline")
+        self._run("--only", "telegram")
+        for event in ("PostToolUse", "SessionStart", "SessionEnd"):
+            self.assertEqual(len(self._timers(event)), 1, event)
+        self.assertEqual(len(self._telegram_posttooluse()), 1)
+
+    def test_telegram_uninstall_keeps_timers_posttooluse(self):
+        """Uninstalling telegram must remove only its own entries; the timers
+        PostToolUse entry (ownership is per script, not per event) survives."""
+        self._run("--only", "statusline,telegram")
+        self._run("--uninstall", "telegram")
+        self.assertEqual(len(self._timers("PostToolUse")), 1,
+                         "timers PostToolUse entry must survive telegram uninstall")
+        self.assertEqual(self._telegram_posttooluse(), [],
+                         "telegram's PostToolUse entry must be gone")
+        self.assertNotIn("idle_prompt", self._notification_matchers(),
+                         "telegram's Notification entry must be gone")
+
 
 # =============================================================================
 # §7.2 Permissions merge — union and overwrite (task 29-04)

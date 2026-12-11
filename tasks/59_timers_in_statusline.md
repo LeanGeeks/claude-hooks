@@ -257,6 +257,14 @@ All three were resolved by the live experiments recorded under §Facts (F7–F9;
   comparison the shipped `keep_awake_hook.py` no-op measures ≈ 138–194 ms on the same machine. The
   hook is leaner than that no-op; whether to re-spec the target (e.g. as "delta over a trivial hook")
   is the operator's decision, not this task's. §A's sentence is left as written.
+- **I7 (2026-12-11, live-rollout fix).** The workstation's `./install.sh --yes` left the timers entries on
+  `SessionStart`/`SessionEnd` but not on `PostToolUse`: `feature_telegram_install` runs after
+  `feature_statusline_install` (registry order) and rebuilt `PostToolUse`/`Notification` with a shallow jq
+  merge, discarding what earlier features had put on those events — while the installer still reported the
+  timers hooks as wired. Telegram now appends to both events (the `((.X // []) + […])` form the other features
+  use), so the ownership-scoped merge in `_merge_hooks_owned` keeps every owner's entries; five regression
+  tests in `TestTimersHookWiring` cover install, the four-feature combination, the broken-state replay, the
+  keep path and the uninstall path.
 
 ## Out of scope
 
