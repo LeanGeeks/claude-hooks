@@ -83,6 +83,17 @@ def is_not_editable(exc: TelegramApiError) -> bool:
     return "message can't be edited" in (exc.description or "").lower()
 
 
+def is_transient(exc: TelegramApiError) -> bool:
+    """True when the call may well succeed if simply made again later.
+
+    A transport failure (``status_code`` 0: the connection, the TLS handshake
+    or the response was lost), a rate limit (429) or a Telegram server error
+    (5xx). Anything else is Telegram's answer about this message (deleted, not
+    editable, malformed) and repeating the call cannot change it.
+    """
+    return exc.status_code == 0 or exc.status_code == 429 or exc.status_code >= 500
+
+
 @dataclass
 class SentMessage:
     chat_id: int

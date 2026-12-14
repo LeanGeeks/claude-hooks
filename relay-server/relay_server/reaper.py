@@ -89,7 +89,9 @@ from .telegram_backend import (
     TelegramApiError,
     TelegramBackend,
     TelegramForbidden,
+    is_not_editable,
     is_not_modified,
+    is_transient,
 )
 from .waiters import WaiterRegistry
 
@@ -341,6 +343,51 @@ def escalation_banner(payload: dict) -> str:
     return f"{head} — {_ESC_BANNER_TAIL}"
 
 
+def cancelled_copy_body(payload: dict) -> str:
+    """The body a cancelled escalated copy shows: banner, then the untagged body.
+
+    56 "not changed": the banner stays on a cancelled copy. The one definition
+    for :func:`cancel_escalated_children`'s edit and the cleanup sweep's retry
+    of it, so the two cannot drift. An empty body stays empty (no edit is made
+    of it), rather than becoming a banner with nothing under it.
+    """
+    body = render_body(payload, "cancelled")
+    if not body.strip():
+        return body
+    return f"{escalation_banner(payload)}\n\n{body}"
+
+
+async def clear_render_dirty(conn, message_id: int, *, where: str) -> None:  # noqa: ANN001
+    """Clear ``render_dirty`` once a terminal re-render has landed.
+
+    A failure is logged, never raised: the flag left standing only costs one
+    re-render by the cleanup sweep, which produces the same body.
+    """
+
+    def _clear() -> None:
+        with conn:
+            conn.execute(
+                "UPDATE messages SET render_dirty = 0 WHERE id = ?", (message_id,)
+            )
+
+    try:
+        await run_in_thread(_clear)
+    except Exception:
+        logger.exception(
+            "%s: failed to clear render_dirty for message %s", where, message_id
+        )
+
+
+def edit_settles(exc: TelegramApiError) -> bool:
+    """True when a refused terminal edit still leaves nothing to retry.
+
+    "Not modified": the message already reads that way. "Can't be edited": a
+    message sent under the force_reply prompt, which Telegram never lets a bot
+    edit, so a retry by the sweep could only be refused again.
+    """
+    return is_not_modified(exc) or is_not_editable(exc)
+
+
 async def delete_nudge(
     conn,  # sqlite3.Connection — typed loosely to avoid a circular import
     backend: TelegramBackend,
@@ -574,41 +621,45 @@ async def cancel_escalated_children(
         child_id = int(child["id"])
 
         child_payload = payload_for(child)
+        tg_msg_id = int(child["telegram_message_id"])
+        # The copy shows the tag until the edit below lands, so the flip sets
+        # ``render_dirty`` and only a landed edit clears it; a lost edit is
+        # retried by the cleanup sweep. Never for a copy that was not sent
+        # (``telegram_message_id = 0``): there is no message to edit.
+        dirty = 1 if tg_msg_id > 0 and awaits_human(child_payload, "open") else 0
         if final_text is not None:
             child_payload["text"] = strip_tag(final_text)
 
-        def _cancel_child(cid: int = child_id) -> None:
+        def _cancel_child(cid: int = child_id, flag: int = dirty) -> int:
             with conn:
                 cur = conn.execute(
                     "UPDATE messages SET state = 'cancelled',"
-                    " next_nudge_at = NULL, render_dirty = 0"
+                    " next_nudge_at = NULL, render_dirty = ?"
                     " WHERE id = ? AND state = 'open'",
-                    (cid,),
+                    (flag, cid),
                 )
                 if cur.rowcount and final_text is not None:
                     conn.execute(
                         "UPDATE messages SET payload_json = ? WHERE id = ?",
                         (json.dumps(child_payload), cid),
                     )
+                return cur.rowcount
 
         try:
-            await run_in_thread(_cancel_child)
+            flipped = await run_in_thread(_cancel_child)
         except Exception:
             logger.exception(
                 "cancel_escalated_children: failed to cancel child %s", child_id
             )
             continue
 
-        tg_msg_id = int(child["telegram_message_id"])
         if tg_msg_id > 0:
             # Only edit Telegram messages that were actually sent.
-            body = render_body(child_payload, "cancelled")
+            # Derived again from the stored payload, so this stays
+            # byte-identical however often it runs (no stacking).
+            body = cancelled_copy_body(child_payload)
+            settled = not body.strip()
             if body.strip():
-                # 56 "not changed": the banner stays on a cancelled copy —
-                # the losing edit keeps the line the copy was sent with.
-                # Derived again from the stored payload, so this stays
-                # byte-identical however often it runs (no stacking).
-                body = f"{escalation_banner(child_payload)}\n\n{body}"
                 try:
                     await backend.edit_message(
                         chat_id=int(child["telegram_chat_id"]),
@@ -616,21 +667,29 @@ async def cancel_escalated_children(
                         text=body,
                         keyboard=None,
                     )
+                    settled = True
                 except TelegramApiError as exc:
-                    if not is_not_modified(exc):
+                    if edit_settles(exc):
+                        settled = True
+                    else:
                         logger.warning(
                             "cancel_escalated_children: edit failed for child %s (%s)"
-                            " (best-effort)",
+                            " (render_dirty left for the sweep)",
                             child_id,
                             exc.description,
                         )
                 except Exception:  # noqa: BLE001
                     logger.warning(
                         "cancel_escalated_children: edit failed for child %s"
-                        " (best-effort)",
+                        " (render_dirty left for the sweep)",
                         child_id,
                         exc_info=True,
                     )
+            # Only the call that flipped the copy owns its flag.
+            if flipped and dirty and settled:
+                await clear_render_dirty(
+                    conn, child_id, where="cancel_escalated_children"
+                )
 
             await delete_nudge(
                 conn,
@@ -706,16 +765,24 @@ async def reaper_tick(
 
         # Transition to 'expired' in the DB first so that the state is
         # durable even if the Telegram call fails.
-        # ``next_nudge_at`` and ``render_dirty`` are cleared with the flip:
-        # every terminal transition ends the ladder, and the text edit below
-        # renders the row untagged, so nothing is left for the cleanup sweep.
-        def _mark_expired(mid=message_id) -> int:
+        # ``next_nudge_at`` is cleared with the flip: every terminal transition
+        # ends the ladder. ``render_dirty`` is set iff the message showed the
+        # tag, and cleared below only once the untagged edit has landed, so an
+        # edit lost to a passing failure is retried by the cleanup sweep.
+        payload = payload_for(row)
+        dirty = (
+            1
+            if int(tg_message_id or 0) > 0 and awaits_human(payload, "open")
+            else 0
+        )
+
+        def _mark_expired(mid=message_id, flag: int = dirty) -> int:
             with conn:
                 cur = conn.execute(
                     "UPDATE messages SET state = 'expired',"
-                    " next_nudge_at = NULL, render_dirty = 0"
+                    " next_nudge_at = NULL, render_dirty = ?"
                     " WHERE id = ? AND state = 'open'",
-                    (mid,),
+                    (flag, mid),
                 )
                 return cur.rowcount
 
@@ -755,7 +822,8 @@ async def reaper_tick(
         # tag survives its own expiry. Rows with no stored body (legacy or
         # unreadable payloads) get the keyboard strip alone rather than an empty
         # edit Telegram would reject.
-        body = render_body(payload_for(row), "expired")
+        body = render_body(payload, "expired")
+        settled = not body.strip()
         if body.strip():
             try:
                 await backend.edit_message(
@@ -764,22 +832,27 @@ async def reaper_tick(
                     text=body,
                     keyboard=None,
                 )
+                settled = True
             except TelegramApiError as exc:
                 # A body that already reads that way is the common correct case.
-                if not is_not_modified(exc):
+                if edit_settles(exc):
+                    settled = True
+                else:
                     logger.warning(
                         "reaper: text edit failed for message %s (%s)"
-                        " (best-effort, continuing)",
+                        " (render_dirty left for the sweep)",
                         message_id,
                         exc.description,
                     )
             except Exception:
                 logger.warning(
                     "reaper: text edit failed for message %s"
-                    " (best-effort, continuing)",
+                    " (render_dirty left for the sweep)",
                     message_id,
                     exc_info=True,
                 )
+        if dirty and settled:
+            await clear_render_dirty(conn, message_id, where="reaper")
 
         # Best-effort keyboard strip.
         try:
@@ -910,7 +983,8 @@ async def _cleanup_sweep(conn, backend: TelegramBackend) -> None:  # noqa: ANN00
     def _fetch_stale() -> list:
         return conn.execute(
             "SELECT id, telegram_chat_id, telegram_message_id, payload_json,"
-            " answer_json, state, render_dirty, nudge_tg_message_id"
+            " answer_json, state, render_dirty, nudge_tg_message_id,"
+            " parent_message_id"
             " FROM messages"
             " WHERE state != 'open'"
             "   AND (render_dirty = 1 OR nudge_tg_message_id IS NOT NULL)"
@@ -927,8 +1001,17 @@ async def _cleanup_sweep(conn, backend: TelegramBackend) -> None:  # noqa: ANN00
         if row["render_dirty"]:
             # One renderer for every terminal re-render: an answered row gets
             # body + answer line + provenance here, a cancelled/expired row
-            # its plain untagged body — exactly what the row's state says.
-            body = render_body_row(row)
+            # its plain untagged body — exactly what the row's state says. A
+            # cancelled escalated copy keeps its banner, as its cancel edit
+            # wrote it (:func:`cancelled_copy_body`).
+            if row["state"] == "cancelled" and row["parent_message_id"] is not None:
+                body = cancelled_copy_body(payload_for(row))
+            else:
+                body = render_body_row(row)
+            # Set when the edit failed for a passing reason (the connection,
+            # a rate limit, a Telegram server error): the flag stays and the
+            # next tick tries again.
+            keep_flag = False
             if row["state"] == "answered" and is_force_reply_row(row):
                 # 57-08: a force-reply-sent message refuses every edit, so
                 # this class's net is the guarded confirmation REPLY — the
@@ -941,8 +1024,9 @@ async def _cleanup_sweep(conn, backend: TelegramBackend) -> None:  # noqa: ANN00
                         conn, backend, row=row, text=body, message_id=message_id
                     )
             # A row with no readable body gets no edit — an empty
-            # ``editMessageText`` is a guaranteed Telegram rejection.
-            elif body.strip():
+            # ``editMessageText`` is a guaranteed Telegram rejection — and
+            # neither does a row whose send never recorded a Telegram id.
+            elif body.strip() and int(row["telegram_message_id"] or 0) > 0:
                 try:
                     await backend.edit_message(
                         chat_id=chat_id,
@@ -954,11 +1038,14 @@ async def _cleanup_sweep(conn, backend: TelegramBackend) -> None:  # noqa: ANN00
                     # A late PATCH racing the sweep leaves the body already
                     # reading this way — the expected outcome, not a fault.
                     if not is_not_modified(exc):
+                        keep_flag = is_transient(exc)
                         logger.warning(
-                            "reaper: cleanup edit failed for message %s (%s)"
-                            " (best-effort, continuing)",
+                            "reaper: cleanup edit failed for message %s (%s)%s",
                             message_id,
                             exc.description,
+                            " (retrying next tick)"
+                            if keep_flag
+                            else " (best-effort, continuing)",
                         )
                 except Exception:  # noqa: BLE001
                     logger.warning(
@@ -968,24 +1055,16 @@ async def _cleanup_sweep(conn, backend: TelegramBackend) -> None:  # noqa: ANN00
                         exc_info=True,
                     )
 
-            # Cleared regardless of the write's outcome (edit or confirmation
-            # send alike): a message that can never be written again — deleted
-            # by the user, or force-reply-class and refused — must not be
-            # retried every 30 s for the rest of the process's life.
-            def _clear_flag(mid: int = message_id) -> None:
-                with conn:
-                    conn.execute(
-                        "UPDATE messages SET render_dirty = 0 WHERE id = ?",
-                        (mid,),
-                    )
-
-            try:
-                await run_in_thread(_clear_flag)
-            except Exception:
-                logger.exception(
-                    "reaper: failed to clear render_dirty for message %s",
-                    message_id,
-                )
+            # Cleared whatever the write's outcome (edit or confirmation send
+            # alike) except a passing failure of the edit: a message that can
+            # never be written again — deleted by the user, or
+            # force-reply-class and refused — must not be retried every 30 s
+            # for the rest of the process's life. A lost connection, a rate
+            # limit or a Telegram server error says nothing about the message,
+            # and clearing on it is how a closed question kept its tag (live
+            # row 10593).
+            if not keep_flag:
+                await clear_render_dirty(conn, message_id, where="reaper")
 
         await delete_nudge(
             conn,
