@@ -600,3 +600,166 @@ async def test_cross_installation_isolation_404(
 
     r = await isolation_client.delete(f"/v1/messages/{msg}", headers=auth_b)
     assert r.status_code == 404
+
+
+# ---- A cancel whose tag edit did not land (live row 10593) -----------------
+#
+# The cancel used to clear ``render_dirty`` in the flip, before its edit. A
+# dropped connection to Telegram then left the tag on a closed message for good,
+# while the keyboard strip (a separate call) went through: ``#unanswered`` with
+# no buttons. The flag now stays until the edit lands, and the reaper's cleanup
+# sweep retries it.
+
+
+def _render_dirty(db_path: str, msg_id: int) -> int:
+    conn = connect(db_path)
+    try:
+        return conn.execute(
+            "SELECT render_dirty FROM messages WHERE id = ?", (msg_id,)
+        ).fetchone()["render_dirty"]
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_clears_render_dirty_when_its_edit_lands(
+    app_client: httpx.AsyncClient,
+    seeded: dict[str, object],
+    backend: FakeTelegramBackend,
+    db_path: str,
+) -> None:
+    token = seeded["token"]
+    msg_id = await _create(app_client, token)
+    r = await app_client.post(
+        f"/v1/messages/{msg_id}/cancel",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert r.status_code == 200, r.text
+    assert _render_dirty(db_path, msg_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_whose_edit_fails_leaves_the_tag_to_the_sweep(
+    app_client: httpx.AsyncClient,
+    seeded: dict[str, object],
+    backend: FakeTelegramBackend,
+    db_path: str,
+) -> None:
+    from relay_server.reaper import _cleanup_sweep
+
+    token = seeded["token"]
+    msg_id = await _create(app_client, token, text="F-16 backfills")
+    tg_id = backend.sent[-1].message_id
+
+    real_edit = backend.edit_message
+
+    async def _drop(**_kwargs):
+        raise TelegramApiError(0, "transport: ConnectError: ")
+
+    backend.edit_message = _drop  # type: ignore[method-assign]
+    r = await app_client.post(
+        f"/v1/messages/{msg_id}/cancel",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert r.status_code == 200, r.text
+    assert any(c.method == "edit_reply_markup" for c in backend.calls)
+    assert _render_dirty(db_path, msg_id) == 1, (
+        "the tag edit failed, yet nothing is left to retry it"
+    )
+
+    backend.edit_message = real_edit  # type: ignore[method-assign]
+    conn = connect(db_path)
+    try:
+        await _cleanup_sweep(conn, backend)
+    finally:
+        conn.close()
+    edits = [
+        c
+        for c in backend.calls
+        if c.method == "edit_message" and c.kwargs["telegram_message_id"] == tg_id
+    ]
+    assert edits, "the sweep did not re-render the cancelled message"
+    assert edits[-1].kwargs["text"] == "F-16 backfills"
+    assert TAG not in edits[-1].kwargs["text"]
+    assert _render_dirty(db_path, msg_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_with_final_text_whose_edit_fails_keeps_the_flag(
+    app_client: httpx.AsyncClient,
+    seeded: dict[str, object],
+    backend: FakeTelegramBackend,
+    db_path: str,
+) -> None:
+    token = seeded["token"]
+    msg_id = await _create(app_client, token)
+
+    async def _drop(**_kwargs):
+        raise TelegramApiError(0, "transport: ConnectError: ")
+
+    backend.edit_message = _drop  # type: ignore[method-assign]
+    r = await app_client.post(
+        f"/v1/messages/{msg_id}/cancel",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"final_text": "withdrawn"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json() == {"final_text_shown": "failed"}
+    assert _render_dirty(db_path, msg_id) == 1
+    assert _stored_text(db_path, msg_id) == "withdrawn"
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_a_force_reply_question_settles_the_flag(
+    app_client: httpx.AsyncClient,
+    seeded: dict[str, object],
+    backend: FakeTelegramBackend,
+    db_path: str,
+) -> None:
+    """Telegram refuses every edit of a no-buttons question; the sweep could
+    only be refused again, so the flag must not stay for it."""
+    token = seeded["token"]
+    r = await app_client.post(
+        "/v1/messages",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "kind": "question",
+            "text": "type it",
+            "keyboard": None,
+            "reply_required": True,
+            "ttl_sec": 60,
+        },
+    )
+    assert r.status_code == 200, r.text
+    msg_id = r.json()["message_id"]
+    r = await app_client.post(
+        f"/v1/messages/{msg_id}/cancel",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert r.status_code == 200, r.text
+    assert _render_dirty(db_path, msg_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_second_cancel_does_not_touch_the_flag(
+    app_client: httpx.AsyncClient,
+    seeded: dict[str, object],
+    backend: FakeTelegramBackend,
+    db_path: str,
+) -> None:
+    """The live failure had two cancels 250 ms apart. Only the one that flipped
+    the row owns the re-render; the other must not clear its flag."""
+    token = seeded["token"]
+    msg_id = await _create(app_client, token)
+
+    async def _drop(**_kwargs):
+        raise TelegramApiError(0, "transport: ConnectError: ")
+
+    backend.edit_message = _drop  # type: ignore[method-assign]
+    for _ in range(2):
+        r = await app_client.post(
+            f"/v1/messages/{msg_id}/cancel",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert r.status_code == 200, r.text
+    assert _render_dirty(db_path, msg_id) == 1

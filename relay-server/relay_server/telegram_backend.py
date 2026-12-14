@@ -7,6 +7,7 @@ The ``TelegramBackend`` protocol is the seam.
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import logging
 from dataclasses import dataclass, field
@@ -407,19 +408,59 @@ class HttpTelegramBackend:
         if self._owns_client:
             await self._client.aclose()
 
-    # TODO(phase-3?): retry transient 5xx and 429 responses with backoff.
-    # Today every call is one-shot — sufficient for Phase 2 since the relay's
-    # callers retry the higher-level API operation on their own, but a small
-    # retry loop here would smooth over Telegram's occasional flakiness.
+    # Pauses before each retry of a call whose connection could not be opened.
+    # Only that failure is retried: the request never left this host, so even a
+    # ``sendMessage`` cannot be duplicated by a retry. A failure after the
+    # request went out (read timeout, dropped response) stays one-shot — it may
+    # have been delivered. Live row 10593: a TLS handshake to api.telegram.org
+    # failed once and cost a closed question its tag edit.
+    # ``ConnectTimeout`` is deliberately not retried: each attempt already spent
+    # the full client timeout (15 s), and three would outlast the hook client's
+    # 35 s read timeout on the relay, whose own retry could then duplicate a
+    # message. A refused or reset connection fails fast, so retrying it costs
+    # about the pauses below.
+    # TODO(phase-3?): retry 5xx and 429 responses with backoff as well.
+    _CONNECT_RETRY_DELAYS: tuple[float, ...] = (0.5, 1.5)
+
     async def _call(self, method: str, payload: dict[str, Any]) -> dict[str, Any]:
         url = f"{self._base}/{method}"
         # Strip None values — Telegram rejects null for some fields.
         clean = {k: v for k, v in payload.items() if v is not None}
-        try:
-            r = await self._client.post(url, json=clean)
-        except httpx.HTTPError as exc:
-            logger.exception("telegram transport error: %s %s", method, exc)
-            raise TelegramApiError(0, f"transport: {exc}") from exc
+        delays = iter(self._CONNECT_RETRY_DELAYS)
+        while True:
+            try:
+                r = await self._client.post(url, json=clean)
+                break
+            except httpx.ConnectError as exc:
+                delay = next(delays, None)
+                if delay is None:
+                    logger.exception(
+                        "telegram transport error: %s %s: %s",
+                        method,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    raise TelegramApiError(
+                        0, f"transport: {type(exc).__name__}: {exc}"
+                    ) from exc
+                logger.warning(
+                    "telegram connect failed: %s %s: %s (retrying in %.1fs)",
+                    method,
+                    type(exc).__name__,
+                    exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+            except httpx.HTTPError as exc:
+                logger.exception(
+                    "telegram transport error: %s %s: %s",
+                    method,
+                    type(exc).__name__,
+                    exc,
+                )
+                raise TelegramApiError(
+                    0, f"transport: {type(exc).__name__}: {exc}"
+                ) from exc
 
         # Telegram returns 200 with ``ok: false`` for app-level errors, and
         # 403 / 4xx for transport-level ones. Handle both.

@@ -225,3 +225,86 @@ async def test_send_reply_quotes_the_target() -> None:
     }
     # A nudge never carries a keyboard — the buttons live on the original.
     assert "reply_markup" not in body
+
+
+# ---- Connection failures (live row 10593) ----------------------------------
+#
+# A TLS handshake to api.telegram.org failed once and a closed question kept its
+# ``#unanswered`` tag. A call whose connection could not be opened never reached
+# Telegram, so it is retried; a failure after the request went out is not.
+
+
+def _no_wait(backend: HttpTelegramBackend) -> HttpTelegramBackend:
+    backend._CONNECT_RETRY_DELAYS = (0.0, 0.0)
+    return backend
+
+
+@pytest.mark.asyncio
+async def test_connect_error_is_retried_until_the_call_lands() -> None:
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise httpx.ConnectError("handshake failed", request=request)
+        return httpx.Response(200, json={"ok": True, "result": True})
+
+    backend = _no_wait(_make_backend(handler))
+    try:
+        await backend.edit_message(
+            chat_id=1, telegram_message_id=2, text="body", keyboard=None
+        )
+    finally:
+        await backend.aclose()
+    assert len(attempts) == 3
+
+
+@pytest.mark.asyncio
+async def test_connect_error_gives_up_after_the_retries() -> None:
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        raise httpx.ConnectError("handshake failed", request=request)
+
+    backend = _no_wait(_make_backend(handler))
+    try:
+        with pytest.raises(TelegramApiError) as info:
+            await backend.edit_message(
+                chat_id=1, telegram_message_id=2, text="body", keyboard=None
+            )
+    finally:
+        await backend.aclose()
+    assert len(attempts) == 3
+    # The exception's class is named: a bare ConnectError stringifies to "".
+    assert "ConnectError" in info.value.description
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "exc_type",
+    # ReadTimeout: may follow a delivered sendMessage; a retry could post the
+    # question twice. ConnectTimeout: each attempt already took the full client
+    # timeout, and retries would outlast the hook client's wait on the relay.
+    [httpx.ReadTimeout, httpx.ConnectTimeout],
+)
+async def test_timeouts_are_not_retried(exc_type) -> None:
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        raise exc_type("no response", request=request)
+
+    backend = _no_wait(_make_backend(handler))
+    try:
+        with pytest.raises(TelegramApiError):
+            await backend.send_message(
+                chat_id=1,
+                text="?",
+                keyboard=[[{"label": "Yes", "value": "y"}]],
+                reply_required=False,
+                message_id=7,
+            )
+    finally:
+        await backend.aclose()
+    assert len(attempts) == 1

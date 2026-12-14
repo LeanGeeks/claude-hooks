@@ -1010,31 +1010,49 @@ def create_app(
         end_text = await _cancel_final_text(request)
         row = await _load_message(conn, message_id, installation_id)
 
-        # The flip retires the nudge ladder and clears ``render_dirty`` in the
-        # same transaction: a terminal row has nothing left to schedule, and the
-        # re-render below is the render the flag would have asked for.
+        # The flip retires the nudge ladder and, in the same transaction, sets
+        # ``render_dirty`` iff the open message carried the tag: the chat shows
+        # ``#unanswered`` until the re-render below lands. The flag is cleared
+        # only once it has, so an edit lost to a passing failure (a dropped
+        # connection to Telegram, live row 10593) is retried by the reaper's
+        # cleanup sweep instead of leaving the tag on a closed message forever.
         def _cancel() -> int:
             with conn:
                 cur = conn.execute(
-                    "UPDATE messages SET state='cancelled',"
-                    " next_nudge_at = NULL, render_dirty = 0"
+                    "UPDATE messages SET state='cancelled', next_nudge_at = NULL"
                     " WHERE id=? AND state='open'",
                     (message_id,),
                 )
-                if cur.rowcount and end_text is not None:
+                if not cur.rowcount:
+                    return 0
+                current = conn.execute(
+                    "SELECT payload_json FROM messages WHERE id=?",
+                    (message_id,),
+                ).fetchone()
+                payload = _payload_for(current)
+                dirty = 1 if awaits_human(payload, "open") else 0
+                if end_text is not None:
                     # Only the call that flipped the row owns its text; a row
                     # that was already terminal keeps what it has.
-                    current = conn.execute(
-                        "SELECT payload_json FROM messages WHERE id=?",
-                        (message_id,),
-                    ).fetchone()
-                    payload = _payload_for(current)
                     payload["text"] = strip_tag(end_text)
                     conn.execute(
-                        "UPDATE messages SET payload_json=? WHERE id=?",
-                        (json.dumps(payload), message_id),
+                        "UPDATE messages SET payload_json=?, render_dirty=?"
+                        " WHERE id=?",
+                        (json.dumps(payload), dirty, message_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE messages SET render_dirty=? WHERE id=?",
+                        (dirty, message_id),
                     )
                 return cur.rowcount
+
+        def _clear_render_dirty() -> None:
+            with conn:
+                conn.execute(
+                    "UPDATE messages SET render_dirty = 0 WHERE id = ?",
+                    (message_id,),
+                )
 
         flipped = await run_in_thread(_cancel)
         # What became of the caller's ``final_text`` in the chat. Reported back
@@ -1059,6 +1077,9 @@ def create_app(
             # (group finalization writes text the payload does not carry).
             fresh = await _load_message(conn, message_id, installation_id)
             body_text = render_body_row(fresh)
+            # Whether the chat is settled: the body reads as rendered, or no
+            # edit can ever change it. Anything else keeps ``render_dirty``.
+            settled = not body_text.strip()
             if body_text.strip():
                 try:
                     await backend.edit_message(
@@ -1068,12 +1089,17 @@ def create_app(
                         keyboard=None,
                     )
                     shown = "edit"
+                    settled = True
                 except TelegramApiError as exc:
                     if _is_not_modified(exc):
                         # An already-untagged body is the common case, not a
                         # fault: the message reads the way the caller wants.
                         shown = "edit"
+                        settled = True
                     elif _is_not_editable(exc):
+                        # Telegram refuses every edit of this message, so the
+                        # sweep could only be refused again.
+                        settled = True
                         # A question with no buttons went out with Telegram's
                         # force_reply prompt, and Telegram never lets a bot edit
                         # such a message. With a ``final_text`` the human must
@@ -1088,7 +1114,7 @@ def create_app(
                     else:
                         logger.warning(
                             "cancel_message: telegram rejected text edit for"
-                            " %s: %s",
+                            " %s: %s (render_dirty left for the sweep)",
                             message_id,
                             exc.description,
                         )
@@ -1097,9 +1123,18 @@ def create_app(
                     # raises it too and owns the unbind/409 response.
                     logger.warning(
                         "cancel_message: text edit failed for %s"
-                        " (best-effort, continuing)",
+                        " (render_dirty left for the sweep)",
                         message_id,
                         exc_info=True,
+                    )
+            if settled:
+                try:
+                    await run_in_thread(_clear_render_dirty)
+                except Exception:  # noqa: BLE001
+                    # The sweep re-renders the same body and clears it.
+                    logger.exception(
+                        "cancel_message: failed to clear render_dirty for %s",
+                        message_id,
                     )
         # Cleanup hangs off the transition, not off the flip: a client that
         # cancels a row some other path already answered (the usual
