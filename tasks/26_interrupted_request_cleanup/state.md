@@ -92,6 +92,9 @@ to respect:
 5. **State first, buttons second.** In both layers the row is marked terminal
    before any Telegram call, so a process killed mid-cleanup leaves correct state
    and at worst a stale card the reaper collects. (brd §3 H3)
+   **Superseded for layer 1 by [task 61](../61_interrupted_group_leaves_live_card.md)
+   (2026-12-18):** the signal handler cancels first and marks only confirmed rows, because a
+   marked row is invisible to layer 2. Layer 2 and PostToolUse still mark first.
 6. **A repo edit is not live.** `.claude/hooks/*` reaches `~/.claude/hooks/` only
    through `./install-claude-config.sh`. Any "it works" claim must say which copy
    was tested. (brd §3 H6)
@@ -235,3 +238,7 @@ to respect:
   `terminal` (1511), `timeout` (890) or null, and the 890 `timeout` rows are the
   failure mode this epic exists to remove.
   No cards needed cleaning up by hand.
+- **2026-12-18 — layer 1's order reversed by [task 61](../61_interrupted_group_leaves_live_card.md).** The hook was
+  killed after marking one row of a three-question group and before any cancel. Layer 2 skipped that row, and the
+  card stayed live until the operator tapped it the next morning. 26-01 decision 1 and invariant 5 no longer hold
+  for the signal handler.

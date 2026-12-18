@@ -37,7 +37,9 @@ from .config import RelayConfig, load_config
 from .db import connect, init_schema, load_recipient, run_in_thread
 from .reaper import (
     cancel_escalated_children as _cancel_escalated_children,
+    clear_render_dirty,
     delete_nudge,
+    edit_settles,
     next_nudge_due,
     reaper_loop,
     recipient_windows,
@@ -833,6 +835,25 @@ def create_app(
 
             await run_in_thread(_update_tg_id)
 
+            # The group may have been closed while this member was being sent (a
+            # client interrupted mid-fan-out, task 61). The close skips a member
+            # with no Telegram id yet, so finish it here. The message has been
+            # sent: a failure must not turn the create into an error.
+            if body.group_id is not None:
+                try:
+                    await _close_dead_group(
+                        conn,
+                        backend,
+                        request.app.state.waiters,
+                        installation_id=installation_id,
+                        chat_id=int(chat_id),
+                        group_id=body.group_id,
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "create_message: group check failed for message %s", message_id
+                    )
+
             response_body = CreateMessageResponse(
                 message_id=message_id,
                 telegram_message_id=tg_message_id,
@@ -1154,6 +1175,19 @@ def create_app(
         await _cancel_escalated_children(
             conn, backend, message_id, final_text=end_text
         )
+        # A question group lives or dies whole (task 61): with this member closed
+        # it can never finalize, so its open siblings are closed too. Like the
+        # cascade above, on every call, so a retry completes a partial one.
+        group_id, _ = _group_info(row)
+        if group_id is not None:
+            await _close_dead_group(
+                conn,
+                backend,
+                waiters,
+                installation_id=installation_id,
+                chat_id=int(row["telegram_chat_id"]),
+                group_id=group_id,
+            )
         try:
             # Strip the inline keyboard via the dedicated Bot-API-shaped method.
             await backend.edit_reply_markup(
@@ -2051,6 +2085,105 @@ async def _load_group_members(
     return await run_in_thread(_q)
 
 
+async def _close_dead_group(
+    conn: sqlite3.Connection,
+    backend: TelegramBackend,
+    waiters: WaiterRegistry,
+    *,
+    installation_id: int,
+    chat_id: int,
+    group_id: str,
+) -> bool:
+    """Cancel the open members of a group that can no longer be answered.
+
+    A group finalizes only with an answer from every member, so one cancelled or
+    expired member makes the whole group unanswerable. Its open members must not
+    keep live buttons: a tap would be accepted and go nowhere (task 61, live row
+    11039, whose siblings were cancelled by a client that died before it got to
+    the third).
+
+    Returns True iff the group is dead, whether or not anything was still open.
+    Returns False and touches nothing for a live or an answered group.
+
+    Best-effort towards Telegram and never raises on its account: a member's
+    flip is durable first, and an edit lost to a passing failure leaves
+    ``render_dirty`` set for the reaper's cleanup sweep.
+    """
+    members = [
+        m
+        for m in await _load_group_members(conn, chat_id, group_id)
+        if int(m["installation_id"]) == installation_id
+    ]
+    if not any(m["state"] in ("cancelled", "expired") for m in members):
+        return False
+
+    for member in members:
+        if member["state"] != "open":
+            continue
+        tg_id = int(member["telegram_message_id"] or 0)
+        if tg_id <= 0:
+            # Its send is still in flight. Cancelling it now would strand it: the
+            # message would arrive with live buttons on a row no pass looks at.
+            # The create path closes it as soon as the send has landed.
+            continue
+        member_id = int(member["id"])
+        payload = _payload_for(member)
+        dirty = 1 if awaits_human(payload, "open") else 0
+
+        def _flip(mid: int = member_id, flag: int = dirty) -> int:
+            with conn:
+                cur = conn.execute(
+                    "UPDATE messages SET state = 'cancelled',"
+                    " next_nudge_at = NULL, render_dirty = ?"
+                    " WHERE id = ? AND state = 'open'",
+                    (flag, mid),
+                )
+                return cur.rowcount
+
+        if not await run_in_thread(_flip):
+            continue  # another path closed it, and owns its edit
+
+        body = render_body(payload, "cancelled")
+        settled = not body.strip()
+        if body.strip():
+            try:
+                # ``keyboard=None`` takes the buttons off in the same edit.
+                await backend.edit_message(
+                    chat_id=chat_id,
+                    telegram_message_id=tg_id,
+                    text=body,
+                    keyboard=None,
+                )
+                settled = True
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, TelegramApiError) and edit_settles(exc):
+                    settled = True
+                else:
+                    logger.warning(
+                        "group close: text edit failed for message %s (%s)"
+                        " (render_dirty left for the sweep)",
+                        member_id,
+                        exc,
+                    )
+        if dirty and settled:
+            await clear_render_dirty(conn, member_id, where="group close")
+        await delete_nudge(
+            conn,
+            backend,
+            message_id=member_id,
+            chat_id=chat_id,
+            nudge_tg_message_id=member["nudge_tg_message_id"],
+        )
+        await _cancel_escalated_children(conn, backend, member_id)
+        waiters.notify(member_id)
+        logger.info(
+            "group close: cancelled message %s (group %s is no longer answerable)",
+            member_id,
+            group_id,
+        )
+    return True
+
+
 async def _finalize_group_if_complete(
     conn: sqlite3.Connection,
     backend: TelegramBackend,
@@ -2942,6 +3075,17 @@ async def _handle_grouped_button(
 ) -> None:
     """A tap on a re-answerable grouped message: record the provisional choice,
     re-render with it highlighted, and finalize the group once all are in."""
+    # Nobody is waiting for a group with a closed member: never accept the tap.
+    if row["state"] == "open" and await _close_dead_group(
+        conn,
+        backend,
+        waiters,
+        installation_id=int(row["installation_id"]),
+        chat_id=int(row["telegram_chat_id"]),
+        group_id=group_id,
+    ):
+        await _safe_answer_cb(backend, cb_id, "No longer waiting for an answer")
+        return
     if _is_multi_select(row):
         await _handle_multi_select_button(
             conn, backend, waiters, answer_waiters, row, option_idx, chosen, cb_id,
@@ -3009,6 +3153,23 @@ async def _handle_grouped_reply(
     chat_id = int(row["telegram_chat_id"])
     group_id, group_total = _group_info(row)
     if group_id is None:
+        return
+    if await _close_dead_group(
+        conn,
+        backend,
+        waiters,
+        installation_id=int(row["installation_id"]),
+        chat_id=chat_id,
+        group_id=group_id,
+    ):
+        # Same words as a reply to an already-resolved reminder: the typed
+        # answer reached no one, and silence would hide that.
+        try:
+            await backend.send_text(
+                chat_id=chat_id, text="That one's already been handled."
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("already-handled group reply hint send failed")
         return
     wrote = await _record_provisional(
         conn, int(row["id"]), {"text": text, "via": "reply"}

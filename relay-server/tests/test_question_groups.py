@@ -13,15 +13,24 @@ Covers:
   once every member is answered.
 - A custom text reply is recorded provisionally and reflected in the body.
 - A single-member group finalizes on the first answer.
+- A group with a cancelled or expired member is closed whole and accepts no
+  further answers (task 61).
 """
 
 from __future__ import annotations
+
+import asyncio
 
 import httpx
 import pytest
 
 from relay_server.callback_data import encode as encode_cb
+from relay_server.db import connect
+from relay_server.reaper import reaper_tick
 from relay_server.render import TAG, TAG_LINE
+from relay_server.telegram_backend import TelegramApiError
+from relay_server.tokens import generate_token, hash_token
+from relay_server.waiters import WaiterRegistry
 
 from tests.conftest import TEST_WEBHOOK_SECRET  # type: ignore[attr-defined]
 
@@ -607,3 +616,273 @@ async def test_single_member_group_finalizes_immediately(
     assert a1.json()["answer"]["value"] == "qa0"
     final = [e for e in _edits_for(backend, 1000) if e.kwargs["keyboard"] is None]
     assert final, "single-member group should finalize on first answer"
+
+
+# ---- A group with a closed member (task 61) --------------------------------
+
+
+_YES_NO = [("Yes", "qa0"), ("No", "qa1")]
+
+
+async def _cancel(
+    client: httpx.AsyncClient, token: object, msg_id: int
+) -> httpx.Response:
+    return await client.post(
+        f"/v1/messages/{msg_id}/cancel",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+
+async def _group_of(client: httpx.AsyncClient, token, n: int, gid: str = "g61") -> list[int]:
+    return [
+        await _create_grouped(
+            client, token, group_id=gid, group_total=n, options=_YES_NO, text=f"Q{i}"
+        )
+        for i in range(n)
+    ]
+
+
+def _db_row(db_path: str, msg_id: int) -> dict:
+    conn = connect(db_path)
+    try:
+        return dict(
+            conn.execute("SELECT * FROM messages WHERE id = ?", (msg_id,)).fetchone()
+        )
+    finally:
+        conn.close()
+
+
+def _db_exec(db_path: str, sql: str, args: tuple) -> None:
+    conn = connect(db_path)
+    try:
+        with conn:
+            conn.execute(sql, args)
+    finally:
+        conn.close()
+
+
+def _toasts(backend) -> list:
+    return [
+        c.kwargs.get("text")
+        for c in backend.calls
+        if c.method == "answer_callback_query"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancelling_one_member_closes_its_siblings(
+    app_client: httpx.AsyncClient, seeded: dict[str, object], backend, db_path: str
+) -> None:
+    token = seeded["token"]
+    m1, m2, m3 = await _group_of(app_client, token, 3)
+    _db_exec(
+        db_path, "UPDATE messages SET nudge_tg_message_id = 555 WHERE id = ?", (m1,)
+    )
+
+    # The incident's order: the first member is the one nobody cancels.
+    assert (await _cancel(app_client, token, m2)).status_code == 200
+
+    for mid, tg_id in ((m1, 1000), (m3, 1002)):
+        row = _db_row(db_path, mid)
+        assert row["state"] == "cancelled"
+        assert row["render_dirty"] == 0
+        assert row["next_nudge_at"] is None
+        last = _edits_for(backend, tg_id)[-1]
+        assert last.kwargs["keyboard"] is None
+        assert TAG not in last.kwargs["text"]
+        assert (await _answer(app_client, token, mid)).json()["state"] == "cancelled"
+    assert _db_row(db_path, m1)["nudge_tg_message_id"] is None, "reminder left behind"
+
+    # The client goes on to cancel the rest, as every cleanup path does.
+    assert (await _cancel(app_client, token, m1)).status_code == 200
+    assert (await _cancel(app_client, token, m3)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_closing_a_sibling_wakes_its_long_poll(
+    app_client: httpx.AsyncClient, seeded: dict[str, object], backend
+) -> None:
+    token = seeded["token"]
+    m1, m2 = await _group_of(app_client, token, 2)
+
+    poll = asyncio.create_task(
+        app_client.get(
+            f"/v1/messages/{m1}/answer?wait=20",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    )
+    await asyncio.sleep(0.1)
+    await _cancel(app_client, token, m2)
+    r = await asyncio.wait_for(poll, timeout=5)
+    assert r.json()["state"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed_as", ["cancelled", "expired"])
+@pytest.mark.parametrize("multi", [False, True])
+async def test_tap_on_a_dead_group_is_refused_and_closes_it(
+    app_client: httpx.AsyncClient,
+    seeded: dict[str, object],
+    backend,
+    db_path: str,
+    closed_as: str,
+    multi: bool,
+) -> None:
+    """A member left open by an older relay, an expiry, or an in-flight send."""
+    token = seeded["token"]
+    create = _create_multi if multi else _create_grouped
+    m1 = await create(app_client, token, group_id="g", group_total=2, options=_YES_NO)
+    m2 = await create(app_client, token, group_id="g", group_total=2, options=_YES_NO)
+    _db_exec(db_path, "UPDATE messages SET state = ? WHERE id = ?", (closed_as, m2))
+
+    await _tap(
+        app_client, relay_msg_id=m1, option_idx=1,
+        chat_id=int(seeded["chat_id"]), user_id=int(seeded["bound_user_id"]),
+        update_id=60,
+    )
+
+    row = _db_row(db_path, m1)
+    assert row["state"] == "cancelled"
+    assert row["answer_json"] is None, "a tap nobody waits for was recorded"
+    assert _toasts(backend) == ["No longer waiting for an answer"]
+    assert _edits_for(backend, 1000)[-1].kwargs["keyboard"] is None
+
+
+@pytest.mark.asyncio
+async def test_dead_group_is_not_submitted_by_its_last_tap(
+    app_client: httpx.AsyncClient, seeded: dict[str, object], backend, db_path: str
+) -> None:
+    """A provisional answer on the closed member must not complete the group."""
+    token = seeded["token"]
+    chat_id, user_id = int(seeded["chat_id"]), int(seeded["bound_user_id"])
+    m1, m2 = await _group_of(app_client, token, 2)
+    await _tap(app_client, relay_msg_id=m2, option_idx=0,
+               chat_id=chat_id, user_id=user_id, update_id=61)
+    _db_exec(db_path, "UPDATE messages SET state = 'cancelled' WHERE id = ?", (m2,))
+
+    await _tap(app_client, relay_msg_id=m1, option_idx=0,
+               chat_id=chat_id, user_id=user_id, update_id=62)
+
+    assert _db_row(db_path, m1)["state"] == "cancelled"
+    assert _db_row(db_path, m1)["answer_seq"] is None, "reached the answer feed"
+    assert _toasts(backend)[-1] == "No longer waiting for an answer"
+
+
+@pytest.mark.asyncio
+async def test_reply_to_a_dead_group_says_so(
+    app_client: httpx.AsyncClient, seeded: dict[str, object], backend, db_path: str
+) -> None:
+    token = seeded["token"]
+    m1, m2 = await _group_of(app_client, token, 2)
+    _db_exec(db_path, "UPDATE messages SET state = 'cancelled' WHERE id = ?", (m2,))
+
+    await _reply(
+        app_client, reply_to_tg_id=1000, text="my answer",
+        chat_id=int(seeded["chat_id"]), user_id=int(seeded["bound_user_id"]),
+        update_id=63,
+    )
+
+    row = _db_row(db_path, m1)
+    assert row["state"] == "cancelled"
+    assert row["answer_json"] is None
+    sent = [c.kwargs["text"] for c in backend.calls if c.method == "send_text"]
+    assert sent == ["That one's already been handled."]
+
+
+@pytest.mark.asyncio
+async def test_lost_sibling_edit_is_retried_by_the_sweep(
+    app_client: httpx.AsyncClient, seeded: dict[str, object], backend, db_path: str
+) -> None:
+    token = seeded["token"]
+    m1, m2 = await _group_of(app_client, token, 2)
+    real = backend.edit_message
+
+    async def _edit(**kwargs):
+        if kwargs["telegram_message_id"] == 1000:
+            raise TelegramApiError(0, "transport: ConnectError: ")
+        await real(**kwargs)
+
+    backend.edit_message = _edit
+    assert (await _cancel(app_client, token, m2)).status_code == 200
+    row = _db_row(db_path, m1)
+    assert (row["state"], row["render_dirty"]) == ("cancelled", 1)
+
+    backend.edit_message = real
+    conn = connect(db_path)
+    try:
+        await reaper_tick(conn, backend, WaiterRegistry())
+    finally:
+        conn.close()
+    assert TAG not in _edits_for(backend, 1000)[-1].kwargs["text"]
+    assert _db_row(db_path, m1)["render_dirty"] == 0
+
+
+@pytest.mark.asyncio
+async def test_cancel_leaves_other_groups_and_installations_alone(
+    app_client: httpx.AsyncClient, seeded: dict[str, object], backend, db_path: str
+) -> None:
+    token = seeded["token"]
+    # A second installation bound to the same chat (production has one).
+    other_token = generate_token()
+    _db_exec(
+        db_path,
+        "INSERT INTO installations(label, token_hash, telegram_chat_id,"
+        " bound_user_id, created_at) VALUES ('other', ?, 42, 7, datetime('now'))",
+        (hash_token(other_token),),
+    )
+    m1, m2 = await _group_of(app_client, token, 2, gid="same")
+    other_group, _ = await _group_of(app_client, token, 2, gid="different")
+    (other_inst,) = await _group_of(app_client, other_token, 1, gid="same")
+
+    await _cancel(app_client, token, m1)
+
+    assert _db_row(db_path, m2)["state"] == "cancelled"
+    assert _db_row(db_path, other_group)["state"] == "open"
+    assert _db_row(db_path, other_inst)["state"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_late_cancel_of_an_answered_group_changes_nothing(
+    app_client: httpx.AsyncClient, seeded: dict[str, object], backend, db_path: str
+) -> None:
+    token = seeded["token"]
+    chat_id, user_id = int(seeded["chat_id"]), int(seeded["bound_user_id"])
+    m1, m2 = await _group_of(app_client, token, 2)
+    for n, mid in enumerate((m1, m2)):
+        await _tap(app_client, relay_msg_id=mid, option_idx=0,
+                   chat_id=chat_id, user_id=user_id, update_id=70 + n)
+
+    assert (await _cancel(app_client, token, m1)).status_code == 200
+    assert _db_row(db_path, m1)["state"] == "answered"
+    assert _db_row(db_path, m2)["state"] == "answered"
+
+
+@pytest.mark.asyncio
+async def test_member_still_being_sent_is_closed_once_it_lands(
+    app_client: httpx.AsyncClient, seeded: dict[str, object], backend, db_path: str
+) -> None:
+    """The group is cancelled while its last member's send is in flight. That
+    member has no Telegram id to edit yet, and must not be left live."""
+    token = seeded["token"]
+    (m1,) = await _group_of(app_client, token, 1)
+    sending, release = asyncio.Event(), asyncio.Event()
+    real = backend.send_message
+
+    async def _slow_send(**kwargs):
+        sending.set()
+        await release.wait()
+        return await real(**kwargs)
+
+    backend.send_message = _slow_send
+    create = asyncio.create_task(_group_of(app_client, token, 1))
+    await asyncio.wait_for(sending.wait(), timeout=5)
+    assert (await _cancel(app_client, token, m1)).status_code == 200
+    release.set()
+    (m2,) = await asyncio.wait_for(create, timeout=5)
+
+    row = _db_row(db_path, m2)
+    assert row["telegram_message_id"] == 1001
+    assert (row["state"], row["render_dirty"]) == ("cancelled", 0)
+    last = _edits_for(backend, 1001)[-1]
+    assert last.kwargs["keyboard"] is None
+    assert TAG not in last.kwargs["text"]

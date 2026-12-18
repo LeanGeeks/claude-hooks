@@ -10,6 +10,7 @@ import inspect
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -4980,6 +4981,7 @@ class TestSignalHandler(unittest.TestCase):
         revoked = []
         def fake_revoke(row):
             revoked.append(row.telegram_message_id)
+            return True
 
         with patch.object(self.tpr, "remove_inline_buttons"), \
              patch.object(self.tpr, "set_message_reaction"), \
@@ -5067,6 +5069,7 @@ class TestSignalHandler(unittest.TestCase):
             if row.telegram_message_id == 201:
                 raise RuntimeError("network error")
             revoked.append(row.telegram_message_id)
+            return True
 
         with patch.object(self.hook.telegram_router, "revoke_telegram_message",
                           side_effect=fake_revoke), \
@@ -5077,10 +5080,77 @@ class TestSignalHandler(unittest.TestCase):
         # Row b must still be revoked despite row a failing.
         self.assertIn(202, revoked)
 
-        # Both rows marked terminal (state write happens before revoke).
+        # Only the row whose card is known closed is marked; the other stays
+        # within the orphan sweep's reach (task 61).
         from permission_state_store import get_request
-        self.assertEqual(get_request("int-revoke-fail-a").state, "resolved_terminal")
+        self.assertEqual(get_request("int-revoke-fail-a").state, "pending")
         self.assertEqual(get_request("int-revoke-fail-b").state, "resolved_terminal")
+
+    # ── Task 61: a row is marked only once its card is closed ────────────────
+
+    def _interrupt(self, revoke):
+        with patch.object(self.hook.telegram_router, "revoke_telegram_message",
+                          side_effect=revoke), \
+             patch.object(self.hook.os, "_exit") as exit_:
+            self.hook._on_interrupt(15, None)
+        exit_.assert_called_once_with(0)
+
+    def test_unconfirmed_cancel_leaves_the_row_for_the_sweep(self):
+        """The incident: the handler could not close a card. The row must still
+        be pending, so that the sweep returns it once the owner is gone."""
+        req = self._make_pending("t61-unconfirmed", msg_id=301)
+        self.hook._register_live_row(req)
+        self._interrupt(lambda row: False)
+        self.assertEqual(self.pss.get_request("t61-unconfirmed").state, "pending")
+
+        rows = [json.loads(l) for l in self.state_file.read_text().splitlines()]
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        for r in rows:
+            r["owner_pid"] = dead.pid
+        self.state_file.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        swept = self.pss.sweep_orphaned_requests()
+        self.assertEqual([r.telegram_message_id for r in swept], [301])
+
+    def test_no_row_is_marked_before_its_cancel_is_sent(self):
+        """A kill during the cancels must find every row still pending."""
+        for n in (1, 2, 3):
+            self.hook._register_live_row(
+                self._make_pending(f"t61-order-{n}", msg_id=310 + n))
+        seen = []
+
+        def revoke(row):
+            seen.append(self.pss.get_request(row.request_id).state)
+            return True
+
+        self._interrupt(revoke)
+        self.assertEqual(seen, ["pending"] * 3)
+        for n in (1, 2, 3):
+            self.assertEqual(
+                self.pss.get_request(f"t61-order-{n}").state, "resolved_terminal")
+
+    def test_cancels_run_in_parallel_within_one_budget(self):
+        """One hung cancel neither blocks the others nor outlasts the budget."""
+        release = threading.Event()
+        self.addCleanup(release.set)
+        # All three must be in flight together, or the barrier breaks.
+        barrier = threading.Barrier(3, timeout=5)
+        for n in (1, 2, 3):
+            self.hook._register_live_row(
+                self._make_pending(f"t61-par-{n}", msg_id=320 + n))
+
+        def revoke(row):
+            barrier.wait()
+            if row.telegram_message_id == 321:
+                release.wait(30)
+            return True
+
+        started = time.monotonic()
+        self._interrupt(revoke)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.pss.get_request("t61-par-1").state, "pending")
+        self.assertEqual(self.pss.get_request("t61-par-2").state, "resolved_terminal")
+        self.assertEqual(self.pss.get_request("t61-par-3").state, "resolved_terminal")
 
     # ── Case 7 ───────────────────────────────────────────────────────────────
 

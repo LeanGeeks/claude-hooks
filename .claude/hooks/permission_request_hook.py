@@ -112,16 +112,64 @@ _LIVE_ROWS: "OrderedDict[str, PermissionRequest]" = OrderedDict()
 _handler_armed = False
 
 
+# Shared budget for every card's cancel when the hook is interrupted. The harness
+# kills the process shortly after the SIGTERM, so this must stay short.
+INTERRUPT_REVOKE_BUDGET = 1.0  # seconds
+
+
 def _on_interrupt(signum, frame):
-    """Signal handler: mark live rows terminal and strip Telegram buttons.
+    """Signal handler: strip Telegram buttons, then mark the closed rows terminal.
 
     The debug_log line is the epic's probe (§5): if it appears in the log,
     the harness sent a catchable signal (not SIGKILL) and layer 1 worked.
+
+    **Buttons first, state second** (task 61, reversing 26-01 decision 1). The
+    orphan sweep repairs only rows that are still ``pending``, so a row marked
+    terminal before its cancel landed is out of its reach: the process was
+    killed in between and the card stayed live for hours. A row is therefore
+    marked only once its card is confirmed closed. Every other row stays
+    ``pending`` with a dead owner, which is exactly what the sweep closes; a
+    cancel it repeats is harmless (the relay's is idempotent).
     """
     debug_log(f"Interrupt: signal {signum}; revoking {len(_LIVE_ROWS)} live row(s)")
     rows = list(_LIVE_ROWS.values())
     _LIVE_ROWS.clear()
+
+    with_card = [
+        row for row in rows if row.telegram_message_id and telegram_router is not None
+    ]
+    closed = set()      # request_ids whose cancel the relay confirmed
+
+    def _revoke(row):
+        try:
+            if telegram_router.revoke_telegram_message(row):
+                closed.add(row.request_id)
+        except Exception as e:  # noqa: BLE001 — H1
+            debug_log(f"Interrupt: revoke of {row.telegram_message_id} failed: {e}")
+
+    # One thread per card: one slow cancel must not use up the others' budget.
+    threads = [threading.Thread(target=_revoke, args=(row,), daemon=True)
+               for row in with_card]
+    started = []
+    for t in threads:
+        try:
+            t.start()
+            started.append(t)
+        except Exception as e:  # noqa: BLE001 — nothing may escape the handler
+            debug_log(f"Interrupt: revoke thread not started: {e}")
+    deadline = time.monotonic() + INTERRUPT_REVOKE_BUDGET   # bounded; 26-01 decision 5
+    for t in started:
+        t.join(max(0.0, deadline - time.monotonic()))
+
+    unconfirmed = {row.request_id for row in with_card} - closed
+    if unconfirmed:
+        debug_log(
+            f"Interrupt: {len(unconfirmed)} card(s) not confirmed closed; "
+            f"left pending for the orphan sweep: {', '.join(sorted(unconfirmed))}"
+        )
     for row in rows:
+        if row.request_id in unconfirmed:
+            continue
         try:
             update_request_state(
                 row.request_id,
@@ -131,18 +179,6 @@ def _on_interrupt(signum, frame):
             )
         except Exception as e:          # noqa: BLE001 — H1
             debug_log(f"Interrupt: row {row.request_id} not marked: {e}")
-
-    def _revoke_all():
-        for row in rows:
-            if row.telegram_message_id and telegram_router is not None:
-                try:
-                    telegram_router.revoke_telegram_message(row)
-                except Exception as e:  # noqa: BLE001 — H1
-                    debug_log(f"Interrupt: revoke of {row.telegram_message_id} failed: {e}")
-
-    t = threading.Thread(target=_revoke_all, daemon=True)
-    t.start()
-    t.join(1.0)                 # bounded; see decision 5
     os._exit(0)
 
 
