@@ -1,6 +1,6 @@
 # Task 61 — An interrupted question group can leave one card live, and its taps go nowhere
 
-**Status:** in progress · **Type:** fix · **Created:** 2026-12-18 · **Rev:** 2
+**Status:** done · **Type:** fix · **Created:** 2026-12-18 · **Rev:** 2
 
 Found from live use: a Telegram question still had its buttons and `#unanswered` the morning after the
 session that asked it had moved on. The operator tapped an option, the chat accepted it, and nothing
@@ -146,3 +146,12 @@ questions and permission prompts, and the relay fix covers any client that dies 
   member whose Telegram send was still in flight; the message would then have arrived with live buttons on a
   cancelled row, beyond the reach of both expiry and the sweep. Now handled by the create path, with a test. Also:
   a revoke thread that fails to start can no longer raise out of the signal handler.
+- **2026-12-18 — rolled out** (operator's go-ahead in the conversation). Commit `4355eb2`.
+  - Relay on h02, 07:39Z: healthy about 17 s after the restart; 10,982 messages, 7 installations and schema 7 unchanged;
+    no flagged rows, no 5xx in the log. Rollback image: `relay-server-relay:pre-61`.
+  - Live check with a two-question test group (11066, 11067; deleted afterwards): cancelling one closed the other
+    in 0.30 s, and the client's later cancel of it still succeeded.
+  - `./install.sh --yes` on h02 and on the workstation (between driver ticks): `settings.json` identical before and
+    after, installed hook matches the repo, listener on h02 active.
+  - The hook half has not been exercised by a real interrupt yet. Evidence to look for after one:
+    `Interrupt: signal 15` in `~/.claude/permission_request_debug.log`, and no `open` member left in that group.
