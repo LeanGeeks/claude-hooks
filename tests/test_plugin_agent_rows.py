@@ -126,14 +126,14 @@ class AgentRowsCliTest(unittest.TestCase):
 
 
 class MarketplaceManifestTest(unittest.TestCase):
-    """The repository's marketplace: one entry, read from this checkout (brd D2)."""
+    """The repository's marketplace: its mods, read from this checkout (brd D2)."""
 
-    def test_marketplace_lists_agent_rows_from_this_checkout(self):
+    def test_marketplace_lists_the_mods_from_this_checkout(self):
         marketplace = json.loads((REPO / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
         self.assertEqual(marketplace["name"], "claude-hooks")
         self.assertEqual(
             [(p["name"], p["source"]) for p in marketplace["plugins"]],
-            [("agent-rows", "./plugins/agent-rows")],
+            [("agent-rows", "./plugins/agent-rows"), ("session-hud", "./plugins/session-hud")],
         )
         manifest = json.loads((PLUGIN_DIR / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "agent-rows")

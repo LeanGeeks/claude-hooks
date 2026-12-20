@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Installer tests for the agent-rows mod (epic 54, task 54-03).
+Installer tests for the agent-rows mod (epic 54, task 54-03) and session-hud.
 
-install.sh's statusline feature installs the checkout's `agent-rows` plugin
-through `claude plugin ...`, after the settings write, and retires the old
-`subagentStatusLine` key and `subagent.py`.
+install.sh's statusline feature installs the checkout's `agent-rows` and
+`session-hud` plugins through `claude plugin ...`, after the settings write, and
+retires the old `subagentStatusLine` key and `subagent.py`.
 
 Safety: every run uses a sandboxed HOME and a stub standing in for `claude`
 (the CLAUDE_BIN seam). No test path can reach the real claude binary:
@@ -89,6 +89,8 @@ else:
     sys.exit(2)
 '''
 
+INSTALL_MODS = [["plugin", "install", f"{mod}@claude-hooks", "--scope", "user"]
+                for mod in ("agent-rows", "session-hud")]
 LIST_ARGV = (["plugin", "marketplace", "list", "--json"], ["plugin", "list", "--json"])
 OLD_SETTING = {"type": "command", "command": "python3 ~/.claude/statusline/subagent.py"}
 
@@ -176,11 +178,11 @@ class TestAgentRowsInstall(AgentRowsInstallerTest):
             ["plugin", "marketplace", "list", "--json"],
             ["plugin", "marketplace", "add", str(REPO), "--scope", "user"],
             ["plugin", "list", "--json"],
-            ["plugin", "install", "agent-rows@claude-hooks", "--scope", "user"],
+            *INSTALL_MODS,
         ])
         self.assertNotIn("subagentStatusLine", self.settings())
         self.assertIn("statusLine", self.settings())
-        self.assertIn("agent rows (mod agent-rows@claude-hooks): installed", r.stdout)
+        self.assertIn("Claude Code mods (agent-rows session-hud): installed", r.stdout)
         self.assertFalse((self.home / ".claude" / "statusline" / "subagent.py").exists())
 
     def test_reinstall_changes_nothing(self):
@@ -197,8 +199,7 @@ class TestAgentRowsInstall(AgentRowsInstallerTest):
         self.set_state([], [])
         self.clear_calls()
         self.ok(self.install("--yes"))
-        self.assertIn(["plugin", "install", "agent-rows@claude-hooks", "--scope", "user"],
-                      self.argvs())
+        self.assertEqual(self.argvs()[-2:], INSTALL_MODS)
 
     def test_moved_checkout_removes_then_adds(self):
         self.set_state(
@@ -210,7 +211,7 @@ class TestAgentRowsInstall(AgentRowsInstallerTest):
             ["plugin", "marketplace", "remove", "claude-hooks"],
             ["plugin", "marketplace", "add", str(REPO), "--scope", "user"],
             # removing the marketplace took its plugin with it, so it is reinstalled
-            ["plugin", "install", "agent-rows@claude-hooks", "--scope", "user"],
+            *INSTALL_MODS,
         ])
         mk = json.loads((self.state / "mkts.json").read_text())
         self.assertEqual([m["path"] for m in mk], [str(REPO)])
@@ -219,15 +220,21 @@ class TestAgentRowsInstall(AgentRowsInstallerTest):
         self.set_state([{"name": "claude-hooks", "source": "directory", "path": str(REPO),
                          "installLocation": str(REPO)}], [])
         self.ok(self.install())
-        self.assertEqual(self.changing(),
-                         [["plugin", "install", "agent-rows@claude-hooks", "--scope", "user"]])
+        self.assertEqual(self.changing(), INSTALL_MODS)
+
+    def test_only_the_missing_mod_is_installed(self):
+        """An install from before session-hud gains it, and agent-rows is left alone."""
+        self.set_state(self._mkt(str(REPO)), self._plugin()[:1])
+        self.ok(self.install())
+        self.assertEqual(self.changing(), INSTALL_MODS[1:])
 
     def _mkt(self, path):
         return [{"name": "claude-hooks", "source": "directory", "path": path,
                  "installLocation": path}]
 
     def _plugin(self):
-        return [{"id": "agent-rows@claude-hooks", "scope": "user", "enabled": True}]
+        return [{"id": f"{mod}@claude-hooks", "scope": "user", "enabled": True}
+                for mod in ("agent-rows", "session-hud")]
 
     def test_symlinked_checkout_matching_resolved_stored_path_is_not_churned(self):
         link = self.root / "link-to-repo"
@@ -323,7 +330,9 @@ class TestAgentRowsUninstall(AgentRowsInstallerTest):
         self.clear_calls()
         self.ok(self.install("--uninstall", "statusline", "--yes"))
         self.assertEqual(self.argvs(), [
+            ["plugin", "list", "--json"],
             ["plugin", "uninstall", "agent-rows@claude-hooks", "--scope", "user"],
+            ["plugin", "uninstall", "session-hud@claude-hooks", "--scope", "user"],
             ["plugin", "marketplace", "remove", "claude-hooks"],
         ])
         for c in self.calls():
@@ -334,6 +343,27 @@ class TestAgentRowsUninstall(AgentRowsInstallerTest):
         self.assertNotIn("subagentStatusLine", s)
         self.assertEqual(json.loads((self.state / "plugins.json").read_text()), [])
         self.assertEqual(json.loads((self.state / "mkts.json").read_text()), [])
+
+    def _uninstall_with(self, plugins):
+        self.ok(self.install())
+        (self.state / "plugins.json").write_text(plugins)
+        self.clear_calls()
+        r = self.ok(self.install("--uninstall", "statusline", "--yes"))
+        self.assertIn("Claude Code mods (agent-rows session-hud): removed", r.stdout)
+        return [a[2] for a in self.argvs() if a[:2] == ["plugin", "uninstall"]]
+
+    def test_uninstall_skips_a_mod_that_was_never_installed(self):
+        only = json.dumps([{"id": "agent-rows@claude-hooks", "scope": "user", "enabled": True}])
+        self.assertEqual(self._uninstall_with(only), ["agent-rows@claude-hooks"])
+
+    def test_uninstall_tries_every_mod_when_the_list_is_unreadable(self):
+        (self.state / "garbage").write_text("")
+        self.ok(self.install())
+        (self.state / "garbage").write_text("plugin list")
+        self.clear_calls()
+        self.ok(self.install("--uninstall", "statusline", "--yes"))
+        self.assertEqual([a[2] for a in self.argvs() if a[:2] == ["plugin", "uninstall"]],
+                         ["agent-rows@claude-hooks", "session-hud@claude-hooks"])
 
 
 if __name__ == "__main__":

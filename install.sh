@@ -290,7 +290,7 @@ feature_statusline_uninstall() {
     # Settings keys removed by _remove_hooks_for_feature (statusLine, subagentStatusLine)
     # (subagentStatusLine stays listed so installs from before the mod are cleaned too.)
     UNINSTALL_SETTINGS_KEYS+=" statusLine subagentStatusLine"
-    log_info "Statusline uninstalled (the agent-rows plugin is removed after the settings write)"
+    log_info "Statusline uninstalled (the Claude Code mods are removed after the settings write)"
 }
 
 # ---------------------------------------------------------------------------
@@ -3023,19 +3023,21 @@ build_and_write_settings() {
 }
 
 # =============================================================================
-# claude plugin step — the agent-rows mod (epic 54)
+# claude plugin step — the agent-rows (epic 54) and session-hud mods
 # =============================================================================
+
+CLAUDE_MODS=(agent-rows session-hud)   # plugins/<name>, installed as <name>@claude-hooks
 
 # _claude_plugin_bin
 # Sets CLAUDE_PLUGIN_BIN to the claude executable to use, or returns 1 with
-# AGENT_ROWS_STATUS set. (Not a $(...) call: it must set globals and log.)
+# CLAUDE_MODS_STATUS set. (Not a $(...) call: it must set globals and log.)
 # CLAUDE_BIN overrides PATH lookup (the test seam). With
 # CLAUDE_INSTALL_NO_EXTERNAL=1 and no CLAUDE_BIN, the real claude is never
 # called: the plugin config lives outside the files this installer owns.
 _claude_plugin_bin() {
     if [[ -z "${CLAUDE_BIN:-}" && "${CLAUDE_INSTALL_NO_EXTERNAL:-}" == "1" ]]; then
         log_info "[NO_EXTERNAL] claude plugin step skipped (set CLAUDE_BIN to exercise it)"
-        AGENT_ROWS_STATUS="skipped (CLAUDE_INSTALL_NO_EXTERNAL)"
+        CLAUDE_MODS_STATUS="skipped (CLAUDE_INSTALL_NO_EXTERNAL)"
         return 1
     fi
     local bin="${CLAUDE_BIN:-claude}"
@@ -3043,8 +3045,8 @@ _claude_plugin_bin() {
         bin=$(command -v "$bin" 2>/dev/null) || bin=""
     fi
     if [[ -z "$bin" || ! -x "$bin" ]]; then
-        log_warn "claude CLI not found — agent rows stay at the engine default (install claude, then re-run install.sh)"
-        AGENT_ROWS_STATUS="not installed (claude CLI not found)"
+        log_warn "claude CLI not found — the Claude Code mods are not installed (install claude, then re-run install.sh)"
+        CLAUDE_MODS_STATUS="not installed (claude CLI not found)"
         return 1
     fi
     CLAUDE_PLUGIN_BIN="$bin"
@@ -3077,16 +3079,16 @@ _norm_path() {
 
 # _claude_plugin_install <claude>
 # Idempotent: adds the checkout as marketplace "claude-hooks" and installs
-# agent-rows@claude-hooks; changes nothing when both are already in place.
+# each of CLAUDE_MODS from it; changes nothing that is already in place.
 _claude_plugin_install() {
-    local claude="$1" mkt_json plugins_json mkt_path
+    local claude="$1" mkt_json plugins_json mkt_path mod
     local ok=true
 
     # `list --json` entries: {name, source: "directory", path, installLocation}
     if ! mkt_json=$("$claude" plugin marketplace list --json 2>/dev/null </dev/null) \
        || ! echo "$mkt_json" | jq -e 'type == "array"' >/dev/null 2>&1; then
-        log_warn "Could not read 'claude plugin marketplace list --json' — leaving the agent-rows mod alone"
-        AGENT_ROWS_STATUS="not installed (marketplace list failed)"
+        log_warn "Could not read 'claude plugin marketplace list --json' — leaving the Claude Code mods alone"
+        CLAUDE_MODS_STATUS="not installed (marketplace list failed)"
         return 0
     fi
     mkt_path=$(echo "$mkt_json" | jq -r --arg n "claude-hooks" \
@@ -3109,31 +3111,44 @@ _claude_plugin_install() {
     if [[ "$ok" == true ]]; then
         if ! plugins_json=$("$claude" plugin list --json 2>/dev/null </dev/null) \
            || ! echo "$plugins_json" | jq -e 'type == "array"' >/dev/null 2>&1; then
-            log_warn "Could not read 'claude plugin list --json' — leaving the agent-rows mod alone"
+            log_warn "Could not read 'claude plugin list --json' — leaving the Claude Code mods alone"
             ok=false
-        elif echo "$plugins_json" | jq -e '[.[] | select(.id == "agent-rows@claude-hooks" and .scope == "user")] | length > 0' >/dev/null 2>&1; then
-            log_info "Plugin agent-rows@claude-hooks already installed"
         else
-            _claude_plugin_run "$claude" plugin install agent-rows@claude-hooks --scope user || ok=false
+            for mod in "${CLAUDE_MODS[@]}"; do
+                if echo "$plugins_json" | jq -e --arg id "$mod@claude-hooks" '[.[] | select(.id == $id and .scope == "user")] | length > 0' >/dev/null 2>&1; then
+                    log_info "Plugin $mod@claude-hooks already installed"
+                else
+                    _claude_plugin_run "$claude" plugin install "$mod@claude-hooks" --scope user || ok=false
+                fi
+            done
         fi
     fi
 
     if [[ "$ok" == true ]]; then
-        AGENT_ROWS_STATUS="installed (read live from $SCRIPT_DIR/plugins/agent-rows)"
+        CLAUDE_MODS_STATUS="installed (read live from $SCRIPT_DIR/plugins)"
     else
-        AGENT_ROWS_STATUS="not installed (a claude plugin call failed — see warnings)"
+        CLAUDE_MODS_STATUS="not installed (a claude plugin call failed — see warnings)"
     fi
 }
 
 # _claude_plugin_uninstall <claude>
 _claude_plugin_uninstall() {
-    local claude="$1" ok=true
-    _claude_plugin_run "$claude" plugin uninstall agent-rows@claude-hooks --scope user || ok=false
+    local claude="$1" ok=true mod plugins_json
+    # An install from before a mod existed does not have it: skip that one. With
+    # no readable list, try them all.
+    plugins_json=$("$claude" plugin list --json 2>/dev/null </dev/null) || plugins_json=""
+    for mod in "${CLAUDE_MODS[@]}"; do
+        if echo "$plugins_json" | jq -e --arg id "$mod@claude-hooks" 'type == "array" and all(.[]; .id != $id or .scope != "user")' >/dev/null 2>&1; then
+            log_info "Plugin $mod@claude-hooks is not installed"
+            continue
+        fi
+        _claude_plugin_run "$claude" plugin uninstall "$mod@claude-hooks" --scope user || ok=false
+    done
     _claude_plugin_run "$claude" plugin marketplace remove claude-hooks || ok=false
     if [[ "$ok" == true ]]; then
-        AGENT_ROWS_STATUS="removed"
+        CLAUDE_MODS_STATUS="removed"
     else
-        AGENT_ROWS_STATUS="removal incomplete (a claude plugin call failed — see warnings)"
+        CLAUDE_MODS_STATUS="removal incomplete (a claude plugin call failed — see warnings)"
     fi
 }
 
@@ -3152,7 +3167,7 @@ _claude_plugin_step() {
     else
         return 0
     fi
-    log_step "Agent rows mod (claude plugin)"
+    log_step "Claude Code mods (claude plugin)"
     CLAUDE_PLUGIN_BIN=""
     _claude_plugin_bin || return 0
     if [[ "$want" == install ]]; then
@@ -3519,7 +3534,7 @@ declare -a INSTALLED_MODULES=()
 # Set by the closing import smoke test; forces a non-zero exit.
 HOOK_IMPORT_FAILED=false
 STATUSLINE_INSTALLED=false
-AGENT_ROWS_STATUS="not selected"   # summary text for the agent-rows mod (see _claude_plugin_step)
+CLAUDE_MODS_STATUS="not selected"   # summary text for the Claude Code mods (see _claude_plugin_step)
 COMMANDS_INSTALLED=false
 AMUX_SPAWN_INSTALLED=false
 AMUX_CODEX_STATUS="not probed"
@@ -5032,7 +5047,7 @@ if [[ "$STATUSLINE_INSTALLED" == true ]]; then
 else
     echo "  - statusLine: not installed (missing statusline.py or feature not selected)"
 fi
-echo "  - agent rows (mod agent-rows@claude-hooks): $AGENT_ROWS_STATUS"
+echo "  - Claude Code mods (${CLAUDE_MODS[*]}): $CLAUDE_MODS_STATUS"
 
 if [[ "$COMMANDS_INSTALLED" == true ]]; then
     echo "  - slash commands: installed ($GLOBAL_COMMANDS_DIR/) — /yolo, /yolo-off"

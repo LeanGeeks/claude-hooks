@@ -128,24 +128,25 @@ to install.
   **not** written any more: Claude Code deprecated it in favour of mods. Every
   install deletes the key if an earlier install left it (whether or not this
   feature is selected), and removes the old `~/.claude/statusline/subagent.py`.
-- The **`agent-rows` mod** (terminal agent-panel rows), installed with the
-  `claude` CLI, after the settings write:
+- The **`agent-rows`** (terminal agent-panel rows) and **`session-hud`** (Alt+H
+  session pane) **mods**, installed with the `claude` CLI, after the settings write:
   1. `claude plugin marketplace add <checkout> --scope user` registers this
      checkout as the marketplace `claude-hooks` (if it is already registered at
      another path, because the checkout moved, it is removed first and re-added);
-  2. `claude plugin install agent-rows@claude-hooks --scope user`.
+  2. `claude plugin install <mod>@claude-hooks --scope user`, for each mod.
 
   Both steps are skipped when already in place (state is read from
   `claude plugin marketplace list --json` and `claude plugin list --json`), so a
-  re-run changes nothing. The mod is **not copied**: Claude Code reads
-  `plugins/agent-rows/` live from the checkout, so an edit reaches a session on
+  re-run changes nothing. The mods are **not copied**: Claude Code reads
+  `plugins/<mod>/` live from the checkout, so an edit reaches a session on
   `/reload-plugins` or a restart, and the installed mod follows whatever the
   checkout has checked out. If `claude` is not found, or a `claude plugin` call
   fails, the installer warns and carries on (the summary says "not installed");
-  agent rows then stay at the engine default. Uninstalling the feature runs
-  `claude plugin uninstall agent-rows@claude-hooks --scope user` and
-  `claude plugin marketplace remove claude-hooks`. The mod belongs to this
-  feature, so `--yes` manifest replay installs it.
+  agent rows then stay at the engine default and Alt+H does nothing.
+  Uninstalling the feature runs
+  `claude plugin uninstall <mod>@claude-hooks --scope user` for each installed mod and
+  `claude plugin marketplace remove claude-hooks`. The mods belong to this
+  feature, so `--yes` manifest replay installs them.
 
 **`permission-hooks`**
 - Hook modules copied to `~/.claude/hooks/`
