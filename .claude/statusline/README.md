@@ -5,13 +5,13 @@ rate limits, and cost.
 
 ## Quick setup
 
-Add to your Claude Code settings (`~/.claude/settings.json` or project `.claude/settings.json`):
+`./install.sh` copies the script to `~/.claude/statusline/` and adds this to `~/.claude/settings.json`:
 
 ```json
 {
   "statusLine": {
     "type": "command",
-    "command": "python3 /data/sync/work/leangeeks-ai/ai-playground/.claude/statusline/statusline.py",
+    "command": "python3 ~/.claude/statusline/statusline.py",
     "refreshInterval": 30
   }
 }
