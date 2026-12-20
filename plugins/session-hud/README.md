@@ -9,7 +9,7 @@ same.
 | Timers | Every pending `CronCreate` job and `/loop` wakeup, soonest first: fire time, countdown, `↻` when it recurs, and its prompt. Select a row to read the schedule and the whole prompt. |
 | Background | Shells and monitors running in the background, an agent's too: the countdown of one that begins with `sleep N` (how Claude often sets a short timer), else how long it has run. Subagents are in the agent list. |
 | Context | Share of the context window used, and tokens |
-| Prompt cache | `warm` with the time left, or `cold` with what the next turn caches again; the cause of the last miss |
+| Prompt cache | `warm` with the time left, or `cold` with what the next turn caches again; the cause of the last miss; the keep-warm plan, its last ping and its switch |
 | Limits | The 5h and 7d windows with their reset times, and the session's cost at API prices (an estimate) |
 
 ## Keys
@@ -32,6 +32,7 @@ not pass keys to mods there.
 Through the `CronList` tool, which runs the settings hooks as any call does. So
 it is called when the pane opens, after a timer is created, cancelled or
 scheduled, when a turn ends, and when a timer comes due, never on every redraw.
+With the pane closed it is called only as the cache nears its expiry (below).
 Cancel calls `CronDelete`. Countdowns are redrawn every 5 seconds while the pane
 is open, and every second when one is under a minute.
 
@@ -42,6 +43,33 @@ call answers, dropped at the notification that it ended, and checked against the
 running tasks that the end of a turn reports. Cancel calls `TaskStop`. A session
 that was already running when the mod loaded shows its earlier tasks at the next
 end of turn, as `running` with no time.
+
+## Keeping the cache warm for a timer
+
+A timer that fires after the prompt cache has expired pays for writing the whole
+conversation to the cache again. So the mod pings the cache first, whether the
+pane is open or not. On Opus 5.5 a 135k conversation costs about $1.08 to write
+for an hour and $0.03 to read (December 2026), and a ping is one such read.
+
+55 minutes after the cache was last used, 5 before it expires, it calls `CronList`
+and, if something with a known time is due after the expiry, asks the model for
+one word with `$.model.fork`: the conversation's last request again, with every
+tool denied. The question says that it is automated, that it asks for no work, and
+that the reply is the word `ok`. The read restarts the hour. Nothing is added to
+the conversation and no turn runs. The question counts toward the session's usage.
+
+It counts timers, `/loop` wakeups and the main session's background `sleep N`.
+It does not ping:
+
+- with nothing pending, or when the wait would take more than 12 pings (11 hours);
+- a cache on the 5 minute lifetime: other providers, or a plan in overage;
+- a conversation under 20k tokens, or one whose cache is already cold;
+- after a ping that missed the cache, until the session's next turn;
+- for a subagent, whose conversation and cache are its own, or in a `-p` run.
+
+A failed ping is tried three times. **Keep warm for timers** in the pane turns it
+off for that session; a new session starts with it on. Background work with no
+known end (an agent, a monitor, a build) is not waited for.
 
 ## Known limits
 

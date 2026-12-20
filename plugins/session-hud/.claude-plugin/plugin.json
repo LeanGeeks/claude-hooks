@@ -1,7 +1,7 @@
 {
   "name": "session-hud",
   "version": "0.1.0",
-  "description": "A pane with this session's timers (with Cancel), context, prompt cache and limits, toggled with Alt+H or /hud",
+  "description": "A pane with this session's timers (with Cancel), context, prompt cache and limits, toggled with Alt+H or /hud; keeps the prompt cache warm for a pending timer",
   "author": { "name": "leangeeks" },
   "types": "./types/index.d.ts"
 }

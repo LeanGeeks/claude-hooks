@@ -1,4 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
+import type { TestBody } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
 const NOW = new Date(2026, 11, 20, 16, 0).getTime()
@@ -19,7 +20,7 @@ const PANE = {
 
 /** The engine beneath the mod: panes, one pending timer, and a usage reading. */
 function engine(on: On, usage: object = { context: { window: 200_000 }, rateLimits: [] }) {
-  const seen = { isOpen: false, deleted: [] as string[], stopped: [] as string[], lists: 0, denyDelete: false }
+  const seen = { isOpen: false, deleted: [] as string[], stopped: [] as string[], lists: 0, denyLists: 0, denyDelete: false }
   let jobs = [
     { id: 'abc', cron: '2 17 * * *', humanSchedule: 'Daily at 17:02', prompt: 'check the release', nextFireAt: NOW + 62 * 60_000 },
   ]
@@ -41,6 +42,9 @@ function engine(on: On, usage: object = { context: { window: 200_000 }, rateLimi
   on('tool.call', (_, e) => {
     if (e.tool === 'CronList') {
       seen.lists += 1
+      if (seen.lists <= seen.denyLists) {
+        return { deny: 'not now' }
+      }
       return { result: { jobs } }
     }
     if (e.tool === 'CronDelete') {
@@ -183,4 +187,142 @@ test('a timer made while the pane is open is listed; one made while it is closed
   await $.tool.call(create)
   await clock.advance(10)
   expect(seen.lists).toBe(2)
+})
+
+const MIN = 60_000
+const READ = { input_tokens: 26, output_tokens: 4, cache_read_input_tokens: 135_000, cache_creation_input_tokens: 3 }
+const NONE = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+const MISS = { input_tokens: 26, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 135_000 }
+
+/** An idle session whose cache has an hour left; `answer` is what a ping gets. */
+async function idle($: Parameters<TestBody>[0], on: On, answer: () => object, leftMin = 60, ttl = '1h') {
+  const promptCache = { isWarm: true, ttl, expiresAt: NOW + leftMin * MIN, recacheTokens: 135_000 }
+  const { seen, clock } = engine(on, { context: { window: 200_000 }, rateLimits: [], promptCache })
+  const pings: number[] = []
+  on('model.fork', async () => {
+    const at = await clock.now()
+    pings.push((at - NOW) / MIN)
+    const value = answer() as { usage: typeof READ; isAnswered: boolean }
+    if (value.isAnswered) {
+      promptCache.expiresAt = at + 60 * MIN
+    }
+    return { value: value as never }
+  })
+  // As in the desktop app: a surface draws it, with nobody at a terminal prompt.
+  on('session.surfaces', () => ({ value: ['desktop'] }))
+  await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
+  return { seen, clock, pings, promptCache }
+}
+const hit = () => ({ isAnswered: true, text: 'ok', usage: READ })
+
+// The pending timer is due at 62 minutes, two after the cache expires.
+test('with the pane closed, a timer due after the expiry gets one ping, then none', async ($, on) => {
+  const { seen, clock, pings } = await idle($, on, hit)
+  await clock.advance(54 * MIN)
+  expect(pings).toEqual([])
+  expect(seen.lists).toBe(0)
+  await clock.advance(7 * MIN)
+  expect(pings).toEqual([55])
+  expect(seen.lists).toBe(1)
+})
+
+test('the ping goes out five minutes before the expiry to the second, not at the next check', async ($, on) => {
+  const { clock, pings } = await idle($, on, hit, 60.4)
+  await clock.advance(61 * MIN)
+  expect(pings.map(at => at.toFixed(2))).toEqual(['55.40'])
+})
+
+test("an agent's own sleep is no reason to ping", async ($, on) => {
+  const { clock, pings } = await idle($, on, hit)
+  await $.tool.call({ tool: 'CronDelete', id: 'abc' })
+  await $.tool.call({ ...SLEEP, command: 'sleep 4h', agentId: 'a1' })
+  await clock.advance(180 * MIN)
+  expect(pings).toEqual([])
+})
+
+test('no ping without a timer, and the list is read once', async ($, on) => {
+  const { seen, clock, pings } = await idle($, on, hit)
+  await $.tool.call({ tool: 'CronDelete', id: 'abc' })
+  await clock.advance(180 * MIN)
+  expect(pings).toEqual([])
+  expect(seen.lists).toBe(1)
+})
+
+test('a failed ping is tried three times at most', async ($, on) => {
+  const { clock, pings } = await idle($, on, () => ({ isAnswered: false, reason: 'api-error', status: 529, usage: NONE }))
+  await clock.advance(58 * MIN)
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ type: 'Text', text: /last ping 16:57 · api error/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /will keep it warm/ })).toBe(undefined)
+  await ui.unmount()
+  await clock.advance(12 * MIN)
+  expect(pings).toEqual([55, 56, 57])
+})
+
+test('a ping that missed the cache pauses pings and says so', async ($, on) => {
+  const { clock, pings } = await idle($, on, () => ({ isAnswered: true, text: 'ok', usage: MISS }))
+  await $.tool.call({ ...SLEEP, command: 'sleep 4h' })
+  await clock.advance(180 * MIN)
+  expect(pings).toEqual([55])
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ type: 'Text', text: /missed, wrote 135k/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /will keep it warm/ })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('a miss with no reply text pauses pings too', async ($, on) => {
+  const { clock, pings } = await idle($, on, () => ({ isAnswered: false, reason: 'empty-reply', usage: MISS }))
+  await clock.advance(70 * MIN)
+  expect(pings).toEqual([55])
+})
+
+test('a timer list that could not be read is read again before the cache expires', async ($, on) => {
+  const { seen, clock, pings } = await idle($, on, hit)
+  seen.denyLists = 2
+  await clock.advance(60 * MIN)
+  expect(pings).toEqual([57])
+})
+
+test('a nearer wake that starts no turn does not cost the later timer its ping', async ($, on) => {
+  const { clock, pings } = await idle($, on, hit)
+  await $.tool.call({ ...SLEEP, command: 'sleep 3400 && make' })
+  await clock.advance(60 * MIN)
+  expect(pings).toEqual([57])
+})
+
+test('a 5 minute cache never costs a list', async ($, on) => {
+  const { seen, clock, pings, promptCache } = await idle($, on, hit, 5, '5m')
+  for (let minute = 0; minute < 20; minute += 1) {
+    await clock.advance(MIN)
+    promptCache.expiresAt += MIN
+  }
+  expect(pings).toEqual([])
+  expect(seen.lists).toBe(0)
+})
+
+test('a long wait takes a ping every 55 minutes; the button stops them', async ($, on) => {
+  const { clock, pings } = await idle($, on, hit)
+  await $.tool.call({ ...SLEEP, command: 'sleep 4h' })
+  await clock.advance(112 * MIN)
+  expect(pings).toEqual([55, 110])
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ type: 'Text', text: /last ping 17:50 · read 135k/ })).toBeDefined()
+  await ui.press({ key: 'keep-warm' })
+  await clock.advance(120 * MIN)
+  expect(pings).toEqual([55, 110])
+  await ui.unmount()
+})
+
+test('a headless run never pings', async ($, on) => {
+  const promptCache = { isWarm: true, ttl: '1h', expiresAt: NOW + 60 * MIN, recacheTokens: 135_000 }
+  const { clock } = engine(on, { context: { window: 200_000 }, rateLimits: [], promptCache })
+  on('session.surfaces', () => ({ value: [] }))
+  let forks = 0
+  on('model.fork', () => {
+    forks += 1
+    return { value: hit() as never }
+  })
+  await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
+  await clock.advance(70 * MIN)
+  expect(forks).toBe(0)
 })

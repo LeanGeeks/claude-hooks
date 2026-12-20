@@ -143,6 +143,8 @@ to install.
   checkout has checked out. If `claude` is not found, or a `claude plugin` call
   fails, the installer warns and carries on (the summary says "not installed");
   agent rows then stay at the engine default and Alt+H does nothing.
+  `session-hud` also sends a small model request of its own, to keep the prompt
+  cache warm for a pending timer (its README says when, and how to turn it off).
   Uninstalling the feature runs
   `claude plugin uninstall <mod>@claude-hooks --scope user` for each installed mod and
   `claude plugin marketplace remove claude-hooks`. The mods belong to this

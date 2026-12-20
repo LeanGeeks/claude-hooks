@@ -25,6 +25,17 @@ export type HudTask = {
   isAgents: boolean
 }
 
+/** Keeping the prompt cache alive for a timer that fires after it would expire. */
+export type HudWarmth = {
+  isOn: boolean
+  /** A ping missed the cache and paid for a write: none until the next turn. */
+  isPaused: boolean
+  /** The expiry whose pings all failed, or null. */
+  gaveUpOn: number | null
+  /** The latest ping: what it read from the cache, or why it did not. */
+  last: { at: number; readTokens: number; failure: string | null } | null
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'session-hud': {
@@ -33,6 +44,7 @@ declare module 'claude-code' {
       now: number
       expanded: string | null
       confirming: string | null
+      warmth: Shaped<HudWarmth>
     }
   }
 }

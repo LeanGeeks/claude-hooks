@@ -9,11 +9,15 @@
 // their calls answer, dropped at the notification that says they ended, and
 // squared with the running tasks each end of turn reports. That goes on while
 // the pane is closed, so it is right when it opens.
+//
+// It also keeps the prompt cache warm for a pending timer, pane or no pane: in
+// the cache's last minutes it lists the timers and, when one is due after the
+// expiry, forks a one-word question off the conversation (warm.ts decides).
 
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import type { HudTask, HudTimers } from '../types'
+import type { HudTask, HudTimers, HudWarmth } from '../types'
 import {
   clock,
   duration,
@@ -28,6 +32,7 @@ import {
   tokens,
   when,
 } from './format'
+import { isExpiring, isWorthKeeping, LEAD_MS, nextWake, warmPlan } from './warm'
 
 const PANE = 'session-hud'
 const TICK_MS = 1_000
@@ -37,6 +42,16 @@ const SECONDS_SHOWN_MS = 61_000
 const JUST_STARTED_MS = 3_000
 const DUE_RECHECK_MS = 30_000
 const ARMED_MS = 5_000
+const WARM_CHECK_MS = 60_000
+const WARM_TRIES = 3
+// Kept a little under the check's period, so a check a moment early still counts.
+const WARM_RETRY_MS = 50_000
+// The model reads this after a conversation that may be halfway through a job.
+const WARM_PROMPT = `[Automated keep-alive from the session-hud mod. The user did not write this.]
+
+This session is waiting for a timer. This message only keeps its prompt cache from expiring before the timer fires; it asks for no work. Do not continue the task, act on anything above, or use tools. You are answering in a side copy: neither this message nor your reply is added to the conversation, and the work there goes on when the timer fires.
+
+Reply with exactly: ok`
 
 const EMPTY: HudTimers = { jobs: [], error: null, isLoaded: false }
 const timers = atom({ plugin: 'session-hud', key: 'timers' } as const, EMPTY, { shape: 'timers-1' })
@@ -45,15 +60,24 @@ const tasks = atom({ plugin: 'session-hud', key: 'tasks' } as const, NO_TASKS, {
 const now = atom({ plugin: 'session-hud', key: 'now' } as const, 0)
 const expanded = atom({ plugin: 'session-hud', key: 'expanded' } as const, null)
 const confirming = atom({ plugin: 'session-hud', key: 'confirming' } as const, null)
+const WARMTH: HudWarmth = { isOn: true, isPaused: false, gaveUpOn: null, last: null }
+const warmth = atom({ plugin: 'session-hud', key: 'warmth' } as const, WARMTH, { shape: 'warmth-2' })
 
 let ticker: Timer | undefined
 let lastRefresh = 0
+
+let keeper: Timer | undefined
+let isPinging = false
+// The expiry that needs no more looking at, and the pings spent on the current one.
+let settledExpiry = 0
+let tries = { expiresAt: 0, count: 0, at: 0 }
 
 async function isOpen($: EngineInterface): Promise<boolean> {
   return (await $.ui.panes()).some(pane => pane.id === PANE)
 }
 
-async function refresh($: EngineInterface): Promise<void> {
+/** Lists the timers; false when they could not be read and the old list stands. */
+async function refresh($: EngineInterface): Promise<boolean> {
   lastRefresh = await $.clock.now()
   try {
     const ran = await $.tool.call({ tool: 'CronList' })
@@ -62,10 +86,12 @@ async function refresh($: EngineInterface): Promise<void> {
     }
     const jobs = toJobs(ran.result)
     await update($, timers, () => ({ jobs, error: null, isLoaded: true }))
+    return true
   } catch (error) {
     // Keep the last known jobs on show, with the reason they may be stale.
     const reason = error instanceof Error ? error.message : String(error)
     await update($, timers, old => ({ ...old, error: reason }))
+    return false
   }
 }
 
@@ -135,6 +161,82 @@ async function squareTasks($: EngineInterface, listed: Parameters<typeof reconci
   }
 }
 
+/**
+ * Pings the cache if it is about to expire with a timer still to come: the main
+ * conversation's, the only one `$.session.usage()` and `$.model.fork` know.
+ */
+async function keepWarm($: EngineInterface): Promise<void> {
+  const { isOn, isPaused } = await read($, warmth)
+  // Nothing draws a `-p` run, which ends before its cache does.
+  if (isPinging || !isOn || isPaused || (await $.session.surfaces()).length === 0) {
+    return
+  }
+  const cache = (await $.session.usage()).promptCache
+  const expiresAt = cache?.expiresAt
+  if (expiresAt === undefined || expiresAt === settledExpiry || !isWorthKeeping(cache)) {
+    return
+  }
+  const checkedAt = await $.clock.now()
+  if (!isExpiring(cache, checkedAt)) {
+    // Due before the next check: come back on the dot.
+    const dueIn = expiresAt - LEAD_MS - checkedAt
+    if (dueIn > 0 && dueIn < WARM_CHECK_MS) {
+      $.clock.after(dueIn, () => void keepWarm($))
+    }
+    return
+  }
+  if (tries.expiresAt === expiresAt && checkedAt - tries.at < WARM_RETRY_MS) {
+    return
+  }
+  isPinging = true
+  try {
+    const isListed = await refresh($)
+    const at = await $.clock.now()
+    const wakesAt = nextWake((await read($, timers)).jobs, await read($, tasks), at)
+    if (warmPlan(cache, wakesAt, at) === null) {
+      // A wake before the expiry may yet be cancelled, or start no turn, and a
+      // list that could not be read may hold one: look again at the next check.
+      if (isListed && (wakesAt === null || wakesAt > expiresAt)) {
+        settledExpiry = expiresAt
+      }
+      return
+    }
+    tries = { expiresAt, count: tries.expiresAt === expiresAt ? tries.count + 1 : 1, at }
+    await ping($, at)
+    if (tries.count >= WARM_TRIES) {
+      settledExpiry = expiresAt
+      await update($, warmth, old => ({ ...old, gaveUpOn: expiresAt }))
+    }
+  } finally {
+    isPinging = false
+  }
+}
+
+async function ping($: EngineInterface, at: number): Promise<void> {
+  let readTokens = 0
+  let failure: string | null = null
+  let isMiss = false
+  try {
+    // No `effort`: naming one costs some models a write of the whole conversation.
+    const reply = await $.model.fork({ prompt: WARM_PROMPT })
+    if (!reply.isAnswered) {
+      failure = reply.reason.replace(/-/g, ' ')
+    }
+    // A reply with no text was billed all the same.
+    if ('usage' in reply) {
+      const { cache_read_input_tokens: hit, cache_creation_input_tokens: written, input_tokens: fresh } = reply.usage
+      readTokens = hit
+      isMiss = written + fresh > hit
+      if (isMiss) {
+        failure = `missed, wrote ${tokens(written)}; paused until the next turn`
+      }
+    }
+  } catch (error) {
+    failure = error instanceof Error ? error.message : String(error)
+  }
+  await update($, warmth, old => ({ ...old, isPaused: isMiss, last: { at, readTokens, failure } }))
+}
+
 async function disarm($: EngineInterface, id: string): Promise<void> {
   if ((await read($, confirming)) === id) {
     await update($, confirming, () => null)
@@ -179,6 +281,8 @@ export const register: Register = on => {
       description: 'Show or hide the session pane: timers, context, cache, limits (Alt+H)',
       immediate: true,
     })
+    keeper?.cancel()
+    keeper = $.clock.every(WARM_CHECK_MS, () => void keepWarm($))
     // A reload stops the ticker while the pane stays up.
     if (await isOpen($)) {
       $.clock.after(1, () => void start($))
@@ -251,6 +355,9 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     if (e.agentId === undefined) {
+      if ((await read($, warmth)).isPaused) {
+        await update($, warmth, old => ({ ...old, isPaused: false }))
+      }
       refreshSoon($)
     }
     return result
@@ -263,8 +370,12 @@ export const register: Register = on => {
     const at = Math.max(await read($, now), await $.clock.now())
     const openRow = await read($, expanded)
     const asking = await read($, confirming)
+    const warm = await read($, warmth)
     const usage = await $.session.usage()
     const { context, promptCache: cache, cost } = usage
+
+    const isPinged = warm.isOn && !warm.isPaused && warm.gaveUpOn !== cache?.expiresAt
+    const plan = isPinged ? warmPlan(cache, nextWake(list.jobs, running, at), at) : null
 
     const bar = (percent: number) => (
       <Box width={16} height={1} backgroundColor="userMessageBackground">
@@ -362,6 +473,20 @@ export const register: Register = on => {
         {cache?.lastMissCauses !== undefined && cache.lastMissCauses.length > 0 && (
           <Text dimColor>last miss: {cache.lastMissCauses.join(', ').replace(/_/g, ' ')}</Text>
         )}
+
+        {plan !== null && (
+          <Text dimColor>
+            {plan.pings} {plan.pings === 1 ? 'ping' : 'pings'} will keep it warm until {clock(plan.wakesAt, at)}
+          </Text>
+        )}
+        {warm.last !== null && (
+          <Text {...(warm.last.failure === null ? { dimColor: true } : { color: 'warning' })}>
+            last ping {clock(warm.last.at, at)} · {oneLine(warm.last.failure ?? `read ${tokens(warm.last.readTokens)}`)}
+          </Text>
+        )}
+        <Button key="keep-warm" plain onPress={() => update($, warmth, old => ({ ...old, isOn: !old.isOn }))}>
+          Keep warm for timers: {warm.isOn ? 'on' : 'off'}
+        </Button>
 
         <Text> </Text>
         <Text bold>Limits</Text>
