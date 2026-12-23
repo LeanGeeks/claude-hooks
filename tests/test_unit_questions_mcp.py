@@ -459,6 +459,16 @@ class TestSendProvenance(QuestionsLibTestCase):
             captured[0]["provenance"], f"{result['id']} · {self.WORKSPACE_ID}"
         )
 
+    def test_an_amux_session_is_named_in_the_title_and_the_provenance(self):
+        """The message names the session as ``tmux ls`` does; routing does not change."""
+        with patch.object(lib, "session_name_resolver", lambda: "repo-b22"):
+            result, captured = self._ask_capturing_send()
+        self.assertTrue(captured[0]["text"].startswith("<b>Question</b> — repo-b22\n"))
+        self.assertEqual(captured[0]["provenance"], f"{result['id']} · repo-b22")
+        self.assertIn(self.WORKSPACE_ID, captured[0]["idempotency_key"])
+        raw = json.loads(self.index_path.read_text(encoding="utf-8"))["messages"]["777"]
+        self.assertEqual(raw["workspace_id"], self.WORKSPACE_ID)
+
     def test_provenance_is_a_single_line_without_markup(self):
         """Opaque to the relay and rendered escaped: no markup of our own."""
         result, captured = self._ask_capturing_send()
@@ -882,6 +892,14 @@ class TestNotifyWorkspaceDir(QuestionsLibTestCase):
                 lib._ws_cache.clear()
             result = lib.notify(**kwargs)
         return result, captured, resolved
+
+    def test_a_notice_carries_the_session_name_when_there_is_one(self):
+        env = {"CLAUDE_PROJECT_DIR": self.ws.workspace_dir}
+        _r, unset, _ = self._notify_capturing(env=env, text="x", ack=False)   # the epic driver
+        with patch.object(lib, "session_name_resolver", lambda: "repo-b22"):  # an MCP server
+            _r, named, _ = self._notify_capturing(env=env, text="x", ack=False)
+        self.assertTrue(unset[0]["text"].startswith("<b>Notification</b> — test-ws\n"))
+        self.assertTrue(named[0]["text"].startswith("<b>Notification</b> — repo-b22\n"))
 
     def test_the_signature(self):
         import inspect

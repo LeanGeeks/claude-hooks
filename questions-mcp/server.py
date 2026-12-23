@@ -41,6 +41,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from mcp.server.mcpserver import MCPServer
 
 import questions_mcp_lib as lib
+import amux_spawn_lib  # from HOOKS_DIR, which the lib puts on sys.path
+
+# One server process per Claude session: its messages carry that session's name.
+lib.session_name_resolver = amux_spawn_lib.resolve_amux_session
 
 mcp = MCPServer("questions", version="1.0.0")
 

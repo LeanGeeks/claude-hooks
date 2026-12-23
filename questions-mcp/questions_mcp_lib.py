@@ -60,7 +60,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 
 # ---------------------------------------------------------------------------
@@ -379,11 +379,26 @@ def _send_error_text(exc: BaseException, *, bind_hint: bool = False) -> str:
 # ---------------------------------------------------------------------------
 
 
+#: Returns the amux name of the session this process speaks for, or ``None``.
+#: ``server.py`` sets it.  It is injected rather than imported because the epic
+#: driver loads this module too: it speaks for a workspace, not a session, and
+#: its alarms must not depend on ``amux_spawn_lib`` (``NOTIFY_IMPORT_CLOSURE``).
+session_name_resolver: Callable[[], Optional[str]] = lambda: None
+
+
+def _session_label(workspace_id: str) -> str:
+    """The asking session's amux name (as in ``tmux ls``), else the workspace id.
+
+    Display only: routing, idempotency keys and the index use the workspace id.
+    """
+    return session_name_resolver() or workspace_id
+
+
 def _render_ask_body(
     title: str,
     body: str,
     options: List[str],
-    workspace_id: str,
+    label: str,
     role_title: Optional[str],
     notes: List[str],
 ) -> str:
@@ -393,7 +408,7 @@ def _render_ask_body(
         return html.escape(s or "", quote=False)
 
     lines: list[str] = [
-        f"<b>Question</b> — {esc(workspace_id)}",
+        f"<b>Question</b> — {esc(label)}",
     ]
     if role_title:
         lines.append(f"<i>for: {esc(role_title)}</i>")
@@ -417,14 +432,14 @@ def _render_ask_body(
     return "\n".join(lines)
 
 
-def _render_notify_body(text: str, workspace_id: str, ack: bool) -> str:
+def _render_notify_body(text: str, label: str, ack: bool) -> str:
     """Render the Telegram HTML body for a ``notify`` message."""
 
     def esc(s: str) -> str:
         return html.escape(s or "", quote=False)
 
     lines = [
-        f"<b>Notification</b> — {esc(workspace_id)}",
+        f"<b>Notification</b> — {esc(label)}",
         "",
         esc(text),
     ]
@@ -646,20 +661,21 @@ def ask(
 
     # ── 4. Build Telegram body + keyboard ────────────────────────────────────
     notes_list = list(dest.notes)
+    label = _session_label(ws_id)
     body_html = _render_ask_body(
         title=title,
         body=body,
         options=opts,
-        workspace_id=ws_id,
+        label=label,
         role_title=dest.title if not dest.is_default else None,
         notes=notes_list,
     )
     keyboard = _build_keyboard(opts)
     idempotency_key = f"ask:{ws_id}:{qid}:send"
     # Epic 57 §2: the qid is allocated client-side (step 2, write before send),
-    # so the answered render can carry ``Q-NNN · workspace`` as an italic line
+    # so the answered render can carry ``Q-NNN · session`` as an italic line
     # below the answer.  Opaque to the relay; absent on old messages → no line.
-    provenance = f"{qid} · {ws_id}"
+    provenance = f"{qid} · {label}"
 
     # ── 5. Send — relay failure returns dispatched: false with the id ─────────
     message_id: Optional[int] = None
@@ -904,7 +920,7 @@ def notify(
         }
 
     ws_id = wc.catalog.workspace_id
-    body_html = _render_notify_body(text, ws_id, ack)
+    body_html = _render_notify_body(text, _session_label(ws_id), ack)
 
     idempotency_key = f"notify:{ws_id}:{time.time_ns()}:send"
 

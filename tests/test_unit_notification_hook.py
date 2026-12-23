@@ -150,6 +150,28 @@ class TestResolveAmuxSession(unittest.TestCase):
             self.assertIsNone(nh.resolve_amux_session())
 
 
+class TestSessionLabel(unittest.TestCase):
+    """The Telegram title names the session as ``tmux ls`` does."""
+
+    CWD = "/work/emailplatform-v2/tasks/seamless-releases"
+
+    def test_amux_name_wins_over_directories(self):
+        with patch.object(nh.lib, "resolve_amux_session", lambda: "emailplatform-v2-b22"), \
+             patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": "/work/emailplatform-v2"}):
+            self.assertEqual(nh.lib.session_label(self.CWD), ("emailplatform-v2-b22", True))
+
+    def test_outside_amux_the_project_dir_survives_a_cd(self):
+        with patch.object(nh.lib, "resolve_amux_session", lambda: None), \
+             patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": "/work/emailplatform-v2"}):
+            self.assertEqual(nh.lib.session_label(self.CWD), ("emailplatform-v2", False))
+
+    def test_cwd_is_the_last_resort(self):
+        with patch.object(nh.lib, "resolve_amux_session", lambda: None), \
+             patch.dict(os.environ):
+            os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            self.assertEqual(nh.lib.session_label("/work/repo"), ("repo", False))
+
+
 class TestSessionOrigin(unittest.TestCase):
     """Unit tests for session_started_by_agent() and should_notify_idle().
 

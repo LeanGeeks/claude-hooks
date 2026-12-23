@@ -1048,6 +1048,18 @@ class TestBypassPermissionsAutoAllow(unittest.TestCase):
         base.update(overrides)
         return base
 
+    def test_messages_name_the_amux_session_not_the_cwd(self):
+        """A session that cd'ed into a subdirectory keeps its ``tmux ls`` name."""
+        cwd = "/work/emailplatform-v2/tasks/seamless-releases"
+        with patch("amux_spawn_lib.resolve_amux_session", return_value="emailplatform-v2-b22"):
+            _c, _p, card = self._run_main(self._payload(cwd=cwd, permission_mode="default"))
+            _c, _p, ask = self._run_main(
+                self._payload(cwd=cwd, tool_name="AskUserQuestion", tool_input={"questions": []})
+            )
+        self.assertEqual(card["send"].call_args.kwargs["workspace_name"], "emailplatform-v2-b22")
+        self.assertIsNone(card["send"].call_args.kwargs["session_name"])
+        self.assertEqual(ask["question"].call_args.args[3], "emailplatform-v2-b22")
+
     def test_bypass_mode_allows_without_sending_telegram(self):
         code, printed, mocks = self._run_main(self._payload())
 

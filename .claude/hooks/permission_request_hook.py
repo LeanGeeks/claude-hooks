@@ -326,6 +326,19 @@ def get_workspace_name(cwd: str) -> str:
     return Path(cwd).name
 
 
+def get_session_label(cwd: str) -> Tuple[str, bool]:
+    """``(label, is_amux)`` for the message title — see ``amux_spawn_lib.session_label``.
+
+    Imported lazily: ``amux_spawn_lib`` ships with the ``telegram`` feature, not
+    with ``permission-hooks``, and only Telegram messages need a label.
+    """
+    try:
+        from amux_spawn_lib import session_label
+    except ImportError:
+        return get_workspace_name(cwd), False
+    return session_label(cwd)
+
+
 def build_output_decision(decision: Optional[Dict[str, Any]], request: PermissionRequest) -> Optional[Dict[str, Any]]:
     """
     Build the hook output payload based on the decision.
@@ -1562,7 +1575,7 @@ def main():
         # When Telegram is off, skip — the native terminal UI handles it.
         if tool_name == 'AskUserQuestion':
             if _telegram_enabled:
-                workspace_name = get_workspace_name(cwd)
+                workspace_name, _ = get_session_label(cwd)
                 decision = handle_ask_user_question(session_id, cwd, tool_input, workspace_name)
                 output = build_output_decision(decision, request=None)  # type: ignore[arg-type]
                 if output:
@@ -1656,8 +1669,9 @@ def main():
             sys.exit(0)
 
         # Get session/workspace info for message
-        workspace_name = get_workspace_name(cwd)
-        session_name = get_session_name(session_id, cwd)
+        # (an amux name identifies the session by itself; no slug needed)
+        workspace_name, is_amux = get_session_label(cwd)
+        session_name = None if is_amux else get_session_name(session_id, cwd)
 
         wait_before = get_wait_before_telegram(tool_name)
         debug_log(f"Waiting {wait_before}s before sending Telegram message...")

@@ -227,6 +227,21 @@ def resolve_amux_session() -> str | None:
     return amux_name or None
 
 
+def session_label(cwd: str) -> tuple[str, bool]:
+    """The name a Telegram message shows for this session: ``(label, is_amux)``.
+
+    An amux-hosted session is labelled with its amux name — the ID ``tmux ls``
+    and the tmux status bar show. Any other session gets the basename of its
+    *project* directory (``CLAUDE_PROJECT_DIR``, set by Claude Code for hooks);
+    the hook payload's ``cwd`` is only the last resort, because it follows the
+    session's ``cd`` and so renames the session mid-run.
+    """
+    amux_name = resolve_amux_session()
+    if amux_name:
+        return amux_name, True
+    return Path(os.environ.get("CLAUDE_PROJECT_DIR") or cwd).name, False
+
+
 # ── amux session .env parsing ────────────────────────────────────────────────
 
 def _parse_env_file(path: Path) -> dict[str, str]:

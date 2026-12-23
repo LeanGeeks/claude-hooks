@@ -140,12 +140,6 @@ def get_session_name(session_id: str, cwd: str) -> str | None:
     return None
 
 
-def get_workspace_name(cwd: str) -> str:
-    """Extract workspace name (last segment of cwd)"""
-    return Path(cwd).name
-
-
-
 def _is_background_tool_use(block: dict) -> bool:
     """Return True if a tool_use block represents a background task.
 
@@ -705,8 +699,10 @@ def main():
             debug_log("Relay not configured; skipping idle notification")
             sys.exit(0)
 
-        workspace_name = get_workspace_name(cwd)
-        session_name = get_session_name(session_id, cwd)
+        # An amux name already identifies the session; the slug only helps to
+        # tell apart sessions that have nothing but their directory name.
+        workspace_name, is_amux = lib.session_label(cwd)
+        session_name = None if is_amux else get_session_name(session_id, cwd)
         last_message = extract_last_agent_message(transcript_path)
 
         text = build_notification_text(
