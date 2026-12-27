@@ -21,6 +21,15 @@ When the turn ends (`Stop`), the lock is released at once, unless background
 work is still outstanding: then it is kept while that work runs, for at most
 2 hours after the turn ended.
 
+On GNOME the session also holds GNOME's own "suspend" inhibitor
+(`gnome-session-inhibit`), and lets go of it 60 seconds after the logind lock.
+GNOME's idle timer tries to sleep only once per idle period: if just the logind
+lock refused that attempt, the machine would stay awake until the next user
+input, however long ago Claude finished. With GNOME's lock it waits instead, and
+re-arms its timer when the lock goes. So if you have been away longer than the
+idle timeout, the machine sleeps about a minute after the last session stops
+working.
+
 Closing the laptop lid still suspends: logind ignores inhibitor locks for the
 lid switch by default (`LidSwitchIgnoreInhibited=yes`).
 
@@ -57,8 +66,9 @@ sleep, never toward a stuck lock.
 ```bash
 python3 ~/.claude/hooks/keep_awake_hook.py --status   # our locks, with the reason each is held
 systemd-inhibit --list                                # every lock on the machine (ours: WHO="claude-hooks keep-awake")
+gnome-session-inhibit --list                          # GNOME's locks (ours: claude-hooks)
 tail ~/.claude/keep_awake.log                         # acquire / release events, with reasons
-python3 ~/.claude/hooks/keep_awake_hook.py --release-all   # drop all of ours now
+python3 ~/.claude/hooks/keep_awake_hook.py --release-all   # drop all of ours now (GNOME's follow after the linger)
 ```
 
 ## Configuration
@@ -71,6 +81,7 @@ Environment variables, read by the hook (set them in your shell or in the
 | `CLAUDE_KEEP_AWAKE` | `1` | `0` disables; a held lock is released on the session's next hook event |
 | `CLAUDE_KEEP_AWAKE_IDLE_MINUTES` | `30` | Open turn with nothing running and no transcript change → release |
 | `CLAUDE_KEEP_AWAKE_BACKGROUND_HOURS` | `2` | Longest hold after a turn ends with background work |
+| `CLAUDE_KEEP_AWAKE_LINGER_SECONDS` | `60` | How long GNOME's lock outlives the logind lock |
 | `CLAUDE_KEEP_AWAKE_MAX_HOURS` | `24` | Release if the session fires no hook event for this long (`0` = never) |
 
 Install or remove it with `./install.sh --with keep-awake` /

@@ -45,6 +45,19 @@ each until the main transcript gets a ``user`` entry stamped after it — the
 answer, a denial or an Esc. "Running" is a live tool shell under the owner
 (Claude Code's Bash tool runs ``bash -c source …/shell-snapshots/…``).
 
+GNOME needs a second lock. Its idle timer calls logind once, when the timeout
+passes; if our logind lock refuses that call, GNOME does not try again until
+there is user input, so a lock released later leaves the machine awake. While
+GNOME's *own* suspend inhibitor is held it makes no attempt, and it re-arms the
+timer when the inhibitor goes away. So each holder gets a companion::
+
+    gnome-session-inhibit --inhibit=suspend ... keep_awake_hook.py --linger <holder> <ticks>
+
+It waits for the holder to exit, lingers ``LINGER`` seconds, then exits. The
+order matters: GNOME must be released after logind, or its retry is refused
+too. It is bound to the holder process alone, so it cannot outlive it by more
+than the linger, and without GNOME it simply does not start.
+
 State lives in ``~/.claude/keep-awake/<session_id>.json``; it describes the
 holder but is never the lock itself. A state file whose holder is dead is
 swept on the next hook event.
@@ -58,6 +71,9 @@ Configuration (environment, read by the hook and inherited by the watcher):
 - ``CLAUDE_KEEP_AWAKE_IDLE_MINUTES`` (default 30).
 - ``CLAUDE_KEEP_AWAKE_MAX_HOURS`` (default 24; 0 disables the backstop).
 - ``CLAUDE_KEEP_AWAKE_BACKGROUND_HOURS`` (default 2).
+- ``CLAUDE_KEEP_AWAKE_LINGER_SECONDS`` (default 60): how long the GNOME lock
+  outlives the logind lock. If the user has been idle long enough, GNOME
+  suspends when it goes, so this is also the gap a follow-up turn has to start.
 
 ``--status`` prints the held locks; ``--release-all`` drops every lock (used
 by the uninstaller).
@@ -133,6 +149,15 @@ def background_seconds() -> float:
 
 def poll_seconds() -> float:
     return max(0.05, _env_float("CLAUDE_KEEP_AWAKE_POLL_SECONDS", 30.0))
+
+
+def linger_seconds() -> float:
+    return max(0.0, _env_float("CLAUDE_KEEP_AWAKE_LINGER_SECONDS", 60.0))
+
+
+def gnome_inhibit_binary() -> Optional[str]:
+    return (os.environ.get("CLAUDE_KEEP_AWAKE_GNOME_INHIBIT")
+            or shutil.which("gnome-session-inhibit"))
 
 
 def inhibit_binary() -> Optional[str]:
@@ -388,7 +413,26 @@ def spawn_holder(session_id: str, cwd: str) -> Optional[Tuple[int, int]]:
         time.sleep(0.005)
     if ticks is None:
         return None
+    spawn_gnome_companion(session_id, why, proc.pid, ticks)
     return proc.pid, ticks
+
+
+def spawn_gnome_companion(session_id: str, why: str, holder: int, ticks: int) -> None:
+    """Hold GNOME's suspend inhibitor until shortly after ``holder`` exits.
+    Best effort: without it the logind lock still works as before."""
+    binary = gnome_inhibit_binary()
+    if not binary:
+        return
+    try:
+        # Own session: kill_holder()'s process-group kill must not reach it.
+        subprocess.Popen(
+            [binary, "--inhibit=suspend", "--app-id=claude-hooks", f"--reason={why}",
+             sys.executable, SELF_PATH, "--linger", str(holder), str(ticks)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+            close_fds=True, cwd="/")
+    except Exception as exc:
+        log(session_id, f"no GNOME lock: {type(exc).__name__}: {exc}")
 
 
 def acquire(session_id: str, payload: dict, now: float, *, turn_open: bool = True,
@@ -740,6 +784,28 @@ def watch(session_id: str) -> int:
             return 0                        # exiting ends systemd-inhibit → lock dropped
 
 
+def linger(holder: int, ticks: int) -> int:
+    """Companion body (runs under gnome-session-inhibit): wait for the holder
+    to exit, then for the linger. Exiting drops the GNOME lock."""
+    pidfd = _open_pidfd(holder)
+    try:
+        if pidfd is not None:
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            # Checked after open: the fd is the right process. The timeout only
+            # covers a missed wake-up.
+            while is_alive(holder, ticks) and not poller.poll(poll_seconds() * 1000):
+                pass
+        else:
+            while is_alive(holder, ticks):
+                time.sleep(min(1.0, poll_seconds()))
+    finally:
+        if pidfd is not None:
+            os.close(pidfd)
+    time.sleep(linger_seconds())
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -781,6 +847,8 @@ def main(argv: List[str]) -> int:
     try:
         if len(argv) >= 2 and argv[0] == "--watch":
             return watch(argv[1])
+        if len(argv) >= 3 and argv[0] == "--linger":
+            return linger(int(argv[1]), int(argv[2]))
         if argv[:1] == ["--status"]:
             return status()
         if argv[:1] == ["--release-all"]:

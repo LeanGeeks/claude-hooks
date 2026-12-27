@@ -73,6 +73,14 @@ keep the machine awake indefinitely.
 - **D13 — Guarded hook commands.** `[ -f <hook> ] || exit 0; python3 <hook> …`:
   after an uninstall, a session still on the old configuration would
   otherwise get exit 2 from `python3` and fail its prompts.
+- **D14 — A GNOME lock around the logind lock (2026-12-25).** gsd-power 50.0
+  calls logind once per idle period (`idle_set_mode` ignores a repeat of the
+  same mode), so an attempt refused by our lock was lost for good and the
+  machine stayed awake after the release. A companion process now holds GNOME's
+  `suspend` inhibitor, which makes gsd-power drop its timer and re-arm it on
+  release. It is bound to the holder's PID + start ticks and lets go
+  `LINGER_SECONDS` (default 60) after it: the logind lock must be gone first, and
+  a follow-up turn needs a moment to start before the machine sleeps.
 
 ## Known limitation
 

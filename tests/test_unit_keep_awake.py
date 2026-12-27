@@ -3,7 +3,8 @@
 
 The real ``systemd-inhibit`` is never called: ``CLAUDE_KEEP_AWAKE_INHIBIT``
 points at a fake that, like the real one, forks the command and waits for it
-(so the watcher's parent is the "holder"). Owners are stand-in processes
+(so the watcher's parent is the "holder"). ``CLAUDE_KEEP_AWAKE_GNOME_INHIBIT``
+does the same for ``gnome-session-inhibit``. Owners are stand-in processes
 passed through ``CLAUDE_KEEP_AWAKE_OWNER_PID``.
 
 Run alone:
@@ -70,6 +71,8 @@ class KeepAwakeBase(unittest.TestCase):
             "CLAUDE_KEEP_AWAKE_STATE_DIR": str(self.state_dir),
             "CLAUDE_KEEP_AWAKE_LOG": str(self.log),
             "CLAUDE_KEEP_AWAKE_INHIBIT": self.fake_inhibit,
+            "CLAUDE_KEEP_AWAKE_GNOME_INHIBIT": self.fake_inhibit,
+            "CLAUDE_KEEP_AWAKE_LINGER_SECONDS": "0",
             "CLAUDE_KEEP_AWAKE_POLL_SECONDS": "0.1",
             "CLAUDE_KEEP_AWAKE_IDLE_MINUTES": "30",
             "CLAUDE_KEEP_AWAKE_MAX_HOURS": "24",
@@ -301,6 +304,68 @@ class TestCrashSafety(KeepAwakeBase):
         self.owner = self.owner_with_child("bash /x/.claude/shell-snapshots/snap")
         holder = self.acquire()
         self.assert_released(holder, "no session event for", timeout=5)
+
+
+class TestGnomeCompanion(KeepAwakeBase):
+    """GNOME tries to sleep once per idle period; its own lock must cover ours
+    and go away after it (see the hook's docstring)."""
+
+    def companions(self, holder):
+        """Processes serving ``holder``: the fake inhibitor and its child."""
+        tail = ["--linger", str(holder)]
+        return [p for p in ka._all_pids()
+                if ka.proc_cmdline(p)[-3:-1] == tail and not ka.proc_is_zombie(p)]
+
+    def acquire_with_companion(self):
+        holder = self.acquire()
+        self.assertTrue(wait_until(lambda: len(self.companions(holder)) == 2),
+                        "no GNOME companion")
+        return holder
+
+    def test_gnome_lock_asks_for_suspend_only(self):
+        holder = self.acquire_with_companion()
+        args = [a for p in self.companions(holder) for a in ka.proc_cmdline(p)]
+        self.assertEqual([a for a in args if a.startswith("--inhibit")],
+                         ["--inhibit=suspend"])
+
+    def test_gnome_lock_outlives_the_logind_lock_then_goes(self):
+        self.env["CLAUDE_KEEP_AWAKE_LINGER_SECONDS"] = "1.5"
+        holder = self.acquire_with_companion()
+        self.fire("Stop", self.payload(background_tasks=[]))
+        self.assert_released(holder, "turn ended", timeout=1)
+        self.assertEqual(len(self.companions(holder)), 2,
+                         "GNOME lock must be released after the logind lock")
+        self.assertTrue(wait_until(lambda: not self.companions(holder)))
+
+    def test_gnome_lock_goes_when_the_holder_is_killed(self):
+        holder = self.acquire_with_companion()
+        os.killpg(holder, signal.SIGKILL)
+        self.assertTrue(wait_until(lambda: not self.companions(holder)))
+
+    def test_gnome_lock_goes_when_the_owner_crashes(self):
+        holder = self.acquire_with_companion()
+        os.killpg(self.owner.pid, signal.SIGKILL)
+        self.assertTrue(wait_until(lambda: not self.companions(holder)))
+
+    def test_repeat_prompt_adds_no_second_companion(self):
+        holder = self.acquire_with_companion()
+        self.acquire()
+        time.sleep(0.3)
+        self.assertEqual(len(self.companions(holder)), 2)
+
+    def test_reused_holder_pid_is_not_waited_for(self):
+        start = time.time()
+        r = subprocess.run([sys.executable, str(HOOK), "--linger",
+                            str(self.owner.pid), "1"], env=self.env, timeout=10)
+        self.assertEqual(r.returncode, 0)
+        self.assertLess(time.time() - start, 5)
+
+    def test_without_gnome_the_logind_lock_still_works(self):
+        self.env["CLAUDE_KEEP_AWAKE_GNOME_INHIBIT"] = str(self.tmp / "absent")
+        holder = self.acquire()
+        self.assertIn("no GNOME lock", self.log_text())
+        self.fire("Stop", self.payload(background_tasks=[]))
+        self.assert_released(holder, "turn ended", timeout=2)
 
 
 class TestHolding(KeepAwakeBase):
