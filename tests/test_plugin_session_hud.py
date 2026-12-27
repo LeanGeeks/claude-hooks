@@ -22,7 +22,7 @@ CLI_TIMEOUT = 300
 # What the module may reach through `$`. Anything more (a network call, a
 # process, a file write) is a change to review, not a passing test.
 EXPECTED_CALLS = [
-    "clock.after", "clock.every", "clock.now", "command.register", "model.fork",
+    "agent.list", "clock.after", "clock.every", "clock.now", "command.register", "model.fork",
     "session.surfaces", "session.usage", "tool.call", "ui.close", "ui.open", "ui.panes", "ui.resolve",
 ]
 

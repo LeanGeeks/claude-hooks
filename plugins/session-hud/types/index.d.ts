@@ -14,7 +14,7 @@ export type HudTimers = {
   isLoaded: boolean
 }
 
-/** A shell or monitor running in the background, the main session's or an agent's. */
+/** A shell, monitor or workflow running in the background, the main session's or an agent's. */
 export type HudTask = {
   id: string
   label: string
@@ -23,15 +23,19 @@ export type HudTask = {
   /** When a command that begins with `sleep N` wakes; null for any other. */
   endsAt: number | null
   isAgents: boolean
+  /** A background workflow: agents at work that the agent list leaves out. */
+  isWorkflow: boolean
 }
 
-/** Keeping the prompt cache alive for a timer that fires after it would expire. */
+/** Keeping the prompt cache alive for a timer or agents that outlast it. */
 export type HudWarmth = {
   isOn: boolean
   /** A ping missed the cache and paid for a write: none until the next turn. */
   isPaused: boolean
   /** The expiry whose pings all failed, or null. */
   gaveUpOn: number | null
+  /** Pings that worked since the last turn; the limit on waiting for agents. */
+  sent: number
   /** The latest ping: what it read from the cache, or why it did not. */
   last: { at: number; readTokens: number; failure: string | null } | null
 }

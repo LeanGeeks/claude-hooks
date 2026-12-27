@@ -1,10 +1,16 @@
-// When to keep the prompt cache warm for a timer: no `$`, so the tests call it
-// directly.
+// When to keep the prompt cache warm for a timer or for running agents: no `$`,
+// so the tests call it directly.
 //
-// A timer that fires after the cache has expired pays a cache write for the
-// whole conversation. A keep-warm ping reads the cache instead, which restarts
-// its hour. A 1h write costs twice the input price, a read 2.5 to 10% of it
-// (December 2026), so one write buys 20 pings or more on every Claude model.
+// A timer that fires, or an agent that reports back, after the cache has expired
+// pays a cache write for the whole conversation. A keep-warm ping reads the cache
+// instead, which restarts its hour. A 1h write costs twice the input price, a
+// read 2.5 to 10% of it (December 2026), so one write buys 20 pings or more on
+// every Claude model.
+//
+// A timer's wait is known, so one too long is never started on. An agent's is
+// not, so it is pinged for until the pings run out.
+
+import type { AgentInfo } from 'claude-code'
 
 import type { HudJob, HudTask } from '../types'
 
@@ -39,6 +45,23 @@ export function nextWake(jobs: readonly HudJob[], tasks: readonly HudTask[], now
     ...tasks.filter(task => !task.isAgents).map(task => task.endsAt),
   ].filter((at): at is number => at !== null && at > now)
   return times.length === 0 ? null : Math.min(...times)
+}
+
+/**
+ * How many agents are at work and will report back: subagents and teammates in
+ * the agent list, and background workflows, whose agents are not in it. A
+ * teammate that is idle waits for a message, so nothing is expected of it.
+ */
+export function countWorking(agents: readonly Pick<AgentInfo, 'status'>[], tasks: readonly HudTask[]): number {
+  return (
+    agents.filter(({ status }) => status === 'pending' || status === 'running' || status === 'waiting').length +
+    tasks.filter(task => task.isWorkflow).length
+  )
+}
+
+/** Whether to ping for agents at work, given the pings `sent` since the last turn. */
+export function isAgentPingDue(cache: CacheReading | undefined, working: number, sent: number, now: number): boolean {
+  return working > 0 && sent < MAX_PINGS && isWorthKeeping(cache) && (cache?.expiresAt ?? 0) > now
 }
 
 /** Whether a cold turn would cost enough, and a ping last long enough, to ping. */

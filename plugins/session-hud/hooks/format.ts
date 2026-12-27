@@ -120,6 +120,7 @@ export function reconcile(known: HudTask[], listed: readonly ListedTask[], keepS
         startedAt: null,
         endsAt: null,
         isAgents: false,
+        isWorkflow: task.type === 'workflow',
       }),
     )
   return [...kept, ...found]

@@ -10,12 +10,13 @@
 // squared with the running tasks each end of turn reports. That goes on while
 // the pane is closed, so it is right when it opens.
 //
-// It also keeps the prompt cache warm for a pending timer, pane or no pane: in
-// the cache's last minutes it lists the timers and, when one is due after the
-// expiry, forks a one-word question off the conversation (warm.ts decides).
+// It also keeps the prompt cache warm for a pending timer or running agents,
+// pane or no pane: in the cache's last minutes it lists both and, when a timer
+// is due after the expiry or an agent is at work, forks a one-word question off
+// the conversation (warm.ts decides).
 
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, Timer } from 'claude-code'
+import type { AgentInfo, EngineInterface, Register, Timer } from 'claude-code'
 
 import type { HudTask, HudTimers, HudWarmth } from '../types'
 import {
@@ -32,7 +33,16 @@ import {
   tokens,
   when,
 } from './format'
-import { isExpiring, isWorthKeeping, LEAD_MS, nextWake, warmPlan } from './warm'
+import {
+  countWorking,
+  isAgentPingDue,
+  isExpiring,
+  isWorthKeeping,
+  LEAD_MS,
+  MAX_PINGS,
+  nextWake,
+  warmPlan,
+} from './warm'
 
 const PANE = 'session-hud'
 const TICK_MS = 1_000
@@ -49,19 +59,19 @@ const WARM_RETRY_MS = 50_000
 // The model reads this after a conversation that may be halfway through a job.
 const WARM_PROMPT = `[Automated keep-alive from the session-hud mod. The user did not write this.]
 
-This session is waiting for a timer. This message only keeps its prompt cache from expiring before the timer fires; it asks for no work. Do not continue the task, act on anything above, or use tools. You are answering in a side copy: neither this message nor your reply is added to the conversation, and the work there goes on when the timer fires.
+This session is waiting for a timer or for agents that are still running. This message only keeps its prompt cache from expiring before then; it asks for no work. Do not continue the task, act on anything above, or use tools. You are answering in a side copy: neither this message nor your reply is added to the conversation, and the work there goes on when the timer fires or the agents report back.
 
 Reply with exactly: ok`
 
 const EMPTY: HudTimers = { jobs: [], error: null, isLoaded: false }
 const timers = atom({ plugin: 'session-hud', key: 'timers' } as const, EMPTY, { shape: 'timers-1' })
 const NO_TASKS: HudTask[] = []
-const tasks = atom({ plugin: 'session-hud', key: 'tasks' } as const, NO_TASKS, { shape: 'tasks-1' })
+const tasks = atom({ plugin: 'session-hud', key: 'tasks' } as const, NO_TASKS, { shape: 'tasks-2' })
 const now = atom({ plugin: 'session-hud', key: 'now' } as const, 0)
 const expanded = atom({ plugin: 'session-hud', key: 'expanded' } as const, null)
 const confirming = atom({ plugin: 'session-hud', key: 'confirming' } as const, null)
-const WARMTH: HudWarmth = { isOn: true, isPaused: false, gaveUpOn: null, last: null }
-const warmth = atom({ plugin: 'session-hud', key: 'warmth' } as const, WARMTH, { shape: 'warmth-2' })
+const WARMTH: HudWarmth = { isOn: true, isPaused: false, gaveUpOn: null, sent: 0, last: null }
+const warmth = atom({ plugin: 'session-hud', key: 'warmth' } as const, WARMTH, { shape: 'warmth-3' })
 
 let ticker: Timer | undefined
 let lastRefresh = 0
@@ -161,12 +171,22 @@ async function squareTasks($: EngineInterface, listed: Parameters<typeof reconci
   }
 }
 
+/** The session's agents, or null when they could not be read: timers go on without them. */
+async function listAgents($: EngineInterface): Promise<AgentInfo[] | null> {
+  try {
+    return await $.agent.list()
+  } catch {
+    return null
+  }
+}
+
 /**
- * Pings the cache if it is about to expire with a timer still to come: the main
- * conversation's, the only one `$.session.usage()` and `$.model.fork` know.
+ * Pings the cache if it is about to expire with a timer still to come or an agent
+ * at work: the main conversation's, the only one `$.session.usage()` and
+ * `$.model.fork` know.
  */
 async function keepWarm($: EngineInterface): Promise<void> {
-  const { isOn, isPaused } = await read($, warmth)
+  const { isOn, isPaused, sent } = await read($, warmth)
   // Nothing draws a `-p` run, which ends before its cache does.
   if (isPinging || !isOn || isPaused || (await $.session.surfaces()).length === 0) {
     return
@@ -192,11 +212,14 @@ async function keepWarm($: EngineInterface): Promise<void> {
   try {
     const isListed = await refresh($)
     const at = await $.clock.now()
-    const wakesAt = nextWake((await read($, timers)).jobs, await read($, tasks), at)
-    if (warmPlan(cache, wakesAt, at) === null) {
+    const running = await read($, tasks)
+    const wakesAt = nextWake((await read($, timers)).jobs, running, at)
+    const agents = await listAgents($)
+    const working = countWorking(agents ?? [], running)
+    if (warmPlan(cache, wakesAt, at) === null && !isAgentPingDue(cache, working, sent, at)) {
       // A wake before the expiry may yet be cancelled, or start no turn, and a
       // list that could not be read may hold one: look again at the next check.
-      if (isListed && (wakesAt === null || wakesAt > expiresAt)) {
+      if (isListed && agents !== null && (wakesAt === null || wakesAt > expiresAt)) {
         settledExpiry = expiresAt
       }
       return
@@ -234,7 +257,12 @@ async function ping($: EngineInterface, at: number): Promise<void> {
   } catch (error) {
     failure = error instanceof Error ? error.message : String(error)
   }
-  await update($, warmth, old => ({ ...old, isPaused: isMiss, last: { at, readTokens, failure } }))
+  await update($, warmth, old => ({
+    ...old,
+    isPaused: isMiss,
+    sent: failure === null ? old.sent + 1 : old.sent,
+    last: { at, readTokens, failure },
+  }))
 }
 
 async function disarm($: EngineInterface, id: string): Promise<void> {
@@ -322,6 +350,7 @@ export const register: Register = on => {
           startedAt,
           endsAt: sleeps === null ? null : startedAt + sleeps,
           isAgents: e.agentId !== undefined,
+          isWorkflow: false,
         }
         await update($, tasks, list => [...list.filter(one => one.id !== id), task])
       }
@@ -355,8 +384,9 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     const result = await next(e)
     if (e.agentId === undefined) {
-      if ((await read($, warmth)).isPaused) {
-        await update($, warmth, old => ({ ...old, isPaused: false }))
+      const { isPaused, sent } = await read($, warmth)
+      if (isPaused || sent > 0) {
+        await update($, warmth, old => ({ ...old, isPaused: false, sent: 0 }))
       }
       refreshSoon($)
     }
@@ -376,6 +406,8 @@ export const register: Register = on => {
 
     const isPinged = warm.isOn && !warm.isPaused && warm.gaveUpOn !== cache?.expiresAt
     const plan = isPinged ? warmPlan(cache, nextWake(list.jobs, running, at), at) : null
+    const working = countWorking((await listAgents($)) ?? [], running)
+    const isPingedForAgents = isPinged && isAgentPingDue(cache, working, warm.sent, at)
 
     const bar = (percent: number) => (
       <Box width={16} height={1} backgroundColor="userMessageBackground">
@@ -479,13 +511,18 @@ export const register: Register = on => {
             {plan.pings} {plan.pings === 1 ? 'ping' : 'pings'} will keep it warm until {clock(plan.wakesAt, at)}
           </Text>
         )}
+        {isPingedForAgents && (
+          <Text dimColor>
+            kept warm while {working} {working === 1 ? 'agent works' : 'agents work'} · pings left: {MAX_PINGS - warm.sent}
+          </Text>
+        )}
         {warm.last !== null && (
           <Text {...(warm.last.failure === null ? { dimColor: true } : { color: 'warning' })}>
             last ping {clock(warm.last.at, at)} · {oneLine(warm.last.failure ?? `read ${tokens(warm.last.readTokens)}`)}
           </Text>
         )}
         <Button key="keep-warm" plain onPress={() => update($, warmth, old => ({ ...old, isOn: !old.isOn }))}>
-          Keep warm for timers: {warm.isOn ? 'on' : 'off'}
+          Keep warm for timers and agents: {warm.isOn ? 'on' : 'off'}
         </Button>
 
         <Text> </Text>

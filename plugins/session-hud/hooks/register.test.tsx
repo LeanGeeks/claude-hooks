@@ -20,7 +20,7 @@ const PANE = {
 
 /** The engine beneath the mod: panes, one pending timer, and a usage reading. */
 function engine(on: On, usage: object = { context: { window: 200_000 }, rateLimits: [] }) {
-  const seen = { isOpen: false, deleted: [] as string[], stopped: [] as string[], lists: 0, denyLists: 0, denyDelete: false }
+  const seen = { isOpen: false, deleted: [] as string[], stopped: [] as string[], lists: 0, denyLists: 0, denyDelete: false, agents: [] as string[], failAgentLists: 0 }
   let jobs = [
     { id: 'abc', cron: '2 17 * * *', humanSchedule: 'Daily at 17:02', prompt: 'check the release', nextFireAt: NOW + 62 * 60_000 },
   ]
@@ -39,6 +39,13 @@ function engine(on: On, usage: object = { context: { window: 200_000 }, rateLimi
     return { value: undefined }
   })
   on('session.usage', () => ({ value: usage as never }))
+  on('agent.list', () => {
+    if (seen.failAgentLists > 0) {
+      seen.failAgentLists -= 1
+      throw new Error('no agents today')
+    }
+    return { value: seen.agents.map(status => ({ status })) as never }
+  })
   on('tool.call', (_, e) => {
     if (e.tool === 'CronList') {
       seen.lists += 1
@@ -194,8 +201,8 @@ const READ = { input_tokens: 26, output_tokens: 4, cache_read_input_tokens: 135_
 const NONE = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 const MISS = { input_tokens: 26, output_tokens: 4, cache_read_input_tokens: 0, cache_creation_input_tokens: 135_000 }
 
-/** An idle session whose cache has an hour left; `answer` is what a ping gets. */
-async function idle($: Parameters<TestBody>[0], on: On, answer: () => object, leftMin = 60, ttl = '1h') {
+/** An idle session whose cache has an hour left; `answer` is what a ping gets, and it renews the cache for `renewsMin`. */
+async function idle($: Parameters<TestBody>[0], on: On, answer: () => object, leftMin = 60, ttl = '1h', renewsMin = 60) {
   const promptCache = { isWarm: true, ttl, expiresAt: NOW + leftMin * MIN, recacheTokens: 135_000 }
   const { seen, clock } = engine(on, { context: { window: 200_000 }, rateLimits: [], promptCache })
   const pings: number[] = []
@@ -204,7 +211,7 @@ async function idle($: Parameters<TestBody>[0], on: On, answer: () => object, le
     pings.push((at - NOW) / MIN)
     const value = answer() as { usage: typeof READ; isAnswered: boolean }
     if (value.isAnswered) {
-      promptCache.expiresAt = at + 60 * MIN
+      promptCache.expiresAt = at + renewsMin * MIN
     }
     return { value: value as never }
   })
@@ -246,6 +253,73 @@ test('no ping without a timer, and the list is read once', async ($, on) => {
   await clock.advance(180 * MIN)
   expect(pings).toEqual([])
   expect(seen.lists).toBe(1)
+})
+
+test('a running agent is kept warm for with no timer, until it ends', async ($, on) => {
+  const { seen, clock, pings } = await idle($, on, hit)
+  await $.tool.call({ tool: 'CronDelete', id: 'abc' })
+  seen.agents = ['running', 'completed']
+  await clock.advance(112 * MIN)
+  expect(pings).toEqual([55, 110])
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ type: 'Text', text: /kept warm while 1 agent works · pings left: 10/ })).toBeDefined()
+  await ui.unmount()
+  seen.agents = ['completed', 'completed']
+  await clock.advance(180 * MIN)
+  expect(pings).toEqual([55, 110])
+})
+
+test('an agent is pinged for when the timers cannot be read', async ($, on) => {
+  const { seen, clock, pings } = await idle($, on, hit)
+  seen.denyLists = 99
+  seen.agents = ['running']
+  await clock.advance(56 * MIN)
+  expect(pings).toEqual([55])
+})
+
+test('agents that cannot be read cost neither the timer its ping nor the pane its drawing', async ($, on) => {
+  const { seen, clock, pings } = await idle($, on, hit)
+  seen.failAgentLists = 99
+  await clock.advance(58 * MIN)
+  expect(pings).toEqual([55])
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ type: 'Text', text: /last ping 16:55 · read 135k/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('agents that could not be read are read again before the cache expires', async ($, on) => {
+  const { seen, clock, pings } = await idle($, on, hit)
+  await $.tool.call({ tool: 'CronDelete', id: 'abc' })
+  seen.agents = ['running']
+  seen.failAgentLists = 2
+  await clock.advance(60 * MIN)
+  expect(pings).toEqual([57])
+})
+
+test('an agent that never ends gets 12 pings, and more after the next turn', async ($, on) => {
+  on('turn.complete', () => ({ text: '' }))
+  // A cache renewed for 6 minutes is pinged again after one, which keeps the test short.
+  const { seen, clock, pings, promptCache } = await idle($, on, hit, 10, '1h', 6)
+  await $.tool.call({ tool: 'CronDelete', id: 'abc' })
+  seen.agents = ['running']
+  await clock.advance(40 * MIN)
+  expect(pings.length).toBe(12)
+  await $.turn.complete({ answer: '' } as never)
+  promptCache.expiresAt = (await clock.now()) + 6 * MIN
+  await clock.advance(1.5 * MIN)
+  expect(pings.length).toBe(13)
+})
+
+test('a workflow that outlives the turn is kept warm for', async ($, on) => {
+  on('classic.Stop', () => ({}))
+  const { clock, pings } = await idle($, on, hit)
+  await $.tool.call({ tool: 'CronDelete', id: 'abc' })
+  await $.classic.Stop({
+    stop_hook_active: false,
+    background_tasks: [{ id: 'w1', type: 'workflow', status: 'running', description: 'review' }],
+  })
+  await clock.advance(56 * MIN)
+  expect(pings).toEqual([55])
 })
 
 test('a failed ping is tried three times at most', async ($, on) => {

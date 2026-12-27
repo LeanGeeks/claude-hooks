@@ -1,13 +1,20 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { HudJob, HudTask } from '../types'
-import { isExpiring, MAX_PINGS, nextWake, warmPlan } from './warm'
+import { countWorking, isAgentPingDue, isExpiring, MAX_PINGS, nextWake, warmPlan } from './warm'
 
 const MIN = 60_000
 const NOW = new Date(2026, 11, 20, 16, 0).getTime()
 
 const job = (nextFireAt: number | null): HudJob => ({ id: 'a', schedule: '', prompt: '', isRecurring: false, nextFireAt })
-const task = (endsAt: number | null, isAgents = false): HudTask => ({ id: 'b', label: '', startedAt: NOW, endsAt, isAgents })
+const task = (endsAt: number | null, isAgents = false, isWorkflow = false): HudTask => ({
+  id: 'b',
+  label: '',
+  startedAt: NOW,
+  endsAt,
+  isAgents,
+  isWorkflow,
+})
 const cache = (leftMin: number, ttl: '5m' | '1h' = '1h', recacheTokens = 135_000) => ({
   expiresAt: NOW + leftMin * MIN,
   ttl,
@@ -46,6 +53,23 @@ test('a wait beyond the ping limit is left to go cold', () => {
   const longest = NOW + (4 + MAX_PINGS * 55) * MIN
   expect(warmPlan(cache(5), longest, NOW)?.pings).toBe(MAX_PINGS)
   expect(warmPlan(cache(5), longest + 1, NOW)).toBe(null)
+})
+
+test('agents at work are counted, with workflows; idle and ended ones are not', () => {
+  const agents = (['pending', 'running', 'waiting', 'idle', 'completed', 'failed', 'killed'] as const).map(status => ({ status }))
+  expect(countWorking(agents, [])).toBe(3)
+  expect(countWorking([], [task(null), task(null, false, true)])).toBe(1)
+})
+
+test('agents are pinged for until the pings run out, on a warm cache worth keeping', () => {
+  expect(isAgentPingDue(cache(5), 1, 0, NOW)).toBe(true)
+  expect(isAgentPingDue(cache(5), 1, MAX_PINGS - 1, NOW)).toBe(true)
+  expect(isAgentPingDue(cache(5), 1, MAX_PINGS, NOW)).toBe(false)
+  expect(isAgentPingDue(cache(5), 0, 0, NOW)).toBe(false)
+  expect(isAgentPingDue(cache(0), 1, 0, NOW)).toBe(false)
+  expect(isAgentPingDue(cache(5, '5m'), 1, 0, NOW)).toBe(false)
+  expect(isAgentPingDue(cache(5, '1h', 5_000), 1, 0, NOW)).toBe(false)
+  expect(isAgentPingDue(undefined, 1, 0, NOW)).toBe(false)
 })
 
 test('the cache is expiring in its last five minutes only', () => {

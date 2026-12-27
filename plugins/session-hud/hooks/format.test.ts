@@ -43,7 +43,7 @@ test('an answer with no job list is an error, not an empty list', () => {
   expect(() => toJobs({})).toThrow()
 })
 
-const TASK = { id: 'a', label: 'a', startedAt: NOW - 2 * MIN, endsAt: null, isAgents: false }
+const TASK = { id: 'a', label: 'a', startedAt: NOW - 2 * MIN, endsAt: null, isAgents: false, isWorkflow: false }
 
 test('only a command that begins with sleep has a known end', () => {
   expect(sleepMs('sleep 60 && echo done')).toBe(60_000)
