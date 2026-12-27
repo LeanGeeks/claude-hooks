@@ -146,6 +146,11 @@ class TestPreEpicMigration(unittest.TestCase):
         # ln -sf checks directory existence, etc.) so it should run safely in a
         # temp HOME with a real PATH.
         env["XDG_RUNTIME_DIR"] = ""  # disable systemd path so unit step no-ops
+        # It also runs "tmux set -g focus-events on" on any server it can reach.
+        # Hide the developer's live server: that option exposes a tmux segfault
+        # that kills every session (see ext_tmux_apply in install.sh).
+        env.pop("TMUX", None)
+        env["TMUX_TMPDIR"] = str(tmp_home)
 
         fake_uv_env = _make_fake_uv(tmp_home)
         env.update(fake_uv_env)

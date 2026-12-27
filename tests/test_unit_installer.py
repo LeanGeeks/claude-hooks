@@ -1130,9 +1130,21 @@ class TestExtTmux(InstallerTestBase):
         self.assertTrue(tmux_conf.exists(), "~/.tmux.conf should be created")
         content = tmux_conf.read_text()
         self.assertIn("claude-hooks:amux-tmux-options", content)
-        self.assertIn("set -g focus-events on", content)
+        self.assertIn("set -g focus-events off", content)
+        self.assertNotIn("set -g focus-events on", content)
         self.assertIn("set -g set-titles on", content)
         self.assertIn("set -g set-titles-string", content)
+
+    def test_apply_overrides_legacy_focus_events_on(self):
+        """An old "focus-events on" line is overridden by a later "off" line."""
+        (self.tmp_home / ".tmux.conf").write_text("set -g focus-events on\n")
+
+        result = self._run("ext_tmux_apply", no_external=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        lines = (self.tmp_home / ".tmux.conf").read_text().splitlines()
+        focus = [line for line in lines if "focus-events" in line and not line.startswith("#")]
+        self.assertEqual(focus[-1], "set -g focus-events off")
 
     def test_apply_idempotent(self):
         """Running ext_tmux_apply twice writes the managed block exactly once."""

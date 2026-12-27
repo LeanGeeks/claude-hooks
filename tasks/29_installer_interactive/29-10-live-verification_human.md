@@ -47,7 +47,7 @@ Run on a real machine, from a real checkout. Record the outcome of each line.
       correct checkout path. **Confirm your other crontab lines are intact.**
       `disable` removes only ours.
 - [ ] tmux: `~/.tmux.conf` carries the marked block, and a running server has
-      `focus-events on`. Confirm the documented behaviour that
+      `focus-events off`. Confirm the documented behaviour that
       `ext_tmux_remove` does not revert the live server (29-03 §5).
 - [ ] amux: on a machine without `amux`, does `amux` run `install-amux.sh`,
       and does its elevation ladder behave (passwordless sudo, and the

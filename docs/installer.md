@@ -175,7 +175,10 @@ to install.
   `/usr/local/bin/amux` (elevation delegated to `install-amux.sh`)
 - `~/.claude/shell/amux-spawn.bash`, `~/.claude/shell/amux-spawn-completion.bash`
 - `~/.local/bin/amux-spawn` and bash-completion symlinks
-- `~/.tmux.conf` — marked tmux options block (focus-events, set-titles)
+- `~/.tmux.conf` — marked tmux options block (`focus-events off`, set-titles).
+  Focus events stay off because tmux before 3.8a can segfault, killing every
+  session, when a session closes while its terminal loses focus. The cost is
+  Claude Code's "tmux focus-events off" startup hint, which can be ignored
 - Live `tmux set -g` commands applied to any running tmux server
 - `~/.config/systemd/user/claude-amux-gc.{service,timer}` — the daily amux-state
   garbage collector (task 58); enabled by the `amux-gc` sub-toggle (on by default)

@@ -2317,11 +2317,15 @@ PYEOF
 # have "# Added by claude-hooks install-claude-config.sh (...)" as their marker.
 # ext_tmux_remove targets the new marker only; the old marker is left in place
 # and must be removed by hand if desired.
+# focus-events is forced OFF: with it on, tmux before 3.8a segfaults, taking every
+# session down, when a focus event arrives from a client whose session was just
+# destroyed (tmux issues 5022/5639, fixed by tmux commit 7a816f90e). Earlier
+# versions of this installer wrote "on"; the "off" line appended after it wins.
 ext_tmux_apply() {
     local tmux_conf="$HOME/.tmux.conf"
     local marker="# claude-hooks:amux-tmux-options  (install.sh — remove with: uninstall amux)"
     local tmux_lines=(
-        "set -g focus-events on"
+        "set -g focus-events off"
         "set -g set-titles on"
         "set -g set-titles-string '#{pane_title}'"
     )
@@ -2364,7 +2368,7 @@ ext_tmux_apply() {
     # --- Live tmux server (escapes HOME — gated above) ---
     if command -v tmux >/dev/null 2>&1 && tmux list-sessions >/dev/null 2>&1; then
         local -A _tmux_want=(
-            [focus-events]="on"
+            [focus-events]="off"
             [set-titles]="on"
             [set-titles-string]="#{pane_title}"
         )
