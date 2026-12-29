@@ -36,6 +36,8 @@ export type HudWarmth = {
   gaveUpOn: number | null
   /** Pings that worked since the last turn; the limit on waiting for agents. */
   sent: number
+  /** When the idle compaction is due, as the first ping since the last turn found it, or null. */
+  compactsAt: number | null
   /** The latest ping: what it read from the cache, or why it did not. */
   last: { at: number; readTokens: number; failure: string | null } | null
 }

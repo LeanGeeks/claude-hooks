@@ -51,9 +51,9 @@ expired pays for writing the whole conversation to the cache again. So the mod
 pings the cache first, whether the pane is open or not. On Opus 5.5 a 135k conversation costs about $1.08 to write
 for an hour and $0.03 to read (December 2026), and a ping is one such read.
 
-55 minutes after the cache was last used, 5 before it expires, it calls `CronList`
-and lists the agents. If something with a known time is due after the expiry, or
-an agent is at work, it asks the model for one word with `$.model.fork`: the
+51 minutes after the cache was last used, 9 before it expires, it calls `CronList`
+and lists the agents. If something with a known time is due more than about 53
+minutes after that last use, or an agent is at work, it asks the model for one word with `$.model.fork`: the
 conversation's last request again, with every tool denied. The question says that it is automated, that it asks for no work, and
 that the reply is the word `ok`. The read restarts the hour. Nothing is added to
 the conversation and no turn runs. The question counts toward the session's usage.
@@ -61,12 +61,23 @@ the conversation and no turn runs. The question counts toward the session's usag
 It counts timers, `/loop` wakeups and the main session's background `sleep N`,
 and agents at work: subagents, teammates and background workflows. A teammate
 that is idle does not count. When an agent will end is not known, so it is pinged
-for every 55 minutes until it ends, 12 times at most (11 hours); the session's
+for every 51 minutes until it ends, 12 times at most (10 hours); the session's
 next turn starts the count again.
+
+Claude Code's idle compaction would undo this: 54 minutes after the last response
+it replaces a long conversation (200k tokens or more, see
+`CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS`) with a summary. No setting moves that time,
+and a ping does not either. So once a ping has worked, the mod refuses that
+compaction while the timer or the agents are still to come. Pinging at 51 leaves
+room for two retries before it. With nothing to wait for, a timer too far off, or
+no ping that worked, the compaction goes ahead. `/compact` is never refused. Nor
+is the compaction of a conversation that is running out of room: the mod only
+refuses one that comes when the idle one is due, and not once a turn has begun.
 
 It does not ping:
 
-- with nothing pending, or for a timer that would take more than 12 pings;
+- with nothing pending, or for a timer that would take more than 12 pings (the pane
+  says so);
 - a cache on the 5 minute lifetime: other providers, or a plan in overage;
 - a conversation under 20k tokens, or one whose cache is already cold;
 - after a ping that missed the cache, until the session's next turn;

@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { HudJob, HudTask } from '../types'
-import { countWorking, isAgentPingDue, isExpiring, MAX_PINGS, nextWake, warmPlan } from './warm'
+import { countWorking, isAgentPingDue, isCompactionRefused, isExpiring, isIdleCompaction, isTooFar, MAX_PINGS, nextWake, warmPlan } from './warm'
 
 const MIN = 60_000
 const NOW = new Date(2026, 11, 20, 16, 0).getTime()
@@ -29,15 +29,16 @@ test('the next wake is the soonest known time still ahead', () => {
   expect(nextWake([], [], NOW)).toBe(null)
 })
 
-test('a timer two hours after the expiry takes pings 55 minutes apart', () => {
-  expect(warmPlan(cache(5), NOW + 59 * MIN, NOW)).toEqual({ wakesAt: NOW + 59 * MIN, pings: 1 })
-  expect(warmPlan(cache(5), NOW + 59.5 * MIN, NOW)?.pings).toBe(2)
-  expect(warmPlan(cache(5), NOW + 112 * MIN, NOW)?.pings).toBe(2)
+test('a timer two hours after the expiry takes pings 51 minutes apart', () => {
+  expect(warmPlan(cache(9), NOW + 53 * MIN, NOW)).toEqual({ wakesAt: NOW + 53 * MIN, pings: 1 })
+  expect(warmPlan(cache(9), NOW + 53.5 * MIN, NOW)?.pings).toBe(2)
+  expect(warmPlan(cache(9), NOW + 104 * MIN, NOW)?.pings).toBe(2)
 })
 
-test('no ping when the timer itself comes in time, but one when it only just would', () => {
-  expect(warmPlan(cache(5), NOW + 4 * MIN, NOW)).toBe(null)
-  expect(warmPlan(cache(5), NOW + 4.5 * MIN, NOW)?.pings).toBe(1)
+test('no ping when the timer comes before the idle compaction, but one when it only just would', () => {
+  expect(warmPlan(cache(9), NOW + 2 * MIN, NOW)).toBe(null)
+  expect(warmPlan(cache(9), NOW + 2.5 * MIN, NOW)?.pings).toBe(1)
+  expect(warmPlan(cache(9), NOW + 8 * MIN, NOW)?.pings).toBe(1)
 })
 
 test('no ping without a wake, on a cold, small or 5 minute cache, or before the first response', () => {
@@ -50,9 +51,22 @@ test('no ping without a wake, on a cold, small or 5 minute cache, or before the 
 })
 
 test('a wait beyond the ping limit is left to go cold', () => {
-  const longest = NOW + (4 + MAX_PINGS * 55) * MIN
-  expect(warmPlan(cache(5), longest, NOW)?.pings).toBe(MAX_PINGS)
-  expect(warmPlan(cache(5), longest + 1, NOW)).toBe(null)
+  const longest = NOW + (2 + MAX_PINGS * 51) * MIN
+  expect(warmPlan(cache(9), longest, NOW)?.pings).toBe(MAX_PINGS)
+  expect(warmPlan(cache(9), longest + 1, NOW)).toBe(null)
+  expect(isTooFar(cache(9), longest, NOW)).toBe(false)
+  expect(isTooFar(cache(9), longest + 1, NOW)).toBe(true)
+})
+
+test('too far is said of a cold cache too, not of one that is never pinged', () => {
+  const far = NOW + 43 * 60 * MIN
+  expect(isTooFar(cache(-200), far, NOW)).toBe(true)
+  expect(isTooFar({ ttl: '1h', recacheTokens: 135_000 }, far, NOW)).toBe(true)
+  expect(isTooFar({ ttl: '1h', recacheTokens: 135_000 }, NOW + 60 * MIN, NOW)).toBe(false)
+  expect(isTooFar(cache(9), null, NOW)).toBe(false)
+  expect(isTooFar(cache(9, '5m'), far, NOW)).toBe(false)
+  expect(isTooFar(cache(9, '1h', 5_000), far, NOW)).toBe(false)
+  expect(isTooFar(undefined, far, NOW)).toBe(false)
 })
 
 test('agents at work are counted, with workflows; idle and ended ones are not', () => {
@@ -72,9 +86,34 @@ test('agents are pinged for until the pings run out, on a warm cache worth keepi
   expect(isAgentPingDue(undefined, 1, 0, NOW)).toBe(false)
 })
 
-test('the cache is expiring in its last five minutes only', () => {
-  expect(isExpiring(cache(6), NOW)).toBe(false)
-  expect(isExpiring(cache(5), NOW)).toBe(true)
+test('a compaction is refused only on a renewed cache with something still to come', () => {
+  const wake = NOW + 30 * MIN
+  expect(isCompactionRefused(cache(57), wake, 0, 1, NOW)).toBe(true)
+  expect(isCompactionRefused(cache(57), wake, 0, MAX_PINGS, NOW)).toBe(true)
+  expect(isCompactionRefused(cache(57), null, 1, 1, NOW)).toBe(true)
+  expect(isCompactionRefused(cache(57), null, 1, MAX_PINGS, NOW)).toBe(false)
+  expect(isCompactionRefused(cache(57), null, 0, 1, NOW)).toBe(false)
+  expect(isCompactionRefused(cache(57), wake, 1, 0, NOW)).toBe(false)
+  // The near timer was cancelled after its ping, and the next one is days off.
+  expect(isCompactionRefused(cache(57), NOW + 43 * 60 * MIN, 0, 1, NOW)).toBe(false)
+  expect(isCompactionRefused(cache(57), NOW + 43 * 60 * MIN, 1, 1, NOW)).toBe(true)
+  // An earlier ping worked, the ones for this expiry did not.
+  expect(isCompactionRefused(cache(6), wake, 1, 1, NOW)).toBe(false)
+  expect(isCompactionRefused(undefined, wake, 1, 1, NOW)).toBe(false)
+})
+
+test('only a compaction near its time is taken for the idle one', () => {
+  expect(isIdleCompaction(NOW, NOW)).toBe(true)
+  expect(isIdleCompaction(NOW, NOW - 1.5 * MIN)).toBe(true)
+  expect(isIdleCompaction(NOW, NOW - 2 * MIN)).toBe(false)
+  expect(isIdleCompaction(NOW, NOW + 5 * MIN)).toBe(true)
+  expect(isIdleCompaction(NOW, NOW + 6 * MIN)).toBe(false)
+  expect(isIdleCompaction(null, NOW)).toBe(false)
+})
+
+test('the cache is expiring in its last nine minutes only', () => {
+  expect(isExpiring(cache(10), NOW)).toBe(false)
+  expect(isExpiring(cache(9), NOW)).toBe(true)
   expect(isExpiring(cache(0), NOW)).toBe(false)
   expect(isExpiring(undefined, NOW)).toBe(false)
 })

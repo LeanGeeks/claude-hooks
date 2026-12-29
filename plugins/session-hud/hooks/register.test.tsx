@@ -225,18 +225,18 @@ const hit = () => ({ isAnswered: true, text: 'ok', usage: READ })
 // The pending timer is due at 62 minutes, two after the cache expires.
 test('with the pane closed, a timer due after the expiry gets one ping, then none', async ($, on) => {
   const { seen, clock, pings } = await idle($, on, hit)
-  await clock.advance(54 * MIN)
+  await clock.advance(50 * MIN)
   expect(pings).toEqual([])
   expect(seen.lists).toBe(0)
-  await clock.advance(7 * MIN)
-  expect(pings).toEqual([55])
+  await clock.advance(11 * MIN)
+  expect(pings).toEqual([51])
   expect(seen.lists).toBe(1)
 })
 
-test('the ping goes out five minutes before the expiry to the second, not at the next check', async ($, on) => {
+test('the ping goes out nine minutes before the expiry to the second, not at the next check', async ($, on) => {
   const { clock, pings } = await idle($, on, hit, 60.4)
   await clock.advance(61 * MIN)
-  expect(pings.map(at => at.toFixed(2))).toEqual(['55.40'])
+  expect(pings.map(at => at.toFixed(2))).toEqual(['51.40'])
 })
 
 test("an agent's own sleep is no reason to ping", async ($, on) => {
@@ -260,13 +260,13 @@ test('a running agent is kept warm for with no timer, until it ends', async ($, 
   await $.tool.call({ tool: 'CronDelete', id: 'abc' })
   seen.agents = ['running', 'completed']
   await clock.advance(112 * MIN)
-  expect(pings).toEqual([55, 110])
+  expect(pings).toEqual([51, 102])
   const ui = await $.ui.mount(PANE)
   expect(await ui.find({ type: 'Text', text: /kept warm while 1 agent works · pings left: 10/ })).toBeDefined()
   await ui.unmount()
   seen.agents = ['completed', 'completed']
   await clock.advance(180 * MIN)
-  expect(pings).toEqual([55, 110])
+  expect(pings).toEqual([51, 102])
 })
 
 test('an agent is pinged for when the timers cannot be read', async ($, on) => {
@@ -274,16 +274,16 @@ test('an agent is pinged for when the timers cannot be read', async ($, on) => {
   seen.denyLists = 99
   seen.agents = ['running']
   await clock.advance(56 * MIN)
-  expect(pings).toEqual([55])
+  expect(pings).toEqual([51])
 })
 
 test('agents that cannot be read cost neither the timer its ping nor the pane its drawing', async ($, on) => {
   const { seen, clock, pings } = await idle($, on, hit)
   seen.failAgentLists = 99
   await clock.advance(58 * MIN)
-  expect(pings).toEqual([55])
+  expect(pings).toEqual([51])
   const ui = await $.ui.mount(PANE)
-  expect(await ui.find({ type: 'Text', text: /last ping 16:55 · read 135k/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /last ping 16:51 · read 135k/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -293,7 +293,7 @@ test('agents that could not be read are read again before the cache expires', as
   seen.agents = ['running']
   seen.failAgentLists = 2
   await clock.advance(60 * MIN)
-  expect(pings).toEqual([57])
+  expect(pings).toEqual([53])
 })
 
 test('an agent that never ends gets 12 pings, and more after the next turn', async ($, on) => {
@@ -319,25 +319,25 @@ test('a workflow that outlives the turn is kept warm for', async ($, on) => {
     background_tasks: [{ id: 'w1', type: 'workflow', status: 'running', description: 'review' }],
   })
   await clock.advance(56 * MIN)
-  expect(pings).toEqual([55])
+  expect(pings).toEqual([51])
 })
 
 test('a failed ping is tried three times at most', async ($, on) => {
   const { clock, pings } = await idle($, on, () => ({ isAnswered: false, reason: 'api-error', status: 529, usage: NONE }))
   await clock.advance(58 * MIN)
   const ui = await $.ui.mount(PANE)
-  expect(await ui.find({ type: 'Text', text: /last ping 16:57 · api error/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /last ping 16:53 · api error/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /will keep it warm/ })).toBe(undefined)
   await ui.unmount()
   await clock.advance(12 * MIN)
-  expect(pings).toEqual([55, 56, 57])
+  expect(pings).toEqual([51, 52, 53])
 })
 
 test('a ping that missed the cache pauses pings and says so', async ($, on) => {
   const { clock, pings } = await idle($, on, () => ({ isAnswered: true, text: 'ok', usage: MISS }))
   await $.tool.call({ ...SLEEP, command: 'sleep 4h' })
   await clock.advance(180 * MIN)
-  expect(pings).toEqual([55])
+  expect(pings).toEqual([51])
   const ui = await $.ui.mount(PANE)
   expect(await ui.find({ type: 'Text', text: /missed, wrote 135k/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /will keep it warm/ })).toBe(undefined)
@@ -347,21 +347,123 @@ test('a ping that missed the cache pauses pings and says so', async ($, on) => {
 test('a miss with no reply text pauses pings too', async ($, on) => {
   const { clock, pings } = await idle($, on, () => ({ isAnswered: false, reason: 'empty-reply', usage: MISS }))
   await clock.advance(70 * MIN)
-  expect(pings).toEqual([55])
+  expect(pings).toEqual([51])
 })
 
 test('a timer list that could not be read is read again before the cache expires', async ($, on) => {
   const { seen, clock, pings } = await idle($, on, hit)
   seen.denyLists = 2
   await clock.advance(60 * MIN)
-  expect(pings).toEqual([57])
+  expect(pings).toEqual([53])
 })
 
 test('a nearer wake that starts no turn does not cost the later timer its ping', async ($, on) => {
   const { clock, pings } = await idle($, on, hit)
-  await $.tool.call({ ...SLEEP, command: 'sleep 3400 && make' })
+  await $.tool.call({ ...SLEEP, command: 'sleep 3100 && make' })
   await clock.advance(60 * MIN)
-  expect(pings).toEqual([57])
+  expect(pings).toEqual([52])
+})
+
+test('a timer due before the expiry but after the idle compaction gets a ping', async ($, on) => {
+  const { clock, pings } = await idle($, on, hit)
+  await $.tool.call({ tool: 'CronDelete', id: 'abc' })
+  await $.tool.call({ ...SLEEP, command: 'sleep 57m' })
+  await clock.advance(60 * MIN)
+  expect(pings).toEqual([51])
+})
+
+test('a timer too far off is not pinged for, and the pane says so, warm and cold', async ($, on) => {
+  const { clock, pings } = await idle($, on, hit)
+  await $.tool.call({ tool: 'CronDelete', id: 'abc' })
+  await $.tool.call({ ...SLEEP, command: 'sleep 12h' })
+  const warm = await $.ui.mount(PANE)
+  expect(await warm.find({ type: 'Text', text: /will go cold: next timer is over 10h12m away/ })).toBeDefined()
+  await warm.unmount()
+  // Nine hours before the timer it is no longer too far, but that is still why.
+  await clock.advance(3 * 60 * MIN)
+  expect(pings).toEqual([])
+  const cold = await $.ui.mount(PANE)
+  expect(await cold.find({ type: 'Text', text: /left to go cold: next timer was over 10h12m away/ })).toBeDefined()
+  await cold.press({ key: 'keep-warm' })
+  expect(await cold.find({ type: 'Text', text: /go cold/ })).toBe(undefined)
+  await cold.unmount()
+})
+
+const TALK = [{ role: 'user', text: 'hello', toolUses: [], toolResults: [] }] as never
+
+/** Raises a compaction over an engine that would do it; whether it was refused. */
+async function compact($: Parameters<TestBody>[0], trigger: 'auto' | 'manual' = 'auto', agentId?: string) {
+  const input = { trigger, messages: TALK, ...(agentId === undefined ? {} : { agentId }) }
+  return (await $.session.compact(input as never)).skip !== undefined
+}
+
+test('the idle compaction is refused once a ping has kept the cache for a timer', async ($, on) => {
+  on('session.compact', () => ({ messages: TALK }))
+  const { clock, pings } = await idle($, on, hit)
+  await clock.advance(50 * MIN)
+  expect(await compact($)).toBe(false)
+  await clock.advance(4 * MIN)
+  expect(pings).toEqual([51])
+  expect(await compact($)).toBe(true)
+  expect(await compact($, 'manual')).toBe(false)
+  expect(await compact($, 'auto', 'a1')).toBe(false)
+  // The timer has gone: nothing is waited for any more.
+  await clock.advance(9 * MIN)
+  expect(await compact($)).toBe(false)
+})
+
+test('a compaction for want of room, before turn.start is heard, is let through hours into a wait', async ($, on) => {
+  on('session.compact', () => ({ messages: TALK }))
+  const { clock, pings } = await idle($, on, hit)
+  await $.tool.call({ ...SLEEP, command: 'sleep 4h' })
+  await clock.advance(54 * MIN)
+  expect(await compact($)).toBe(true)
+  await clock.advance(51 * MIN)
+  expect(pings).toEqual([51, 102])
+  expect(await compact($)).toBe(false)
+})
+
+test('the idle compaction goes ahead when only a timer too far off is left', async ($, on) => {
+  on('session.compact', () => ({ messages: TALK }))
+  const { clock, pings } = await idle($, on, hit)
+  await $.tool.call({ ...SLEEP, command: 'sleep 43h' })
+  await clock.advance(53 * MIN)
+  expect(pings).toEqual([51])
+  expect(await compact($)).toBe(true)
+  await $.command.run(HUD)
+  await clock.advance(10)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'cancel-abc' })
+  await ui.press({ key: 'cancel-abc' })
+  await ui.unmount()
+  expect(await compact($)).toBe(false)
+})
+
+test('a compaction inside a turn is never refused, though pings came before it', async ($, on) => {
+  on('session.compact', () => ({ messages: TALK }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  const { clock } = await idle($, on, hit)
+  await clock.advance(54 * MIN)
+  await $.turn.start({ text: '', turnId: 's1', agentId: 'a1' } as never)
+  expect(await compact($)).toBe(true)
+  await $.turn.start({ text: '', turnId: 't1' } as never)
+  expect(await compact($)).toBe(false)
+})
+
+test('the idle compaction goes ahead when the pings failed, or keeping warm is off', async ($, on) => {
+  on('session.compact', () => ({ messages: TALK }))
+  let answer: () => object = () => ({ isAnswered: false, reason: 'api-error', status: 529, usage: NONE })
+  const { clock, pings } = await idle($, on, () => answer())
+  await clock.advance(52.5 * MIN)
+  expect(await compact($)).toBe(false)
+  answer = hit
+  await clock.advance(1.5 * MIN)
+  expect(pings).toEqual([51, 52, 53])
+  expect(await compact($)).toBe(true)
+  const ui = await $.ui.mount(PANE)
+  await ui.press({ key: 'keep-warm' })
+  await ui.unmount()
+  expect(await compact($)).toBe(false)
 })
 
 test('a 5 minute cache never costs a list', async ($, on) => {
@@ -374,16 +476,16 @@ test('a 5 minute cache never costs a list', async ($, on) => {
   expect(seen.lists).toBe(0)
 })
 
-test('a long wait takes a ping every 55 minutes; the button stops them', async ($, on) => {
+test('a long wait takes a ping every 51 minutes; the button stops them', async ($, on) => {
   const { clock, pings } = await idle($, on, hit)
   await $.tool.call({ ...SLEEP, command: 'sleep 4h' })
   await clock.advance(112 * MIN)
-  expect(pings).toEqual([55, 110])
+  expect(pings).toEqual([51, 102])
   const ui = await $.ui.mount(PANE)
-  expect(await ui.find({ type: 'Text', text: /last ping 17:50 · read 135k/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /last ping 17:42 · read 135k/ })).toBeDefined()
   await ui.press({ key: 'keep-warm' })
   await clock.advance(120 * MIN)
-  expect(pings).toEqual([55, 110])
+  expect(pings).toEqual([51, 102])
   await ui.unmount()
 })
 
