@@ -12,6 +12,10 @@
 // and a ping does not either, so it is refused, once a ping has worked: the ping
 // has to come first, and when none works the compaction goes ahead.
 //
+// Above a size the user sets, the compaction is wanted: every later request would
+// read the whole conversation again. The ping then comes after it, for the case
+// that it did not run; when it did, there is too little left to ping for.
+//
 // A timer's wait is known, so one too long is never started on. An agent's is
 // not, so it is pinged for until the pings run out.
 
@@ -25,16 +29,16 @@ const TTL_MS = 60 * MINUTE
 /** Idle compaction starts with this much left, 54 minutes in; at 53.3 at the earliest of 257 (December 2026). */
 const COMPACTION_LEAD_MS = 6 * MINUTE
 /** A ping goes out with this much left, 51 minutes in: three tries before the compaction. */
-export const LEAD_MS = 9 * MINUTE
-/** A timer that fires this close to the compaction may start its turn too late. */
+const LEAD_MS = 9 * MINUTE
+/** The same for a conversation left to the compaction: 57 minutes in, three tries before the expiry. */
+const LARGE_LEAD_MS = 3 * MINUTE
+/** A timer that fires this close to the compaction, or the expiry, may start its turn too late. */
 const MARGIN_MS = MINUTE
 /** About 10 hours. Well under what one write costs, whatever the model. */
 export const MAX_PINGS = 12
 /** How far around its time the idle compaction is looked for: the 257 began 0.7 minutes early to 3.3 late. */
 const COMPACTION_EARLY_MS = 1.5 * MINUTE
 const COMPACTION_LATE_MS = 5 * MINUTE
-/** How far past the idle compaction the pings can reach. */
-export const MAX_WAIT_MS = MAX_PINGS * (TTL_MS - LEAD_MS)
 /** Below this a cold turn costs too little to bother. */
 export const MIN_TOKENS = 20_000
 
@@ -43,6 +47,21 @@ export type CacheReading = {
   expiresAt?: number
   ttl: '5m' | '1h'
   recacheTokens?: number
+}
+
+/** Whether the conversation is over `limit` tokens, the size up to which it is kept whole. */
+export function isLarge(cache: CacheReading | undefined, limit: number): boolean {
+  return (cache?.recacheTokens ?? 0) > limit
+}
+
+/** How long before the expiry a ping goes out. */
+export function leadMs(cache: CacheReading | undefined, limit: number): number {
+  return isLarge(cache, limit) ? LARGE_LEAD_MS : LEAD_MS
+}
+
+/** How long a wait the pings can cover. */
+export function maxWaitMs(cache: CacheReading | undefined, limit: number): number {
+  return MAX_PINGS * (TTL_MS - leadMs(cache, limit))
 }
 
 export type WarmPlan = { wakesAt: number; pings: number }
@@ -91,9 +110,10 @@ export function isIdleCompaction(dueAt: number | null, now: number): boolean {
 }
 
 /**
- * Whether to refuse the idle compaction: a ping has renewed the cache since the
- * last turn, and something that pings go on for is still to come. A timer too far
- * off is not: the conversation would go cold at its full size.
+ * Whether to refuse the idle compaction: the conversation is not over the limit, a
+ * ping has renewed the cache since the last turn, and something that pings go on
+ * for is still to come. A timer too far off is not: the conversation would go cold
+ * at its full size.
  */
 export function isCompactionRefused(
   cache: CacheReading | undefined,
@@ -101,10 +121,30 @@ export function isCompactionRefused(
   working: number,
   sent: number,
   now: number,
+  limit: number,
 ): boolean {
   const isRenewed = sent > 0 && cache?.expiresAt !== undefined && cache.expiresAt - now > LEAD_MS
-  const isWakeAwaited = wakesAt !== null && !isTooFar(cache, wakesAt, now)
-  return isRenewed && (isWakeAwaited || (working > 0 && sent < MAX_PINGS))
+  const isWakeAwaited = wakesAt !== null && !isTooFar(cache, wakesAt, now, limit)
+  return !isLarge(cache, limit) && isRenewed && (isWakeAwaited || (working > 0 && sent < MAX_PINGS))
+}
+
+/**
+ * Whether the idle compaction is still to come and will be let through for the
+ * size alone, with something pending that a smaller conversation is kept whole for.
+ */
+export function isLeftToCompact(
+  cache: CacheReading | undefined,
+  wakesAt: number | null,
+  working: number,
+  sent: number,
+  now: number,
+  limit: number,
+): boolean {
+  if (cache?.expiresAt === undefined || cache.expiresAt <= now || sent > 0 || !isWorthKeeping(cache) || !isLarge(cache, limit)) {
+    return false
+  }
+  const isWakeLater = wakesAt !== null && wakesAt + MARGIN_MS > idleCompactionAt(cache.expiresAt)
+  return working > 0 || (isWakeLater && !isTooFar(cache, wakesAt, now, limit))
 }
 
 /** Whether a cold turn would cost enough, and a ping last long enough, to ping. */
@@ -112,9 +152,12 @@ export function isWorthKeeping(cache: CacheReading | undefined): boolean {
   return cache?.ttl === '1h' && (cache.recacheTokens ?? 0) >= MIN_TOKENS
 }
 
-/** The wait that pings have to cover: from the idle compaction to a turn safely begun. */
-function uncoveredMs(expiresAt: number, wakesAt: number): number {
-  return wakesAt + MARGIN_MS - idleCompactionAt(expiresAt)
+/**
+ * The wait that pings have to cover, to a turn safely begun: from the idle
+ * compaction, or from the expiry when the compaction is let through.
+ */
+function uncoveredMs(cache: CacheReading | undefined, expiresAt: number, wakesAt: number, limit: number): number {
+  return wakesAt + MARGIN_MS - (isLarge(cache, limit) ? expiresAt : idleCompactionAt(expiresAt))
 }
 
 /**
@@ -123,24 +166,33 @@ function uncoveredMs(expiresAt: number, wakesAt: number): number {
  * the cache is already gone or on the 5 minute lifetime (too many pings), or the
  * wait is too long.
  */
-export function warmPlan(cache: CacheReading | undefined, wakesAt: number | null, now: number): WarmPlan | null {
+export function warmPlan(
+  cache: CacheReading | undefined,
+  wakesAt: number | null,
+  now: number,
+  limit: number,
+): WarmPlan | null {
   if (cache?.expiresAt === undefined || cache.expiresAt <= now || wakesAt === null || !isWorthKeeping(cache)) {
     return null
   }
-  const uncovered = uncoveredMs(cache.expiresAt, wakesAt)
+  const uncovered = uncoveredMs(cache, cache.expiresAt, wakesAt, limit)
   if (uncovered <= 0) {
     return null
   }
-  const pings = Math.ceil(uncovered / (TTL_MS - LEAD_MS))
+  const pings = Math.ceil(uncovered / (TTL_MS - leadMs(cache, limit)))
   return pings > MAX_PINGS ? null : { wakesAt, pings }
 }
 
 /** Whether the next wake is too far off to ping for, the cache still warm or cold since. */
-export function isTooFar(cache: CacheReading | undefined, wakesAt: number | null, now: number): boolean {
-  return wakesAt !== null && isWorthKeeping(cache) && uncoveredMs(cache?.expiresAt ?? now, wakesAt) > MAX_WAIT_MS
+export function isTooFar(cache: CacheReading | undefined, wakesAt: number | null, now: number, limit: number): boolean {
+  return (
+    wakesAt !== null &&
+    isWorthKeeping(cache) &&
+    uncoveredMs(cache, cache?.expiresAt ?? now, wakesAt, limit) > maxWaitMs(cache, limit)
+  )
 }
 
 /** Whether the cache is in its last minutes, the time to ping it. */
-export function isExpiring(cache: CacheReading | undefined, now: number): boolean {
-  return cache?.expiresAt !== undefined && cache.expiresAt > now && cache.expiresAt - now <= LEAD_MS
+export function isExpiring(cache: CacheReading | undefined, now: number, limit: number): boolean {
+  return cache?.expiresAt !== undefined && cache.expiresAt > now && cache.expiresAt - now <= leadMs(cache, limit)
 }

@@ -3,5 +3,14 @@
   "version": "0.1.0",
   "description": "A pane with this session's timers (with Cancel), context, prompt cache and limits, toggled with Alt+H or /hud; keeps the prompt cache warm for a pending timer or running agents",
   "author": { "name": "leangeeks" },
-  "types": "./types/index.d.ts"
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "keepContextUpTo": {
+      "type": "number",
+      "title": "Keep full context up to",
+      "description": "In tokens. While a timer or agents are pending, a conversation up to this size is kept whole: the idle compaction is refused. A larger one may be compacted. 0 never refuses it.",
+      "required": false,
+      "default": 450000
+    }
+  }
 }

@@ -74,6 +74,16 @@ no ping that worked, the compaction goes ahead. `/compact` is never refused. Nor
 is the compaction of a conversation that is running out of room: the mod only
 refuses one that comes when the idle one is due, and not once a turn has begun.
 
+A conversation over 450k tokens is left to the idle compaction, since every later
+request would read all of it again. The ping then waits until 57 minutes: if the
+compaction ran, there is too little left to ping for; if it did not, the ping
+keeps the cache as usual. The pane says so beforehand. Change the size under
+**Keep full context up to** in `/config`, or with `/plugin configure session-hud`.
+Project settings cannot set it: Claude Code does not read a mod's options there.
+
+0 never refuses the compaction. A number above the context window leaves no size at
+which it is let through.
+
 It does not ping:
 
 - with nothing pending, or for a timer that would take more than 12 pings (the pane

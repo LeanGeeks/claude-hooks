@@ -466,6 +466,56 @@ test('the idle compaction goes ahead when the pings failed, or keeping warm is o
   expect(await compact($)).toBe(false)
 })
 
+test('over the limit the compaction stands, and the ping comes only if it did not run', async ($, on) => {
+  on('session.compact', () => ({ messages: TALK }))
+  const { clock, pings, promptCache } = await idle($, on, hit)
+  promptCache.recacheTokens = 500_000
+  await $.tool.call({ tool: 'CronDelete', id: 'abc' })
+  await $.tool.call({ ...SLEEP, command: 'sleep 4h' })
+  const before = await $.ui.mount(PANE)
+  expect(await before.find({ type: 'Text', text: /over 450k: idle compaction may replace it/ })).toBeDefined()
+  expect(await before.find({ type: 'Text', text: /will keep it warm/ })).toBe(undefined)
+  await before.unmount()
+  await clock.advance(54 * MIN)
+  expect(pings).toEqual([])
+  expect(await compact($)).toBe(false)
+  await clock.advance(3.5 * MIN)
+  expect(pings).toEqual([57])
+  expect(await compact($)).toBe(false)
+  const after = await $.ui.mount(PANE)
+  expect(await after.find({ type: 'Text', text: /idle compaction may/ })).toBe(undefined)
+  expect(await after.find({ type: 'Text', text: /will keep it warm/ })).toBeDefined()
+  await after.unmount()
+})
+
+test('over the limit, nothing is pinged once the compaction has run', async ($, on) => {
+  const { clock, pings, promptCache } = await idle($, on, hit)
+  Object.assign(promptCache, { recacheTokens: 500_000 })
+  await clock.advance(54.5 * MIN)
+  // The engine gives no size from a compaction to the next response.
+  Object.assign(promptCache, { recacheTokens: undefined })
+  await clock.advance(30 * MIN)
+  expect(pings).toEqual([])
+})
+
+test('the limit is the option: 0 never refuses the compaction', { options: { keepContextUpTo: 0 } }, async ($, on) => {
+  on('session.compact', () => ({ messages: TALK }))
+  const { clock, pings } = await idle($, on, hit)
+  await clock.advance(54 * MIN)
+  expect(await compact($)).toBe(false)
+  await clock.advance(4 * MIN)
+  expect(pings).toEqual([57])
+})
+
+test('a higher limit keeps a larger conversation', { options: { keepContextUpTo: 600_000 } }, async ($, on) => {
+  on('session.compact', () => ({ messages: TALK }))
+  const { clock, pings, promptCache } = await idle($, on, hit)
+  promptCache.recacheTokens = 500_000
+  await clock.advance(54 * MIN)
+  expect(pings).toEqual([51])
+  expect(await compact($)).toBe(true)
+})
+
 test('a 5 minute cache never costs a list', async ($, on) => {
   const { seen, clock, pings, promptCache } = await idle($, on, hit, 5, '5m')
   for (let minute = 0; minute < 20; minute += 1) {

@@ -14,7 +14,8 @@
 // pane or no pane: in the cache's last minutes, before the idle compaction, it
 // lists both and, when a timer is due too late or an agent is at work, forks a
 // one-word question off the conversation (warm.ts decides). The idle compaction
-// that follows is then refused, or the conversation kept warm would be gone.
+// that follows is then refused, or the conversation kept warm would be gone; not
+// so for one over the size in the `keepContextUpTo` option.
 
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register, Timer } from 'claude-code'
@@ -41,11 +42,12 @@ import {
   isCompactionRefused,
   isExpiring,
   isIdleCompaction,
+  isLeftToCompact,
   isTooFar,
   isWorthKeeping,
-  LEAD_MS,
+  leadMs,
   MAX_PINGS,
-  MAX_WAIT_MS,
+  maxWaitMs,
   nextWake,
   warmPlan,
 } from './warm'
@@ -78,6 +80,9 @@ const expanded = atom({ plugin: 'session-hud', key: 'expanded' } as const, null)
 const confirming = atom({ plugin: 'session-hud', key: 'confirming' } as const, null)
 const WARMTH: HudWarmth = { isOn: true, isPaused: false, gaveUpOn: null, sent: 0, compactsAt: null, last: null }
 const warmth = atom({ plugin: 'session-hud', key: 'warmth' } as const, WARMTH, { shape: 'warmth-4' })
+
+// The `keepContextUpTo` option, as plugin.json declares it and `register` receives it.
+let limit = 450_000
 
 let ticker: Timer | undefined
 let lastRefresh = 0
@@ -203,9 +208,9 @@ async function keepWarm($: EngineInterface): Promise<void> {
     return
   }
   const checkedAt = await $.clock.now()
-  if (!isExpiring(cache, checkedAt)) {
+  if (!isExpiring(cache, checkedAt, limit)) {
     // Due before the next check: come back on the dot.
-    const dueIn = expiresAt - LEAD_MS - checkedAt
+    const dueIn = expiresAt - leadMs(cache, limit) - checkedAt
     if (dueIn > 0 && dueIn < WARM_CHECK_MS) {
       $.clock.after(dueIn, () => void keepWarm($))
     }
@@ -222,7 +227,7 @@ async function keepWarm($: EngineInterface): Promise<void> {
     const wakesAt = nextWake((await read($, timers)).jobs, running, at)
     const agents = await listAgents($)
     const working = countWorking(agents ?? [], running)
-    if (warmPlan(cache, wakesAt, at) === null && !isAgentPingDue(cache, working, sent, at)) {
+    if (warmPlan(cache, wakesAt, at, limit) === null && !isAgentPingDue(cache, working, sent, at)) {
       // A wake before the expiry may yet be cancelled, or start no turn, and a
       // list that could not be read may hold one: look again at the next check.
       if (isListed && agents !== null && (wakesAt === null || wakesAt > expiresAt)) {
@@ -283,7 +288,7 @@ async function isKeptWarm($: EngineInterface): Promise<boolean> {
   const cache = (await $.session.usage()).promptCache
   const running = await read($, tasks)
   const wakesAt = nextWake((await read($, timers)).jobs, running, at)
-  return isCompactionRefused(cache, wakesAt, countWorking((await listAgents($)) ?? [], running), sent, at)
+  return isCompactionRefused(cache, wakesAt, countWorking((await listAgents($)) ?? [], running), sent, at, limit)
 }
 
 /** A turn of the main conversation has begun or ended: the pings start over. */
@@ -331,7 +336,11 @@ async function cancel($: EngineInterface, kind: 'timer' | 'task', id: string): P
   }
 }
 
-export const register: Register = on => {
+export const register: Register = (on, options) => {
+  if (typeof options.keepContextUpTo === 'number') {
+    limit = options.keepContextUpTo
+  }
+
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'hud',
@@ -447,10 +456,11 @@ export const register: Register = on => {
 
     const isPinged = warm.isOn && !warm.isPaused && warm.gaveUpOn !== cache?.expiresAt
     const wakesAt = nextWake(list.jobs, running, at)
-    const plan = isPinged ? warmPlan(cache, wakesAt, at) : null
+    const plan = isPinged ? warmPlan(cache, wakesAt, at, limit) : null
     const working = countWorking((await listAgents($)) ?? [], running)
     const isPingedForAgents = isPinged && isAgentPingDue(cache, working, warm.sent, at)
-    const isLeftCold = warm.isOn && !isPingedForAgents && isTooFar(cache, wakesAt, at)
+    const isLeftCold = warm.isOn && !isPingedForAgents && isTooFar(cache, wakesAt, at, limit)
+    const isCompacting = warm.isOn && isLeftToCompact(cache, wakesAt, working, warm.sent, at, limit)
 
     const bar = (percent: number) => (
       <Box width={16} height={1} backgroundColor="userMessageBackground">
@@ -549,7 +559,10 @@ export const register: Register = on => {
           <Text dimColor>last miss: {cache.lastMissCauses.join(', ').replace(/_/g, ' ')}</Text>
         )}
 
-        {plan !== null && (
+        {isCompacting && (
+          <Text dimColor>over {tokens(limit)}: idle compaction may replace it with a summary</Text>
+        )}
+        {plan !== null && !isCompacting && (
           <Text dimColor>
             {plan.pings} {plan.pings === 1 ? 'ping' : 'pings'} will keep it warm until {clock(plan.wakesAt, at)}
           </Text>
@@ -557,10 +570,10 @@ export const register: Register = on => {
         {isLeftCold && (
           <Text dimColor>
             {(cache?.expiresAt ?? 0) > at ? 'will go cold: next timer is' : 'left to go cold: next timer was'} over{' '}
-            {duration(MAX_WAIT_MS)} away
+            {duration(maxWaitMs(cache, limit))} away
           </Text>
         )}
-        {isPingedForAgents && (
+        {isPingedForAgents && !isCompacting && (
           <Text dimColor>
             kept warm while {working} {working === 1 ? 'agent works' : 'agents work'} · pings left: {MAX_PINGS - warm.sent}
           </Text>
