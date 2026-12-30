@@ -20,7 +20,7 @@ const PANE = {
 
 /** The engine beneath the mod: panes, one pending timer, and a usage reading. */
 function engine(on: On, usage: object = { context: { window: 200_000 }, rateLimits: [] }) {
-  const seen = { isOpen: false, deleted: [] as string[], stopped: [] as string[], lists: 0, denyLists: 0, denyDelete: false, agents: [] as string[], failAgentLists: 0 }
+  const seen = { isOpen: false, deleted: [] as string[], stopped: [] as string[], lists: 0, denyLists: 0, denyDelete: false, agents: [] as (string | object)[], failAgentListsUntil: 0 }
   let jobs = [
     { id: 'abc', cron: '2 17 * * *', humanSchedule: 'Daily at 17:02', prompt: 'check the release', nextFireAt: NOW + 62 * 60_000 },
   ]
@@ -39,12 +39,11 @@ function engine(on: On, usage: object = { context: { window: 200_000 }, rateLimi
     return { value: undefined }
   })
   on('session.usage', () => ({ value: usage as never }))
-  on('agent.list', () => {
-    if (seen.failAgentLists > 0) {
-      seen.failAgentLists -= 1
+  on('agent.list', async () => {
+    if ((await clock.now()) < seen.failAgentListsUntil) {
       throw new Error('no agents today')
     }
-    return { value: seen.agents.map(status => ({ status })) as never }
+    return { value: seen.agents.map(agent => (typeof agent === 'string' ? { status: agent } : agent)) as never }
   })
   on('tool.call', (_, e) => {
     if (e.tool === 'CronList') {
@@ -279,7 +278,7 @@ test('an agent is pinged for when the timers cannot be read', async ($, on) => {
 
 test('agents that cannot be read cost neither the timer its ping nor the pane its drawing', async ($, on) => {
   const { seen, clock, pings } = await idle($, on, hit)
-  seen.failAgentLists = 99
+  seen.failAgentListsUntil = Infinity
   await clock.advance(58 * MIN)
   expect(pings).toEqual([51])
   const ui = await $.ui.mount(PANE)
@@ -291,7 +290,7 @@ test('agents that could not be read are read again before the cache expires', as
   const { seen, clock, pings } = await idle($, on, hit)
   await $.tool.call({ tool: 'CronDelete', id: 'abc' })
   seen.agents = ['running']
-  seen.failAgentLists = 2
+  seen.failAgentListsUntil = NOW + 52.5 * MIN
   await clock.advance(60 * MIN)
   expect(pings).toEqual([53])
 })
@@ -551,4 +550,112 @@ test('a headless run never pings', async ($, on) => {
   await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
   await clock.advance(70 * MIN)
   expect(forks).toBe(0)
+})
+
+const AGENT_READ = { input_tokens: 1_200, output_tokens: 4, cache_read_input_tokens: 616_000, cache_creation_input_tokens: 0 }
+const agentHit = () => ({ isAnswered: true, text: 'ok', usage: AGENT_READ })
+
+/** A session with one agent inside a tool call, its 5 minute cache written at NOW; `answer` is what a ping gets. */
+async function agentAtWork($: Parameters<TestBody>[0], on: On, answer: () => object | Promise<object> = agentHit, surfaces: string[] = []) {
+  const { seen, clock } = engine(on)
+  const agent = {
+    id: 'a1',
+    status: 'running',
+    tokenCount: 617_000,
+    lastRequest: { at: NOW, model: 'claude-opus-5-6', cacheTtl: '5m' },
+  }
+  seen.agents = [agent]
+  const pings: number[] = []
+  const asked: object[] = []
+  on('model.complete', async (_, e) => {
+    pings.push(((await clock.now()) - NOW) / 1000)
+    asked.push(e.from ?? {})
+    return { value: (await answer()) as never }
+  })
+  on('session.surfaces', () => ({ value: surfaces as never }))
+  await $.session.start({ cwd: '/x', surface: null, isInteractive: false })
+  /** The agent goes on: another request, as the engine lists it. */
+  const goesOn = async () => {
+    agent.lastRequest = { ...agent.lastRequest, at: await clock.now() }
+  }
+  return { seen, clock, agent, pings, asked, goesOn }
+}
+
+test("an agent's own cache is pinged every 4.5 minutes inside a tool call, in a headless run too", async ($, on) => {
+  const { clock, agent, pings, asked } = await agentAtWork($, on)
+  await clock.advance(10 * MIN)
+  expect(pings).toEqual([270, 540])
+  expect(asked[0]).toEqual({ agentId: 'a1' })
+  agent.status = 'completed'
+  await clock.advance(20 * MIN)
+  expect(pings).toEqual([270, 540])
+})
+
+test("the agent's next request starts its time over", async ($, on) => {
+  const { clock, pings, goesOn } = await agentAtWork($, on)
+  await clock.advance(4 * MIN)
+  await goesOn()
+  await clock.advance(5 * MIN)
+  expect(pings).toEqual([510])
+})
+
+test('an agent stuck for good gets 12 pings, and more after its next request', async ($, on) => {
+  const { clock, pings, goesOn } = await agentAtWork($, on)
+  await clock.advance(90 * MIN)
+  expect(pings.length).toBe(12)
+  await goesOn()
+  await clock.advance(5 * MIN)
+  expect(pings.length).toBe(13)
+})
+
+test("an agent's failed ping is tried again until its cache has expired, not after", async ($, on) => {
+  const { clock, pings } = await agentAtWork($, on, () => ({ isAnswered: false, reason: 'api-error', status: 529, usage: NONE }))
+  await clock.advance(30 * MIN)
+  expect(pings).toEqual([270, 280, 290])
+})
+
+test('a retry that works keeps the agent warm', async ($, on) => {
+  let calls = 0
+  const { clock, pings } = await agentAtWork($, on, () => {
+    calls += 1
+    return calls === 1 ? { isAnswered: false, reason: 'aborted', usage: NONE } : agentHit()
+  })
+  await clock.advance(10 * MIN)
+  expect(pings).toEqual([270, 280, 550])
+})
+
+test("a ping that missed the agent's cache stops them until its next request, and the pane says so", async ($, on) => {
+  const { clock, pings, goesOn } = await agentAtWork($, on, () => ({ isAnswered: true, text: 'ok', usage: { ...AGENT_READ, input_tokens: 38_000, cache_read_input_tokens: 12_000 } }))
+  await clock.advance(20 * MIN)
+  expect(pings).toEqual([270])
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ type: 'Text', text: /agents' own caches: 0 pings · last 16:04 · read 12k, sent 38k; paused/ })).toBeDefined()
+  await ui.unmount()
+  await goesOn()
+  await clock.advance(5 * MIN)
+  expect(pings).toEqual([270, 20 * 60 + 270])
+})
+
+test('agents are pinged each at its own time, and one slow ping is not doubled', async ($, on) => {
+  const waiting: (() => void)[] = []
+  const { seen, clock, agent, asked } = await agentAtWork($, on, () => new Promise(done => waiting.push(() => done(agentHit()))))
+  seen.agents = [agent, { ...agent, id: 'a2', lastRequest: { ...agent.lastRequest, at: NOW - 10_000 } }]
+  await clock.advance(290_000)
+  expect(asked).toEqual([{ agentId: 'a2' }, { agentId: 'a1' }])
+  waiting.forEach(answer => answer())
+  await clock.advance(1_000)
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ type: 'Text', text: /agents' own caches: 2 pings/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('the button stops the pings of agents too, and the pane counts them', async ($, on) => {
+  const { clock, pings } = await agentAtWork($, on)
+  await clock.advance(5 * MIN)
+  const ui = await $.ui.mount(PANE)
+  expect(await ui.find({ type: 'Text', text: /agents' own caches: 1 ping · last 16:04 · read 616k/ })).toBeDefined()
+  await ui.press({ key: 'keep-warm' })
+  await clock.advance(30 * MIN)
+  expect(pings).toEqual([270])
+  await ui.unmount()
 })

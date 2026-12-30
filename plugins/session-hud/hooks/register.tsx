@@ -16,11 +16,14 @@
 // one-word question off the conversation (warm.ts decides). The idle compaction
 // that follows is then refused, or the conversation kept warm would be gone; not
 // so for one over the size in the `keepContextUpTo` option.
+//
+// A subagent has a cache of its own, of 5 minutes, which it outlives in one long
+// tool call. Those are pinged one by one (warm-agents.ts decides).
 
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register, Timer } from 'claude-code'
 
-import type { HudTask, HudTimers, HudWarmth } from '../types'
+import type { HudAgentWarmth, HudTask, HudTimers, HudWarmth } from '../types'
 import {
   clock,
   duration,
@@ -51,6 +54,7 @@ import {
   nextWake,
   warmPlan,
 } from './warm'
+import { agentPingIn, isAgentMiss, warmthOf, withAgent } from './warm-agents'
 
 const PANE = 'session-hud'
 const TICK_MS = 1_000
@@ -70,6 +74,16 @@ const WARM_PROMPT = `[Automated keep-alive from the session-hud mod. The user di
 This session is waiting for a timer or for agents that are still running. This message only keeps its prompt cache from expiring before then; it asks for no work. Do not continue the task, act on anything above, or use tools. You are answering in a side copy: neither this message nor your reply is added to the conversation, and the work there goes on when the timer fires or the agents report back.
 
 Reply with exactly: ok`
+const AGENT_CHECK_MS = 60_000
+// Leaves time for two retries between the ping's time and the expiry.
+const AGENT_RETRY_MS = 10_000
+const AGENT_PING_TIMEOUT_MS = 20_000
+// The agent's last tool results are in front of this, its current tool call is not.
+const AGENT_WARM_PROMPT = `[Automated keep-alive from the session-hud mod. Neither the user nor the main session wrote this.]
+
+You are waiting for a tool call to finish. This message only keeps your prompt cache from expiring before then; it asks for no work. Do not continue the task, act on anything above, or use tools. You are answering in a side copy: neither this message nor your reply is added to your conversation, and your work goes on when the tool call returns.
+
+Reply with exactly: ok`
 
 const EMPTY: HudTimers = { jobs: [], error: null, isLoaded: false }
 const timers = atom({ plugin: 'session-hud', key: 'timers' } as const, EMPTY, { shape: 'timers-1' })
@@ -80,6 +94,8 @@ const expanded = atom({ plugin: 'session-hud', key: 'expanded' } as const, null)
 const confirming = atom({ plugin: 'session-hud', key: 'confirming' } as const, null)
 const WARMTH: HudWarmth = { isOn: true, isPaused: false, gaveUpOn: null, sent: 0, compactsAt: null, last: null }
 const warmth = atom({ plugin: 'session-hud', key: 'warmth' } as const, WARMTH, { shape: 'warmth-4' })
+const AGENT_WARMTH: HudAgentWarmth = { agents: {}, pings: 0, last: null }
+const agentWarmth = atom({ plugin: 'session-hud', key: 'agentWarmth' } as const, AGENT_WARMTH, { shape: 'agent-warmth-1' })
 
 // The `keepContextUpTo` option, as plugin.json declares it and `register` receives it.
 let limit = 450_000
@@ -92,6 +108,12 @@ let isPinging = false
 // The expiry that needs no more looking at, and the pings spent on the current one.
 let settledExpiry = 0
 let tries = { expiresAt: 0, count: 0, at: 0 }
+
+let agentKeeper: Timer | undefined
+/** The check on the dot, before the next one a minute apart, and its time. */
+let agentCheck: { timer: Timer; at: number } | undefined
+/** The agents with a ping under way. */
+const beingPinged = new Set<string>()
 
 async function isOpen($: EngineInterface): Promise<boolean> {
   return (await $.ui.panes()).some(pane => pane.id === PANE)
@@ -278,6 +300,93 @@ async function ping($: EngineInterface, at: number, expiresAt: number): Promise<
   }))
 }
 
+/** Pings the subagents whose own cache is about to expire inside a tool call, in a `-p` run too. */
+async function keepAgentsWarm($: EngineInterface): Promise<void> {
+  if (!(await read($, warmth)).isOn) {
+    return
+  }
+  const agents = await listAgents($)
+  if (agents === null || agents.length === 0) {
+    return
+  }
+  const { agents: known } = await read($, agentWarmth)
+  const at = await $.clock.now()
+  for (const agent of agents) {
+    const dueIn = beingPinged.has(agent.id) ? null : agentPingIn(agent, known, at)
+    if (dueIn === 0) {
+      void pingAgent($, agent, agents)
+    } else if (dueIn !== null && dueIn < AGENT_CHECK_MS) {
+      checkAgentsAt($, at + dueIn, at)
+    }
+  }
+}
+
+/** Looks at the agents again at `dueAt`, unless that is to happen sooner anyway. */
+function checkAgentsAt($: EngineInterface, dueAt: number, at: number): void {
+  if (agentCheck !== undefined && agentCheck.at > at && agentCheck.at <= dueAt) {
+    return
+  }
+  agentCheck?.timer.cancel()
+  const timer = $.clock.after(dueAt - at, () => {
+    agentCheck = undefined
+    void keepAgentsWarm($)
+  })
+  agentCheck = { timer, at: dueAt }
+}
+
+async function pingAgent($: EngineInterface, agent: AgentInfo, listed: readonly AgentInfo[]): Promise<void> {
+  beingPinged.add(agent.id)
+  try {
+    const at = await $.clock.now()
+    let readTokens = 0
+    let failure: string | null = null
+    let isMiss = false
+    try {
+      // No `effort` and no `model`: either could cost a write of the whole conversation.
+      const reply = await $.model.complete({
+        from: { agentId: agent.id },
+        prompt: AGENT_WARM_PROMPT,
+        timeoutMs: AGENT_PING_TIMEOUT_MS,
+      })
+      // One with no text read the cache all the same.
+      if (!reply.isAnswered && reply.reason !== 'empty-reply') {
+        failure = reply.reason.replace(/-/g, ' ')
+      }
+      readTokens = reply.usage.cache_read_input_tokens
+      // One that was cut or refused counts no tokens at all, which is no miss.
+      isMiss = isAgentMiss(reply.usage)
+      if (isMiss) {
+        failure = `read ${tokens(readTokens)}, sent ${tokens(reply.usage.input_tokens + reply.usage.cache_creation_input_tokens)}; paused until its next request`
+      }
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
+    }
+    await update($, agentWarmth, old => {
+      const entry = warmthOf(agent, old.agents)
+      const isWarm = failure === null
+      return {
+        agents:
+          entry === null || (!isWarm && !isMiss)
+            ? old.agents
+            : withAgent(
+                old.agents,
+                agent.id,
+                isWarm ? { ...entry, warmAt: at, sent: entry.sent + 1 } : { ...entry, isStopped: true },
+                listed,
+              ),
+        pings: isWarm ? old.pings + 1 : old.pings,
+        last: { at, readTokens, failure },
+      }
+    })
+    if (failure !== null && !isMiss) {
+      const failedAt = await $.clock.now()
+      checkAgentsAt($, failedAt + AGENT_RETRY_MS, failedAt)
+    }
+  } finally {
+    beingPinged.delete(agent.id)
+  }
+}
+
 /** Whether the conversation is being kept warm, so that compacting it would waste that. */
 async function isKeptWarm($: EngineInterface): Promise<boolean> {
   const { isOn, isPaused, sent, compactsAt } = await read($, warmth)
@@ -349,6 +458,8 @@ export const register: Register = (on, options) => {
     })
     keeper?.cancel()
     keeper = $.clock.every(WARM_CHECK_MS, () => void keepWarm($))
+    agentKeeper?.cancel()
+    agentKeeper = $.clock.every(AGENT_CHECK_MS, () => void keepAgentsWarm($))
     // A reload stops the ticker while the pane stays up.
     if (await isOpen($)) {
       $.clock.after(1, () => void start($))
@@ -451,6 +562,7 @@ export const register: Register = (on, options) => {
     const openRow = await read($, expanded)
     const asking = await read($, confirming)
     const warm = await read($, warmth)
+    const warmAgents = await read($, agentWarmth)
     const usage = await $.session.usage()
     const { context, promptCache: cache, cost } = usage
 
@@ -581,6 +693,12 @@ export const register: Register = (on, options) => {
         {warm.last !== null && (
           <Text {...(warm.last.failure === null ? { dimColor: true } : { color: 'warning' })}>
             last ping {clock(warm.last.at, at)} · {oneLine(warm.last.failure ?? `read ${tokens(warm.last.readTokens)}`)}
+          </Text>
+        )}
+        {warmAgents.last !== null && (
+          <Text {...(warmAgents.last.failure === null ? { dimColor: true } : { color: 'warning' })}>
+            agents' own caches: {warmAgents.pings} {warmAgents.pings === 1 ? 'ping' : 'pings'} · last{' '}
+            {clock(warmAgents.last.at, at)} · {oneLine(warmAgents.last.failure ?? `read ${tokens(warmAgents.last.readTokens)}`)}
           </Text>
         )}
         <Button key="keep-warm" plain onPress={() => update($, warmth, old => ({ ...old, isOn: !old.isOn }))}>

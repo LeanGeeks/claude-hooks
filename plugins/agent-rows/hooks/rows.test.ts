@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 import {
   buildRows,
+  formatCache,
   formatCacheAge,
   formatElapsed,
   sanitizeText,
@@ -183,6 +184,16 @@ describe('cache: from the last request (architecture §5)', () => {
     ])
     expect(out.a).toContain('   warm  4m   ')
     expect(out.b).toContain('   idle 12m   ')
+  })
+
+  test('a ping of session-hud counts as later use of the cache, for the request it followed only', () => {
+    const at = NOW - 6 * MIN
+    const pinged = agent({ id: 'a', lastRequest: { at, model: 'claude-opus-5', cacheTtl: '5m' } })
+    expect(formatCache(pinged, NOW)).toEqual(['cold', '6m', '2'])
+    expect(formatCache(pinged, NOW, { a: { requestAt: at, warmAt: at + 4.5 * MIN } })).toEqual(['warm', '3m', '32'])
+    expect(formatCache(pinged, NOW, { a: { requestAt: at - 1, warmAt: at + 4.5 * MIN } })).toEqual(['cold', '6m', '2'])
+    expect(formatCache(pinged, NOW, { b: { requestAt: at, warmAt: at + 4.5 * MIN } })).toEqual(['cold', '6m', '2'])
+    expect(formatCache(pinged, NOW, { a: { requestAt: at, warmAt: at } })).toEqual(['cold', '6m', '2'])
   })
 
   test('formatCacheAge matches statusline.py format_cache_age', () => {

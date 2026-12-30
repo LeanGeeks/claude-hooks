@@ -60,7 +60,9 @@ reported (`5m` or `1h`).
 | Reported a lifetime that has run out | `cold <time since the request>` | dim |
 | Reported no lifetime | `idle <time since the request>` | dim |
 
-The lifetime counts from when the request was sent, as Claude Code counts it.
+The lifetime counts from when the request was sent, as Claude Code counts it. With
+the `session-hud` mod loaded, a ping it sends to keep the agent's cache warm counts
+as a use too, so the cell stays `warm`; the row reads that from `session-hud`'s state.
 
 **Known limit.** A progress-summary request that reads the agent's prompt
 renews its cache without becoming its last request. So a row can read `cold`

@@ -22,8 +22,8 @@ CLI_TIMEOUT = 300
 # What the module may reach through `$`. Anything more (a network call, a
 # process, a file write) is a change to review, not a passing test.
 EXPECTED_CALLS = [
-    "agent.list", "clock.after", "clock.every", "clock.now", "command.register", "model.fork",
-    "session.surfaces", "session.usage", "tool.call", "ui.close", "ui.open", "ui.panes", "ui.resolve",
+    "agent.list", "clock.after", "clock.every", "clock.now", "command.register", "model.complete",
+    "model.fork", "session.surfaces", "session.usage", "tool.call", "ui.close", "ui.open", "ui.panes", "ui.resolve",
 ]
 
 
@@ -59,7 +59,7 @@ class SessionHudCliTest(unittest.TestCase):
         passed = re.search(r"(?m)^\s*(\d+) pass\s*$", output)
         self.assertIsNotNone(passed, output)
         self.assertGreater(int(passed.group(1)), 0, output)
-        for name in ("format.test.ts", "register.test.tsx", "warm.test.ts"):
+        for name in ("format.test.ts", "register.test.tsx", "warm-agents.test.ts", "warm.test.ts"):
             self.assertIn(name, output)
 
 

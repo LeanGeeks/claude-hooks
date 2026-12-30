@@ -42,6 +42,27 @@ export type HudWarmth = {
   last: { at: number; readTokens: number; failure: string | null } | null
 }
 
+/** The pings of one subagent's cache since its last request. */
+export type HudWarmAgent = {
+  /** When the agent's last request was sent (`lastRequest.at`): with a newer one the entry is void. */
+  requestAt: number
+  /** When the cache was last used, by that request or by a ping. */
+  warmAt: number
+  /** Pings that worked since that request. */
+  sent: number
+  /** A ping missed the cache: none until the agent's next request. */
+  isStopped: boolean
+}
+
+/** Keeping the subagents' own caches alive through long tool calls. agent-rows reads this too. */
+export type HudAgentWarmth = {
+  agents: Record<string, HudWarmAgent>
+  /** Pings that worked in this session. */
+  pings: number
+  /** The latest ping: what it read from the cache, or why it did not. */
+  last: { at: number; readTokens: number; failure: string | null } | null
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'session-hud': {
@@ -51,6 +72,7 @@ declare module 'claude-code' {
       expanded: string | null
       confirming: string | null
       warmth: Shaped<HudWarmth>
+      agentWarmth: Shaped<HudAgentWarmth>
     }
   }
 }

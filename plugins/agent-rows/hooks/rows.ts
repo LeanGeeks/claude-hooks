@@ -48,6 +48,12 @@ export type RowEnv = {
   ANTHROPIC_AUTH_TOKEN?: string
 }
 
+/**
+ * When session-hud last pinged each agent's cache, by agent id, and the request it
+ * pinged for: the engine's own `lastRequest` does not know of a ping.
+ */
+export type RowPings = Readonly<Record<string, { requestAt: number; warmAt: number }>>
+
 /** Every row's body by agent id, and the column widths that laid them out. */
 export type Layout = {
   bodies: Record<string, string>
@@ -267,14 +273,16 @@ const TTL_SECONDS: Readonly<Record<string, number>> = { '5m': 300, '1h': 3600 }
  * colour], or undefined when there is no request to speak of.
  *
  * statusline.py `cache_state`, with the request's `at` as the last activity
- * and its `cacheTtl` as the TTL.
+ * and its `cacheTtl` as the TTL. A ping of session-hud's since that
+ * request is later activity.
  */
-export function formatCache(agent: RowAgent, nowMs: number): [string, string, string] | undefined {
+export function formatCache(agent: RowAgent, nowMs: number, pings: RowPings = {}): [string, string, string] | undefined {
   const request = lastRequestOf(agent)
   if (!request || !isNumber(request.at)) {
     return undefined
   }
-  const last = request.at / 1000
+  const ping = Object.hasOwn(pings, agent.id) ? pings[agent.id] : undefined
+  const last = (ping?.requestAt === request.at ? Math.max(ping.warmAt, request.at) : request.at) / 1000
   const now = nowMs / 1000
   const ttl = request.cacheTtl ? TTL_SECONDS[request.cacheTtl] : undefined
   if (!ttl) {
@@ -386,12 +394,14 @@ function budgetOf(columns: unknown): number {
  * @param env the variables of RowEnv
  * @param nowMs the time, as `$.clock.now()` answers it
  * @param columns the row's width budget; 80 when absent or not positive
+ * @param pings what session-hud says of its pings; none when it is not loaded
  */
 export function buildRows(
   agents: readonly RowAgent[],
   env: RowEnv,
   nowMs: number,
   columns?: number,
+  pings: RowPings = {},
 ): Layout {
   const colored = colorEnabled(env)
   const [provider] = inferProviderBilling(
@@ -408,7 +418,7 @@ export function buildRows(
     const [model, effortCode] = formatModel(agent, provider)
     const [contextPct, contextCode] = formatContext(agent)
     const [state, stateCode] = formatState(agent, nowMs)
-    const cache = formatCache(agent, nowMs)
+    const cache = formatCache(agent, nowMs, pings)
     cells.push({
       id: agent.id,
       name: sanitizeText(String(agent.name || '')),

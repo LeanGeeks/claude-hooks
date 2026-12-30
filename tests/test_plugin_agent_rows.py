@@ -40,7 +40,7 @@ CLI_TIMEOUT = 300
 # What the hooks module may reach through `$`, as validate reads it from the
 # source. Anything more (a network call, a process, a write) is a change to
 # review, not a passing test. The auth token is read for its ccr- prefix only.
-EXPECTED_CALLS = ["agent.list", "clock.now", "env.get", "ui.invalidate"]
+EXPECTED_CALLS = ["agent.list", "clock.now", "env.get", "state.get", "ui.invalidate"]
 EXPECTED_ENV_READS = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CC_STATUS_NO_COLOR", "NO_COLOR"]
 
 
@@ -110,6 +110,7 @@ class AgentRowsCliTest(unittest.TestCase):
         self.assertEqual(sorted(uses["env"]["reads"]), EXPECTED_ENV_READS)
         self.assertEqual(uses["env"]["writes"], [])
         self.assertEqual(uses["state"]["writes"], [])
+        self.assertEqual(uses["state"]["reads"], [{"plugin": "session-hud", "key": "agentWarmth"}])
 
     def test_mod_tests_pass(self):
         result = _run("plugin", "test", str(PLUGIN_DIR))

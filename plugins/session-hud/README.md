@@ -91,12 +91,39 @@ It does not ping:
 - a cache on the 5 minute lifetime: other providers, or a plan in overage;
 - a conversation under 20k tokens, or one whose cache is already cold;
 - after a ping that missed the cache, until the session's next turn;
-- for a subagent's own cache, only for the main conversation's;
 - in a `-p` run.
 
 A failed ping is tried three times. **Keep warm for timers and agents** in the pane
 turns it off for that session; a new session starts with it on. Other background
 work with no known end (a monitor, a build) is not waited for.
+
+### A subagent's own cache
+
+Claude Code gives a subagent the 5 minute cache, on a subscription too. One that
+waits longer than that inside a tool call (a `sleep`, a build, a test run) writes its
+whole conversation again when it goes on: about $3 at 600k tokens on Opus 5.6, against
+$0.12 to read it (December 2026).
+
+So each subagent at work is pinged 4.5 minutes after its last request, and every 4.5
+minutes from then on, with `$.model.complete({ from: { agentId } })`: its last request
+again with a question that asks for the word `ok`. Nothing is added to its
+conversation. This goes on in a `-p` run too, and whatever the main conversation does.
+
+It does not ping an agent:
+
+- that has ended or waits for a message, or has under 20k tokens;
+- on the 1 hour cache (`subagentPromptCacheTtl`), or on a model that is not Claude;
+- more than 12 times in a row (54 minutes), until its next request;
+- whose cache has expired: a failed ping is tried again twice, 10 seconds apart;
+- after a ping that sent more than it read, until its next request. A ping sends the
+  agent's last tool results uncached, so this is an agent whose last step read most of
+  what it knows.
+
+Replayed over the 912 subagents of 30 days (December 2026, API prices, cache only):
+$3,422 with no pings, $2,890 with `"subagentPromptCacheTtl": "1h"`, $2,504 with them.
+The 1 hour cache is the cheaper one only for an agent that waits most of the time.
+
+The pane shows the number of these pings and the last one. The same button turns them off.
 
 ## Known limits
 

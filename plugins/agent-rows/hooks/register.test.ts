@@ -323,3 +323,18 @@ test('two rows whose list copy and props disagree do not invalidate each other f
   await uiA.unmount()
   await uiB.unmount()
 })
+
+test("a row counts session-hud's ping of the agent's cache", async ($, on) => {
+  const at = NOW - 6 * 60_000
+  const info = agent({ lastRequest: { at, model: 'claude-opus-5', cacheTtl: '5m' } })
+  on('agent.list', () => ({ value: [info] }))
+  on('state.get', { plugin: 'session-hud', key: 'agentWarmth' }, () => ({
+    value: { value: { shape: 'agent-warmth-1', value: { agents: { a1: { requestAt: at, warmAt: at + 270_000 } } } }, version: 1 } as never,
+  }))
+  mock.env(on, PLAIN)
+  mock.clock(on, { now: NOW })
+  const bodies = captureBodies(on)
+  const ui = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'AgentRow', requestId: 'a1', props: row(info, ['a1']) })
+  expect(bodies.at(-1)).toContain('warm 3m')
+  await ui.unmount()
+})

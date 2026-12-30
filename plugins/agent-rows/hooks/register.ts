@@ -6,8 +6,20 @@
 // The cells are built by rows.ts, which is pure; this file only gathers what
 // rows.ts needs through `$`.
 
-import type { Register } from 'claude-code'
-import { buildRows, type RowAgent, type RowEnv } from './rows'
+import { atom, read } from 'claude-code'
+import type { Register, Shaped } from 'claude-code'
+import { buildRows, type RowAgent, type RowEnv, type RowPings } from './rows'
+
+// The part of session-hud's state this mod reads (its types/index.d.ts has the
+// whole). Reading it while a row draws also redraws the row at each ping. With
+// session-hud not loaded, or its shape tag changed, it reads as no pings.
+declare module 'claude-code' {
+  interface PluginState {
+    'session-hud': { agentWarmth: Shaped<{ agents: RowPings }> }
+  }
+}
+const NO_PINGS: { agents: RowPings } = { agents: {} }
+const agentWarmth = atom({ plugin: 'session-hud', key: 'agentWarmth' } as const, NO_PINGS, { shape: 'agent-warmth-1' })
 
 // The column widths each row last computed, by row id. Each row is asked on
 // its own and builds its widths from the list with its own entry replaced by
@@ -43,7 +55,8 @@ export const register: Register = on => {
         ANTHROPIC_BASE_URL: await $.env.get('ANTHROPIC_BASE_URL'),
         ANTHROPIC_AUTH_TOKEN: await $.env.get('ANTHROPIC_AUTH_TOKEN'),
       }
-      const layout = buildRows(agents, env, await $.clock.now(), e.props.columns)
+      const { agents: pings } = await read($, agentWarmth)
+      const layout = buildRows(agents, env, await $.clock.now(), e.props.columns, pings)
 
       // Forget rows that have gone, so the map does not grow.
       for (const id of lastWidths.keys()) {
