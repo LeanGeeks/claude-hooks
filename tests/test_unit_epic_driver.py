@@ -5170,6 +5170,12 @@ class TestRetire(_Disp):
                      "cap": None, "gen": 1, "model": "?", "retired_at": "2026-12-05T09:10:00Z"}]}
         text = edl.render_status(data)
         self.assertIn("· 2 retired", text.splitlines()[0])
+        self.assertIn("; inhibitor held)", text.splitlines()[0])
+        for inh, shown in [({"released": None}, "inhibitor NOT held)"),
+                           ({"released": "battery low (20%, discharging)"},
+                            "inhibitor released: battery low (20%, discharging))")]:
+            line = edl.render_status({**data, "inhibitor": {"active": True, "lock": False, **inh}}).splitlines()[0]
+            self.assertIn(shown, line)
         self.assertIn("RETIRED", text)
         self.assertIn(f"impl:W           {self.WNAME}", text)
         self.assertIn("12-05 09:00", text)
@@ -6040,6 +6046,7 @@ class TickWorld(DispatchWorld):
         self.start_fails = set()           # units whose `start` fails
         self.enable_fails = False
         self.inhibit_takes_lock = True     # the inhibitor's lock shows once the unit is active
+        self.battery = None                # why the inhibitor gave its lock up (a low battery)
         self.systemctl_calls = []
         self.server_pid = 16651
         self.cgroups = {16651: OWN_CG}
@@ -6117,6 +6124,9 @@ class TickWorld(DispatchWorld):
         self._cost("inhibit_list")
         held = self.units.get(edl.INHIBIT_UNIT) == "active" and self.inhibit_takes_lock
         return edl.CommandResult(rc=0, stdout=INHIBIT_HEAD + (INHIBIT_LINE if held else ""))
+
+    def battery_low(self):
+        return self.battery
 
     def busctl(self, args):
         args = list(args)
@@ -7032,6 +7042,16 @@ class TestInfrastructure(_Tick):
         self.assertEqual(self.run_pass(advance=600), 0, self.last_err)
         self.assertEqual(self.active_alarms(), [])
 
+    def test_a_lock_released_for_a_low_battery_is_no_alarm(self):
+        self.enable([])
+        self.world.inhibit_takes_lock = False
+        self.world.battery = "battery low (20%, discharging)"
+        self.assertEqual(self.run_pass(), 0, self.last_err)
+        self.assertEqual(self.active_alarms(), [])
+        self.world.battery = None                                  # charging again, still no lock
+        self.assertEqual(self.run_pass(advance=600), 0, self.last_err)
+        self.assertEqual(self.active_alarms(), ["inhibitor_down:run"])
+
     def test_inhibitor_lock_parser(self):
         self.assertTrue(edl.inhibitor_lock_held(INHIBIT_HEAD + INHIBIT_LINE))
         self.assertFalse(edl.inhibitor_lock_held(INHIBIT_HEAD))
@@ -7827,6 +7847,15 @@ class TestEnable(_Tick):
                 self.assertEqual(self.pointer().stat().st_mode & 0o777, 0o640)
                 self.assertEqual([p.name for p in self.plan.iterdir() if p.name.endswith(".tmp")], [])
         self.pointer().unlink()
+
+    def test_a_low_battery_refusal_says_so(self):
+        self.world.inhibit_takes_lock = False
+        self.world.battery = "battery low (20%, discharging)"
+        rc, out, err = self.enable_cli()
+        self.assertEqual(rc, 3, err)
+        self.assertIn("refused: gate 12 ", err)
+        self.assertIn("battery low (20%, discharging)", err)
+        self.assertNotEqual(self.world.units.get(edl.TIMER_UNIT), "active")
 
     def test_a_refusal_without_a_prior_pointer_removes_the_file_it_wrote(self):
         self.assertFalse(self.pointer().exists())

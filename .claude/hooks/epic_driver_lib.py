@@ -580,6 +580,10 @@ class World:
         """``systemd-inhibit --list --no-pager``."""
         raise NotImplementedError("World.inhibit_list")
 
+    def battery_low(self) -> Optional[str]:
+        """Why the inhibitor gives up its lock for a low battery (§22); None while it should hold it."""
+        raise NotImplementedError("World.battery_low")
+
     def busctl(self, args: Sequence[str]) -> CommandResult:
         """``busctl --user <args>`` (:func:`attach_scope_args`, :func:`start_scope_args`)."""
         raise NotImplementedError("World.busctl")
@@ -932,6 +936,9 @@ class RealWorld(World):
 
     def inhibit_list(self) -> CommandResult:
         return self._run_tool([SYSTEMD_INHIBIT_BIN, "--list", "--no-pager"], INHIBIT_LIST_TIMEOUT_S)
+
+    def battery_low(self) -> Optional[str]:
+        return importlib.import_module("keep_awake_hook").battery_low()
 
     def busctl(self, args: Sequence[str]) -> CommandResult:
         return self._run_tool([BUSCTL_BIN, "--user", *args], BUSCTL_TIMEOUT_S)
@@ -8335,7 +8342,7 @@ def check_infrastructure(world: World, environ: Dict[str, str], snapshot: Dict[s
         infra.conditions.append(AlarmCondition(
             "inhibitor_down", RUN_SUBJECT,
             f"{INHIBIT_UNIT} is inactive" + (f" after one start attempt ({i_err})" if i_tried else "")))
-    elif i_ok and lock is False:
+    elif i_ok and lock is False and not world.battery_low():    # released on purpose then (§22)
         infra.conditions.append(AlarmCondition(
             "inhibitor_down", RUN_SUBJECT, f"the {INHIBIT_WHAT} block lock of {INHIBIT_WHO} is not in "
                                            "systemd-inhibit --list"))
@@ -9297,12 +9304,13 @@ def status_data(world: World, active: Dict[str, Any], paths: RunPaths, ledger: O
     timer = _systemd_show(world, TIMER_UNIT, ("ActiveState", "NextElapseUSecRealtime"))
     inhibitor_active = unit_active(world, INHIBIT_UNIT)
     lock = inhibitor_lock_held(world.inhibit_list().stdout) if inhibitor_active else False
+    released = world.battery_low() if inhibitor_active and not lock else None
     server = probe_tmux_server(world)
     data: Dict[str, Any] = {
         "epic": state.get("epic"), "run_id": state.get("run_id"), "ledger": active.get("ledger"),
         "enabled": True,
         "timer": {"active": timer.get("ActiveState") == "active", "next": timer.get("NextElapseUSecRealtime") or None},
-        "inhibitor": {"active": inhibitor_active, "lock": lock},
+        "inhibitor": {"active": inhibitor_active, "lock": lock, "released": released},
         "paused": _paused(paths),
         "last_tick_at": state.get("last_tick_at"), "last_tick_ago_s": _ago(now, state.get("last_tick_at")),
         "last_tick_ok_at": state.get("last_tick_ok_at"), "last_tick_error": state.get("last_tick_error"),
@@ -9368,7 +9376,7 @@ def render_status(data: Dict[str, Any]) -> str:
         return "epic-driver: off (no active run)"
     t, inh, p = data["timer"], data["inhibitor"], data.get("paused")
     on = (f"ON (timer active, next {t['next']}" if t["active"] else "OFF (timer inactive") + \
-        f"; inhibitor {'held' if inh['lock'] else 'NOT held'})"
+        f"; inhibitor {'held' if inh['lock'] else 'released: ' + inh['released'] if inh.get('released') else 'NOT held'})"
     pause = "not paused" if not p else f"PAUSED since {p.get('at') or '?'}" + (f": {p['reason']}" if p.get("reason") else "")
     lines = [f"epic-driver {data['epic']} · run {data['run_id']} · {on} · {pause}"]
     retired_rows = [r for r in data["sessions"] if r.get("retired_at")]
@@ -9850,8 +9858,12 @@ def _enable_write_and_start(world: World, ledger: Ledger, paths: RunPaths, point
         if i + 1 < INHIBIT_VERIFY_TRIES:
             world.sleep(1.0)
     if not held:
+        low = world.battery_low()
         _rollback_units(world)
         remove_active()
+        if low:
+            raise gate(12, "inhibitor", f"{low}: the inhibitor takes no sleep lock; the timer was rolled back",
+                       "plug the machine in, then enable again")
         raise gate(12, "inhibitor", f"no {INHIBIT_WHAT} block lock of {INHIBIT_WHO} in systemd-inhibit "
                                     "--list; the timer was rolled back",
                    f"journalctl --user -u {INHIBIT_UNIT}")

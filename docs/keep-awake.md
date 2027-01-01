@@ -30,6 +30,17 @@ re-arms its timer when the lock goes. So if you have been away longer than the
 idle timeout, the machine sleeps about a minute after the last session stops
 working.
 
+**A low battery beats all of this.** While the machine is discharging at 25% or
+less, every lock is released and none is taken, so the system's own low-battery
+action can run. logind refuses a plain sleep call, even from root, while a block
+lock is held, and UPower makes that call only once. Keep the release threshold
+above UPower's `PercentageAction`. After a low-battery release a session takes
+its lock again on its next prompt, not when the charger is connected.
+
+The epic driver's unit (`claude-epic-driver-inhibit.service`) follows the same
+rule through `keep_awake_hook.py --guard <who> <why>`; it takes its lock back by
+itself within 10 seconds of the charger being connected.
+
 Closing the laptop lid still suspends: logind ignores inhibitor locks for the
 lid switch by default (`LidSwitchIgnoreInhibited=yes`).
 
@@ -51,6 +62,7 @@ watcher exits by itself when:
 | The session ends (`/exit`, `/clear`) | Immediately (`SessionEnd` hook) |
 | You press Esc mid-turn (Claude Code fires no `Stop` then) | After 30 minutes of no activity |
 | A background task or dev server is left running after the turn | At most 2 hours after the turn ended |
+| The battery is low (discharging at 25% or less) | Within 30 seconds |
 | The session is alive but wedged and fires no hook events | After 24 hours (backstop; a relay prompt parks for at most 12h) |
 
 If the watcher itself is killed, logind releases the lock immediately. If the
@@ -83,6 +95,7 @@ Environment variables, read by the hook (set them in your shell or in the
 | `CLAUDE_KEEP_AWAKE_BACKGROUND_HOURS` | `2` | Longest hold after a turn ends with background work |
 | `CLAUDE_KEEP_AWAKE_LINGER_SECONDS` | `60` | How long GNOME's lock outlives the logind lock |
 | `CLAUDE_KEEP_AWAKE_MAX_HOURS` | `24` | Release if the session fires no hook event for this long (`0` = never) |
+| `CLAUDE_KEEP_AWAKE_BATTERY_PERCENT` | `25` | Discharging at this charge or less → release, and take no lock (`0` = ignore the battery) |
 
 Install or remove it with `./install.sh --with keep-awake` /
 `./install.sh --uninstall keep-awake`. Running sessions pick up the change on

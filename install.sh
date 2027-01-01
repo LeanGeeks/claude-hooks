@@ -1552,7 +1552,7 @@ EOF
 Description=Claude epic driver: block sleep while the driver is on
 
 [Service]
-ExecStart=/usr/bin/systemd-inhibit --what=sleep:idle --mode=block --who=claude-epic-driver --why="epic driver is on" sleep infinity
+ExecStart=/usr/bin/python3 %h/.claude/hooks/keep_awake_hook.py --guard claude-epic-driver "epic driver is on"
 Restart=on-failure
 RestartSec=30
 

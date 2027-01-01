@@ -21,6 +21,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 HOOK = REPO / ".claude" / "hooks" / "keep_awake_hook.py"
@@ -54,6 +55,16 @@ def wait_until(pred, timeout=8.0, step=0.05):
     return pred()
 
 
+def write_supply(root, name, **attrs):
+    """A fake /sys/class/power_supply entry."""
+    d = Path(root) / name
+    d.mkdir(parents=True, exist_ok=True)
+    for key, value in attrs.items():
+        tmp = d / f".{key}"
+        tmp.write_text(f"{value}\n")
+        os.replace(tmp, d / key)           # a poll never reads a half-written file
+
+
 class KeepAwakeBase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="keep-awake-test-"))
@@ -66,6 +77,8 @@ class KeepAwakeBase(unittest.TestCase):
         fake.chmod(0o755)
         self.fake_inhibit = str(fake)
         self.procs = []
+        self.power = self.tmp / "power_supply"      # no battery unless a test adds one
+        self.power.mkdir()
         self.env = {
             **os.environ,
             "CLAUDE_KEEP_AWAKE_STATE_DIR": str(self.state_dir),
@@ -77,6 +90,8 @@ class KeepAwakeBase(unittest.TestCase):
             "CLAUDE_KEEP_AWAKE_IDLE_MINUTES": "30",
             "CLAUDE_KEEP_AWAKE_MAX_HOURS": "24",
             "CLAUDE_KEEP_AWAKE_BACKGROUND_HOURS": "2",
+            "CLAUDE_KEEP_AWAKE_BATTERY_PERCENT": "25",
+            "CLAUDE_KEEP_AWAKE_POWER_SUPPLY_DIR": str(self.power),
         }
         self.env.pop("CLAUDE_KEEP_AWAKE", None)
         self.owner = self.start_owner()
@@ -96,6 +111,9 @@ class KeepAwakeBase(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # -- helpers ------------------------------------------------------------
+    def battery(self, capacity, status="Discharging"):
+        write_supply(self.power, "BAT0", type="Battery", capacity=capacity, status=status)
+
     def start_owner(self, script="sleep 600 & wait"):
         p = subprocess.Popen(["bash", "-c", script], start_new_session=True)
         self.procs.append(p)
@@ -458,11 +476,156 @@ class TestHolding(KeepAwakeBase):
         self.assertTrue(self.state()["turn_open"])
 
 
+class TestLowBattery(KeepAwakeBase):
+    def test_a_draining_battery_releases_a_held_lock(self):
+        self.battery(26)
+        holder = self.acquire()
+        time.sleep(0.4)
+        self.assertTrue(self.holder_alive(), "26% is above the threshold")
+        self.battery(25)
+        self.assert_released(holder, "battery low (25%, discharging)")
+
+    def test_low_battery_beats_a_parked_prompt(self):
+        self.battery(60)
+        self.acquire()
+        self.fire("Notification")
+        holder = self.state()["holder_pid"]
+        self.battery(10)
+        self.assert_released(holder, "battery low")
+
+    def test_no_lock_is_taken_while_low_and_one_is_once_charging(self):
+        self.battery(12)
+        r = self.fire("UserPromptSubmit")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertIsNone(self.state())
+        self.assertIn("not holding a lock: battery low", self.log_text())
+        self.battery(12, "Charging")
+        self.acquire()
+
+    def test_a_prompt_while_low_drops_the_existing_lock(self):
+        self.env["CLAUDE_KEEP_AWAKE_POLL_SECONDS"] = "30"      # the hook, not the watcher's poll
+        self.battery(80)
+        holder = self.acquire()
+        self.battery(20)
+        self.fire("UserPromptSubmit")
+        self.assert_released(holder, "battery low", timeout=2)
+
+
+class TestBatteryLow(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="keep-awake-power-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.env = mock.patch.dict(os.environ, {
+            "CLAUDE_KEEP_AWAKE_POWER_SUPPLY_DIR": str(self.tmp),
+            "CLAUDE_KEEP_AWAKE_BATTERY_PERCENT": "25"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_only_a_discharging_battery_at_or_under_the_threshold(self):
+        for capacity, status, low in [(26, "Discharging", False), (25, "Discharging", True),
+                                      (0, "Discharging", True), (5, "Charging", False),
+                                      (5, "Not charging", False), (5, "Unknown", False)]:
+            with self.subTest(capacity=capacity, status=status):
+                write_supply(self.tmp, "BAT0", type="Battery", capacity=capacity, status=status)
+                self.assertEqual(bool(ka.battery_low()), low)
+
+    def test_no_battery_peripherals_and_unreadable_values_are_not_low(self):
+        self.assertIsNone(ka.battery_low())
+        write_supply(self.tmp, "AC", type="Mains", online=0)
+        write_supply(self.tmp, "hid-mouse", type="Battery", scope="Device", capacity=3, status="Discharging")
+        write_supply(self.tmp, "BAT0", type="Battery", capacity="", status="Discharging")
+        self.assertIsNone(ka.battery_low())
+        os.environ["CLAUDE_KEEP_AWAKE_POWER_SUPPLY_DIR"] = str(self.tmp / "absent")
+        self.assertIsNone(ka.battery_low())
+
+    def test_two_batteries_are_averaged(self):
+        write_supply(self.tmp, "BAT0", type="Battery", capacity=5, status="Discharging")
+        write_supply(self.tmp, "BAT1", type="Battery", capacity=90, status="Not charging")
+        self.assertIsNone(ka.battery_low())
+        write_supply(self.tmp, "BAT1", type="Battery", capacity=30, status="Not charging")
+        self.assertIn("18%", ka.battery_low())
+
+    def test_zero_threshold_ignores_the_battery(self):
+        write_supply(self.tmp, "BAT0", type="Battery", capacity=1, status="Discharging")
+        os.environ["CLAUDE_KEEP_AWAKE_BATTERY_PERCENT"] = "0"
+        self.assertIsNone(ka.battery_low())
+
+
+class TestGuard(KeepAwakeBase):
+    """``--guard``: the epic driver's standing lock."""
+
+    def start_guard(self):
+        p = subprocess.Popen([sys.executable, str(HOOK), "--guard", "tester", "a reason"],
+                             env=self.env, stderr=subprocess.DEVNULL, start_new_session=True)
+        self.procs.append(p)
+        return p
+
+    def holders(self, guard):
+        return [c for c in ka.descendants(guard.pid)
+                if any("fake-systemd-inhibit" in a for a in ka.proc_cmdline(c))]
+
+    def assert_held(self, guard, held, timeout=8.0):
+        self.assertTrue(wait_until(lambda: bool(self.holders(guard)) == held, timeout),
+                        f"held should be {held}\nlog:\n{self.log_text()}")
+
+    def test_drops_on_low_battery_and_retakes_on_charging_without_exiting(self):
+        self.battery(16)                                    # 2026-12-20: 16% → 6% in one step
+        self.env["CLAUDE_KEEP_AWAKE_BATTERY_PERCENT"] = "15"
+        g = self.start_guard()
+        self.assert_held(g, True)
+        holder = self.holders(g)[0]
+        argv = " ".join(ka.proc_cmdline(holder))
+        for part in ("--what=sleep:idle", "--mode=block", "--who=tester", "--why=a reason"):
+            self.assertIn(part, argv)
+        self.battery(6)
+        self.assert_held(g, False)
+        self.assertIsNone(g.poll(), "the unit must stay active")
+        self.assertIn("released: battery low (6%, discharging)", self.log_text())
+        self.battery(6, "Charging")
+        self.assert_held(g, True)
+
+    def test_starting_low_takes_no_lock_and_logs_once(self):
+        self.battery(10)
+        g = self.start_guard()
+        self.assertTrue(wait_until(lambda: "not holding a lock" in self.log_text()))
+        time.sleep(0.5)
+        self.assertEqual(self.holders(g), [])
+        self.assertEqual(self.log_text().count("not holding a lock"), 1)
+
+    def test_sigterm_exits_zero_and_drops_the_lock(self):
+        g = self.start_guard()
+        self.assert_held(g, True)
+        holder = self.holders(g)[0]
+        g.terminate()
+        self.assertEqual(g.wait(timeout=8), 0)
+        self.assertFalse(os.path.exists(f"/proc/{holder}") and not ka.proc_is_zombie(holder))
+
+    def test_a_killed_guard_cannot_leave_the_lock_behind(self):
+        g = self.start_guard()
+        self.assert_held(g, True)
+        holder = self.holders(g)[0]
+        g.kill()
+        g.wait(timeout=5)
+        self.assertTrue(wait_until(lambda: not os.path.exists(f"/proc/{holder}")
+                                   or ka.proc_is_zombie(holder)))
+
+    def test_a_dead_holder_is_replaced(self):
+        g = self.start_guard()
+        self.assert_held(g, True)
+        first = self.holders(g)[0]
+        os.killpg(first, signal.SIGKILL)
+        self.assertTrue(wait_until(lambda: self.holders(g) and self.holders(g)[0] != first))
+        self.assertIsNone(g.poll())
+
+
 class TestEvaluate(unittest.TestCase):
     """The busy predicate on hand-built state (owner = this test process)."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="keep-awake-eval-"))
+        env = mock.patch.dict(os.environ, {"CLAUDE_KEEP_AWAKE_POWER_SUPPLY_DIR": str(self.tmp / "none")})
+        env.start()                        # this machine's battery must not decide the result
+        self.addCleanup(env.stop)
         self.transcript = self.tmp / "s.jsonl"
         self.transcript.write_text("{}\n")
         pid = os.getpid()

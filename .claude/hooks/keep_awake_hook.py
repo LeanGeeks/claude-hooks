@@ -38,6 +38,11 @@ The watcher (``--watch``) releases when any of these holds, checked every
    ``BACKGROUND_HOURS`` since the last activity.
 4. The turn ended with background work outstanding, and that work is done or
    ``BACKGROUND_HOURS`` (default 2h) have passed since the turn ended.
+5. The battery is low: discharging at ``BATTERY_PERCENT`` (default 25) or
+   less. This beats every reason to hold, and no lock is taken while it lasts.
+   logind refuses even root's plain sleep call while a block lock is held, and
+   UPower makes its critical-battery call once and ignores the refusal, so a
+   lock still held then costs the whole session (2026-12-20).
 
 "Parked" is a blocking hook under the owner (``permission_request_hook.py``
 waiting on the relay) or a terminal permission dialog (``Notification``),
@@ -74,6 +79,11 @@ Configuration (environment, read by the hook and inherited by the watcher):
 - ``CLAUDE_KEEP_AWAKE_LINGER_SECONDS`` (default 60): how long the GNOME lock
   outlives the logind lock. If the user has been idle long enough, GNOME
   suspends when it goes, so this is also the gap a follow-up turn has to start.
+- ``CLAUDE_KEEP_AWAKE_BATTERY_PERCENT`` (default 25; 0 ignores the battery).
+
+``--guard <who> <why>`` holds one lock for as long as it runs, except while the
+battery is low (the epic driver's inhibit unit). ``CLAUDE_KEEP_AWAKE=0`` does not
+affect it: it belongs to the unit, not to a session.
 
 ``--status`` prints the held locks; ``--release-all`` drops every lock (used
 by the uninstaller).
@@ -160,6 +170,15 @@ def gnome_inhibit_binary() -> Optional[str]:
             or shutil.which("gnome-session-inhibit"))
 
 
+def battery_min_percent() -> float:
+    return _env_float("CLAUDE_KEEP_AWAKE_BATTERY_PERCENT", 25.0)
+
+
+def power_supply_dir() -> Path:
+    return Path(os.environ.get("CLAUDE_KEEP_AWAKE_POWER_SUPPLY_DIR")
+                or "/sys/class/power_supply")
+
+
 def inhibit_binary() -> Optional[str]:
     return os.environ.get("CLAUDE_KEEP_AWAKE_INHIBIT") or shutil.which("systemd-inhibit")
 
@@ -182,6 +201,45 @@ def log(session_id: str, message: str) -> None:
             f.write(f"{stamp} pid={os.getpid()} {session_id[:8] or '-'} {message}\n")
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Battery
+# ---------------------------------------------------------------------------
+
+def battery_low() -> Optional[str]:
+    """Why the machine must be free to sleep (``battery low (…)``), or None.
+
+    Low means a system battery is discharging and the charge, averaged over the
+    system batteries, is at or under the threshold. Peripherals (``scope`` =
+    ``Device``: mice, headsets) do not count. Nothing readable → None.
+    """
+    limit = battery_min_percent()
+    if limit <= 0:
+        return None
+    levels: List[float] = []
+    discharging = False
+    try:
+        supplies = sorted(power_supply_dir().iterdir())
+    except OSError:
+        return None
+    for supply in supplies:
+        def read(name: str) -> str:
+            try:
+                return (supply / name).read_text().strip()
+            except (OSError, ValueError):
+                return ""
+        if read("type") != "Battery" or read("scope") == "Device":
+            continue
+        try:
+            levels.append(float(read("capacity")))
+        except ValueError:
+            continue
+        discharging = discharging or read("status") == "Discharging"
+    if not discharging:
+        return None
+    level = sum(levels) / len(levels)
+    return f"battery low ({level:.0f}%, discharging)" if level <= limit else None
 
 
 # ---------------------------------------------------------------------------
@@ -444,6 +502,12 @@ def acquire(session_id: str, payload: dict, now: float, *, turn_open: bool = Tru
         log(session_id, "owning claude process not found; not holding a lock")
         return None
 
+    low = battery_low()
+    if low:
+        release(session_id, low)             # no-op without a lock
+        log(session_id, f"not holding a lock: {low}")
+        return None
+
     state = read_state(session_id)
     same_owner = bool(state) and state.get("owner_pid") == owner \
         and state.get("owner_ticks") == owner_ticks
@@ -592,9 +656,12 @@ def running_work(owner_pid: int) -> Tuple[bool, Optional[float]]:
 
 
 def evaluate(state: dict, now: float) -> Tuple[bool, str]:
-    """(hold, reason). Pure over the state, the clock, /proc and the transcripts."""
+    """(hold, reason). Pure over the state, the clock, /proc, the battery and the transcripts."""
     if not owner_alive(state):
         return False, "session process exited"
+    low = battery_low()
+    if low:
+        return False, low
     limit = max_hold_seconds()
     if limit > 0 and now - float(state.get("last_event_at") or 0) > limit:
         return False, f"no session event for {limit / 3600:g}h"
@@ -807,6 +874,86 @@ def linger(holder: int, ticks: int) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Guard (one standing lock that yields to a low battery)
+# ---------------------------------------------------------------------------
+
+GUARD_POLL_SECONDS = 10.0
+
+
+def _guard_take(who: str, why: str) -> Optional[subprocess.Popen]:
+    """Start a holder that lives until its stdin closes, so it cannot outlive the guard."""
+    binary = inhibit_binary()
+    if not binary:
+        return None
+    return subprocess.Popen(
+        [binary, "--what=sleep:idle", "--mode=block", f"--who={who}", f"--why={why}", "cat"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True, cwd="/")
+
+
+def _guard_drop(holder: subprocess.Popen) -> None:
+    try:
+        holder.stdin.close()                # cat sees EOF → systemd-inhibit exits → lock dropped
+    except OSError:
+        pass
+    try:
+        holder.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(holder.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        holder.wait()
+
+
+def guard(who: str, why: str) -> int:
+    """Hold the lock until SIGTERM, except while the battery is low.
+
+    Runs in the foreground (a systemd unit). A holder that dies or cannot take
+    the lock (early in a login logind may refuse it) is retried every poll.
+    """
+    def say(message: str) -> None:
+        print(message, file=sys.stderr, flush=True)     # the unit's journal
+        log(who, f"guard: {message}")
+
+    def stop(_signum, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    interval = min(poll_seconds(), GUARD_POLL_SECONDS)
+    holder: Optional[subprocess.Popen] = None
+    waiting: Optional[str] = None           # the last reason logged for not holding
+    try:
+        while True:
+            if holder is not None and holder.poll() is not None:
+                _guard_drop(holder)
+                waiting = f"systemd-inhibit exited ({holder.returncode}); retrying"
+                say(waiting)
+                holder = None
+            low = battery_low()
+            if low:
+                if holder is not None:
+                    _guard_drop(holder)
+                    holder = None
+                    say(f"released: {low}")
+                elif waiting != "low":
+                    say(f"not holding a lock: {low}")
+                waiting = "low"
+            elif holder is None:
+                holder = _guard_take(who, why)
+                if holder is not None:
+                    say("acquired")
+                    waiting = None
+                elif waiting != "missing":
+                    say("systemd-inhibit not found; not holding a lock")
+                    waiting = "missing"
+            time.sleep(interval)
+    finally:
+        if holder is not None:
+            _guard_drop(holder)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -844,6 +991,8 @@ def release_all() -> int:
 
 
 def main(argv: List[str]) -> int:
+    if len(argv) == 3 and argv[0] == "--guard":
+        return guard(argv[1], argv[2])       # a service, not a hook: errors reach systemd
     try:
         if len(argv) >= 2 and argv[0] == "--watch":
             return watch(argv[1])

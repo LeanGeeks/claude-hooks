@@ -18,7 +18,7 @@ Three planes, three failure modes (D1):
 systemd --user
   claude-epic-driver.timer (*:0/10) ─► claude-epic-driver.service (oneshot, KillMode=process)
                                            └─ epic-driver tick ──────────────┐   no LLM, one pass, flock
-  claude-epic-driver-inhibit.service  (systemd-inhibit … sleep infinity)     │
+  claude-epic-driver-inhibit.service  (keep_awake_hook.py --guard …)         │
   epic-driver-tmux.scope              (the tmux server, P0-5)                │
        ├─ <ws>-037-driver-g1            driver session (amux-spawn, --yolo)  │
        ├─ 037-t1-037-implementer-t1-g1  worker sessions                      │
@@ -1182,13 +1182,18 @@ WantedBy=timers.target
 Description=Claude epic driver: block sleep while the driver is on
 
 [Service]
-ExecStart=/usr/bin/systemd-inhibit --what=sleep:idle --mode=block --who=claude-epic-driver --why="epic driver is on" sleep infinity
+ExecStart=/usr/bin/python3 %h/.claude/hooks/keep_awake_hook.py --guard claude-epic-driver "epic driver is on"
 Restart=on-failure
 RestartSec=30
 
 [Install]
 WantedBy=default.target
 ```
+
+The guard holds the `sleep:idle` block lock as `claude-epic-driver` and gives it up while the battery is low
+(discharging at 25 % or less, [docs/keep-awake.md](../../docs/keep-awake.md)); the unit stays active. Until 2026-12-20
+the unit ran `systemd-inhibit … sleep infinity`, and that lock made logind refuse UPower's critical-battery sleep: the
+machine ran until the battery was empty. A lock missing for this reason is not an `inhibitor_down` alarm.
 
 **After a reboot (P0-6).** Reboots are rare and never unattended; with disk encryption the machine does not finish
 booting until the operator unlocks it, and he then logs in. The driver recovers from that point and must not depend on
