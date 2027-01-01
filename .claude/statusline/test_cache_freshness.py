@@ -39,10 +39,14 @@ import subagent  # noqa: E402
 SESSION = "c0ffee11-2222-3333-4444-555555555555"
 
 
-def usage_line(ephemeral_1h=0, ephemeral_5m=0, kind="assistant") -> str:
+def stamp_ago(seconds: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - seconds))
+
+
+def usage_line(ephemeral_1h=0, ephemeral_5m=0, kind="assistant", age=None) -> str:
     return json.dumps({
         "type": kind,
-        "timestamp": "2026-09-17T20:00:00.000Z",
+        "timestamp": "2026-09-17T20:00:00.000Z" if age is None else stamp_ago(age),
         "message": {"usage": {
             "cache_read_input_tokens": 103868,
             "cache_creation": {
@@ -403,21 +407,21 @@ class PayloadPromptCacheTest(unittest.TestCase):
     def test_the_block_is_preferred_over_the_transcript(self):
         # The transcript would say the 1h window has 57m left; the ledger says
         # 4m. Whoever wrote the request is right.
-        write(self.transcript, [usage_line(ephemeral_1h=954)], age_seconds=130)
+        write(self.transcript, [usage_line(ephemeral_1h=954, age=130)], age_seconds=130)
         self.assertEqual(
             self.render(self.payload(self.block(ttl="5m", expires_at=int(time.time() + 280)))),
             "Opus | ctx 61% | warm 4m")
 
     def test_a_block_without_a_clock_falls_back_to_the_transcript(self):
         # caching_observed false leaves expires_at null — nothing to count down.
-        write(self.transcript, [usage_line(ephemeral_1h=954)], age_seconds=130)
+        write(self.transcript, [usage_line(ephemeral_1h=954, age=130)], age_seconds=130)
         self.assertEqual(
             self.render(self.payload(self.block(warm=False, caching_observed=False,
                                                 expires_at=None))),
             "Opus | ctx 61% | warm 57m")
 
     def test_a_malformed_block_falls_back_instead_of_failing(self):
-        write(self.transcript, [usage_line(ephemeral_1h=954)], age_seconds=130)
+        write(self.transcript, [usage_line(ephemeral_1h=954, age=130)], age_seconds=130)
         for bad in ("nonsense", [], {"ttl": "1h"}, {"expires_at": "soon", "ttl": "1h"},
                     {"expires_at": True, "ttl": "1h"}, {"expires_at": 1, "ttl": "7d"}):
             self.assertRegex(self.render(self.payload(bad)),
@@ -449,12 +453,42 @@ class MainStatusLineTest(unittest.TestCase):
         return base
 
     def test_the_segment_follows_the_context_segment(self):
-        write(self.transcript, [usage_line(ephemeral_1h=954)], age_seconds=130)
+        write(self.transcript, [usage_line(ephemeral_1h=954, age=130)], age_seconds=130)
         self.assertEqual(self.render(self.payload()), "Opus | ctx 61% | warm 57m")
 
     def test_an_abandoned_session_reads_cold(self):
-        write(self.transcript, [usage_line(ephemeral_1h=954)], age_seconds=9000)
+        write(self.transcript, [usage_line(ephemeral_1h=954, age=9000)], age_seconds=9000)
         self.assertEqual(self.render(self.payload()), "Opus | ctx 61% | cold 2h30m")
+
+    def test_resuming_does_not_restart_the_countdown(self):
+        # Claude Code sends `prompt_cache: null` until the first response after
+        # a resume, and has by then written bookkeeping lines to the transcript.
+        write(self.transcript, [
+            usage_line(ephemeral_1h=954, age=1330),
+            json.dumps({"type": "last-prompt"}),
+            json.dumps({"type": "api-request-route", "provider": "anthropic"}),
+        ], age_seconds=100)
+        self.assertEqual(self.render(self.payload(prompt_cache=None)),
+                         "Opus | ctx 61% | warm 37m")
+
+    def test_a_session_resumed_after_the_expiry_reads_cold(self):
+        write(self.transcript, [usage_line(ephemeral_1h=954, age=9000),
+                                json.dumps({"type": "last-prompt"})], age_seconds=5)
+        self.assertEqual(self.render(self.payload(prompt_cache=None)),
+                         "Opus | ctx 61% | cold 2h30m")
+
+    def test_an_entry_no_model_wrote_does_not_restart_the_countdown(self):
+        synthetic = json.dumps({
+            "type": "assistant", "timestamp": stamp_ago(100),
+            "message": {"model": "<synthetic>", "usage": {"cache_read_input_tokens": 0}}})
+        write(self.transcript, [usage_line(ephemeral_1h=954, age=1330), synthetic],
+              age_seconds=100)
+        self.assertEqual(self.render(self.payload()), "Opus | ctx 61% | warm 37m")
+
+    def test_idle_time_counts_from_the_last_response_too(self):
+        write(self.transcript, [usage_line(age=740), json.dumps({"type": "last-prompt"})],
+              age_seconds=5)
+        self.assertEqual(self.render(self.payload()), "Opus | ctx 61% | idle 12m")
 
     def test_no_segment_without_a_transcript(self):
         self.assertEqual(self.render(self.payload()), "Opus | ctx 61%")
@@ -478,7 +512,7 @@ class MainStatusLineTest(unittest.TestCase):
 
     def test_the_segment_makes_no_network_calls(self):
         """Block the network, then render: the cache segment is a local read."""
-        write(self.transcript, [usage_line(ephemeral_1h=954)], age_seconds=130)
+        write(self.transcript, [usage_line(ephemeral_1h=954, age=130)], age_seconds=130)
         helper = r"""
 import sys, json, os
 sys.path.insert(0, %r)

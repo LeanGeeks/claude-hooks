@@ -483,13 +483,20 @@ no such field and read the transcripts on disk.
 `tools_changed`, `ttl_expired_5m`, …) ride along in the same block, unused so far — the
 obvious next segment if "what broke the cache" is ever worth a cell.
 
+A session just resumed has no such block either: it is `null` until the first response
+(checked on 2.1.358). The cache itself survives the restart, so the cell still counts down.
+
 **Subagent rows, and any payload without that block, fall back to the transcripts:**
 
+- The main line counts from the timestamp of the last response, not from the file's
+  mtime: resuming writes to the transcript without calling the API, which used to restart
+  the countdown. Entries with the model `<synthetic>` (API errors) are passed over. The
+  mtime is used only when no response carries a timestamp.
 - Each subagent appends to `<project>/<session>/subagents/agent-<id>.jsonl` as it works
   (`tasks[].id` *is* the agent id), and the main session to `<project>/<session>.jsonl`,
   which arrives in both payloads as `transcript_path`. Claude Code writes both live —
-  file mtime tracks the last entry to within ~100 ms — so one `stat()` per row is the
-  whole clock.
+  file mtime tracks the last entry to within ~100 ms — so one `stat()` per subagent row
+  is the whole clock.
 - The TTL is then read back from the last recorded `usage`, never assumed: a non-zero
   `cache_creation.ephemeral_1h_input_tokens` means the 1h window, `ephemeral_5m` the 5m
   one. It is not a constant — 1h applies to allowlisted *query sources* on a
@@ -516,11 +523,10 @@ obvious next segment if "what broke the cache" is ever worth a cell.
   transcript, and guessing 5m would be worse than saying nothing.
 
 Caveats: agents spawned as forks run with `skipTranscript` and have no file at all, so
-their cell stays blank. The mtime is the last *write*, which for the main session
-includes queued input and attachments — it can read slightly fresher than the last API
-call, never staler. The countdown is only as current as the tick: subagent rows refresh
-every 5 s while any agent row exists, and the main line follows `statusLine.refreshInterval`
-(seconds) plus event-driven updates.
+their cell stays blank. The mtime is the last *write*, so a subagent row can read
+slightly fresher than its last API call, never staler. The countdown is only as current
+as the tick: subagent rows refresh every 5 s while any agent row exists, and the main line
+follows `statusLine.refreshInterval` (seconds) plus event-driven updates.
 
 Cost per row per tick is one `stat()` plus a bounded tail read — 64 KB, and 512 KB only
 when that was not decisive: measured at ~0.3 ms against a 20 MB transcript, ~3 ms where

@@ -1117,9 +1117,11 @@ def format_zai_peak_segments(env: StatusEnvironment,
 # ---------------------------------------------------------------------------
 # Prompt cache freshness
 #
-# Neither payload carries a timestamp for the last API call, but every session
-# and every subagent appends to its own transcript as it works, and the file's
-# mtime tracks the last entry to within ~100 ms. That is the clock this uses.
+# The main line's payload carries the expiry once a response has landed. Until
+# then, which includes a session just resumed, the clock is the timestamp of the
+# last response in the transcript: resuming writes to the file, so its mtime is
+# only the last resort. Subagent rows get no expiry; each agent appends to its
+# own transcript as it works, and that file's mtime is their clock.
 #
 # The TTL is not a constant either: 1h for allowlisted query sources on a
 # subscription, 5m otherwise, dropping back to 5m in overage, and an agent can be
@@ -1247,7 +1249,11 @@ def _parse_iso_epoch(value) -> Optional[float]:
 
 
 def last_assistant_epoch(path: str) -> Optional[float]:
-    """Epoch of the newest assistant entry that carries a timestamp, or None."""
+    """Epoch of the newest assistant entry that carries a timestamp, or None.
+
+    Entries Claude Code writes itself (an API error, "No response requested.")
+    are passed over: no model answered, so no cache was renewed.
+    """
     if not path:
         return None
     try:
@@ -1263,6 +1269,9 @@ def last_assistant_epoch(path: str) -> Optional[float]:
             except (json.JSONDecodeError, ValueError):
                 continue
             if not isinstance(entry, dict) or entry.get("type") != "assistant":
+                continue
+            message = entry.get("message")
+            if isinstance(message, dict) and message.get("model") == "<synthetic>":
                 continue
             epoch = _parse_iso_epoch(entry.get("timestamp"))
             if epoch is not None:
@@ -1363,7 +1372,8 @@ def format_cache_segment(status_input: dict) -> list:
     """['warm 58m'] / ['cold 2h15m'] / ['idle 12m'] — this session's cache life."""
     state = cache_state_from_payload(status_input.get("prompt_cache"))
     if state is None:
-        # Older Claude Code, or a provider the ledger records no lifetime for.
+        # A resumed session before its first response, older Claude Code, or a
+        # provider the ledger records no lifetime for.
         path = status_input.get("transcript_path")
         if not isinstance(path, str):
             return []
@@ -1371,7 +1381,10 @@ def format_cache_segment(status_input: dict) -> list:
         if ttl is None and not recorded:
             # A session that has not called the API yet has no cache to report.
             return []
-        state = cache_state(last_activity_epoch(path), ttl)
+        # Resuming writes to the transcript without calling the API, so its
+        # mtime would restart the countdown; the last response does not move.
+        last = last_assistant_epoch(path)
+        state = cache_state(last_activity_epoch(path) if last is None else last, ttl)
     return [f"{state[0]} {state[1]}"] if state else []
 
 
